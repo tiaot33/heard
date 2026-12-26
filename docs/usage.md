@@ -2,6 +2,8 @@
 
 本文面向想把 `heard` 整套语音记忆系统跑起来的个人用户与自托管部署者，按完整部署顺序把电脑采集端、服务端、外部录音源、可选本地推理节点、跨场声纹与 AI 助手串成闭环。
 
+> **想让 AI 编程助手全自动安装并验收？** 直接阅读并喂入 [`docs/ai-install.md`](ai-install.md)（标准四步 Runbook：自动环境探测 → 三档方案确认 → 按档位确定性安装 → 自动化端到端验收）。服务端启动后也可直接在 Web 管理台「方案配置」页交互切换三档转写方案并零重启生效。
+
 如需查阅单个组件的细粒度操作或全量配置参数，可按需跳转对应组件文档：
 - 桌面端：[`apps/desktop/docs/usage.md`](../apps/desktop/docs/usage.md)
 - 无头采集器：[`apps/recorder/docs/usage.md`](../apps/recorder/docs/usage.md)

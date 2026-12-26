@@ -313,24 +313,54 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyValue(&cfg.MaxUploadBytes, s.MaxUploadBytes)
 	}
 	if li := f.LocalInfer; li != nil {
-		applyString(&cfg.LocalInferURL, li.URL)
-		applyString(&cfg.LocalInferAPIKey, li.APIKey)
+		if li.URL != nil {
+			cfg.LocalInferURL = strings.TrimSpace(*li.URL)
+			if cfg.LocalInferURL != "" {
+				cfg.setFieldSource("local_infer.url", "yaml")
+			}
+		}
+		if li.APIKey != nil {
+			cfg.LocalInferAPIKey = strings.TrimSpace(*li.APIKey)
+			if cfg.LocalInferAPIKey != "" {
+				cfg.setFieldSource("local_infer.api_key", "yaml")
+			}
+		}
 	}
 	if in := f.Inbox; in != nil {
 		applyString(&cfg.InboxDir, in.Dir)
 		applyDuration(&cfg.InboxPollInterval, in.PollInterval)
 	}
 	if a := f.ASR; a != nil {
-		applyString(&cfg.ASRProvider, a.Provider)
+		if a.Provider != nil {
+			cfg.ASRProvider = strings.TrimSpace(*a.Provider)
+			if cfg.ASRProvider != "" {
+				cfg.setFieldSource("asr_mode", "yaml")
+			}
+		}
 		applyString(&cfg.ASRBaseURL, a.BaseURL)
 		applyString(&cfg.ASRAPIKey, a.APIKey)
 		applyString(&cfg.ASRModel, a.Model)
 		applyString(&cfg.ASRLanguage, a.Language)
 		applyString(&cfg.ASRResponseFormat, a.ResponseFormat)
 		applyDuration(&cfg.ASRTimeout, a.Timeout)
-		applyString(&cfg.ASRSeedAPIKey, a.SeedAPIKey)
-		applyString(&cfg.ASRSeedResourceID, a.SeedResourceID)
-		applyString(&cfg.ASRSeedBaseURL, a.SeedBaseURL)
+		if a.SeedAPIKey != nil {
+			cfg.ASRSeedAPIKey = strings.TrimSpace(*a.SeedAPIKey)
+			if cfg.ASRSeedAPIKey != "" {
+				cfg.setFieldSource("seed_asr.api_key", "yaml")
+			}
+		}
+		if a.SeedResourceID != nil {
+			cfg.ASRSeedResourceID = strings.TrimSpace(*a.SeedResourceID)
+			if cfg.ASRSeedResourceID != "" {
+				cfg.setFieldSource("seed_asr.resource_id", "yaml")
+			}
+		}
+		if a.SeedBaseURL != nil {
+			cfg.ASRSeedBaseURL = strings.TrimSpace(*a.SeedBaseURL)
+			if cfg.ASRSeedBaseURL != "" {
+				cfg.setFieldSource("seed_asr.base_url", "yaml")
+			}
+		}
 		applyDuration(&cfg.ASRSeedTimeout, a.SeedTimeout)
 	}
 	if e := f.Embedding; e != nil {
@@ -339,10 +369,30 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyString(&cfg.EmbeddingModel, e.Model)
 	}
 	if l := f.LLM; l != nil {
-		applyString(&cfg.LLMBaseURL, l.BaseURL)
-		applyString(&cfg.LLMAPIKey, l.APIKey)
-		applyString(&cfg.LLMModel, l.Model)
-		applyString(&cfg.LLMReasoningEffort, l.ReasoningEffort)
+		if l.BaseURL != nil {
+			cfg.LLMBaseURL = strings.TrimSpace(*l.BaseURL)
+			if cfg.LLMBaseURL != "" {
+				cfg.setFieldSource("llm.base_url", "yaml")
+			}
+		}
+		if l.APIKey != nil {
+			cfg.LLMAPIKey = strings.TrimSpace(*l.APIKey)
+			if cfg.LLMAPIKey != "" {
+				cfg.setFieldSource("llm.api_key", "yaml")
+			}
+		}
+		if l.Model != nil {
+			cfg.LLMModel = strings.TrimSpace(*l.Model)
+			if cfg.LLMModel != "" {
+				cfg.setFieldSource("llm.model", "yaml")
+			}
+		}
+		if l.ReasoningEffort != nil {
+			cfg.LLMReasoningEffort = strings.TrimSpace(*l.ReasoningEffort)
+			if cfg.LLMReasoningEffort != "" {
+				cfg.setFieldSource("llm.reasoning_effort", "yaml")
+			}
+		}
 		applyOptionalFloat(&cfg.LLMTemperature, l.Temperature)
 		applyOptionalFloat(&cfg.LLMTopP, l.TopP)
 		applyIntPtr(&cfg.LLMMaxCompletionTokens, l.MaxCompletionTokens)
@@ -353,11 +403,32 @@ func (f *fileConfig) apply(cfg *Config) {
 	if c := f.Correction; c != nil {
 		if c.Enabled != nil {
 			cfg.CorrectionEnabled = new(*c.Enabled)
+			cfg.setFieldSource("correction.enabled", "yaml")
 		}
-		applyString(&cfg.CorrectionBaseURL, c.BaseURL)
-		applyString(&cfg.CorrectionAPIKey, c.APIKey)
-		applyString(&cfg.CorrectionModel, c.Model)
-		applyString(&cfg.CorrectionReasoningEffort, c.ReasoningEffort)
+		if c.BaseURL != nil {
+			cfg.CorrectionBaseURL = strings.TrimSpace(*c.BaseURL)
+			if cfg.CorrectionBaseURL != "" {
+				cfg.setFieldSource("correction.base_url", "yaml")
+			}
+		}
+		if c.APIKey != nil {
+			cfg.CorrectionAPIKey = strings.TrimSpace(*c.APIKey)
+			if cfg.CorrectionAPIKey != "" {
+				cfg.setFieldSource("correction.api_key", "yaml")
+			}
+		}
+		if c.Model != nil {
+			cfg.CorrectionModel = strings.TrimSpace(*c.Model)
+			if cfg.CorrectionModel != "" {
+				cfg.setFieldSource("correction.model", "yaml")
+			}
+		}
+		if c.ReasoningEffort != nil {
+			cfg.CorrectionReasoningEffort = strings.TrimSpace(*c.ReasoningEffort)
+			if cfg.CorrectionReasoningEffort != "" {
+				cfg.setFieldSource("correction.reasoning_effort", "yaml")
+			}
+		}
 		applyOptionalFloat(&cfg.CorrectionTemperature, c.Temperature)
 		applyOptionalFloat(&cfg.CorrectionTopP, c.TopP)
 		applyIntPtr(&cfg.CorrectionMaxCompletionTokens, c.MaxCompletionTokens)
@@ -365,8 +436,16 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyOptionalInt(&cfg.CorrectionSeed, c.Seed)
 		applyDurationPtr(&cfg.CorrectionTimeout, c.Timeout)
 		applyValue(&cfg.CorrectionMaxWindowTokens, c.MaxWindowTokens)
-		applyValue(&cfg.CorrectionAudioGrounded, c.AudioGrounded)
-		applyString(&cfg.CorrectionAudioMode, c.AudioMode)
+		if c.AudioGrounded != nil {
+			cfg.CorrectionAudioGrounded = *c.AudioGrounded
+			cfg.setFieldSource("correction.audio_grounded", "yaml")
+		}
+		if c.AudioMode != nil {
+			cfg.CorrectionAudioMode = strings.TrimSpace(*c.AudioMode)
+			if cfg.CorrectionAudioMode != "" {
+				cfg.setFieldSource("correction.audio_mode", "yaml")
+			}
+		}
 	}
 	if p := f.Pipeline; p != nil {
 		applyValue(&cfg.PipelineWorkers, p.Workers)

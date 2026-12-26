@@ -390,6 +390,47 @@ func (c *OpenAICompatLLM) CorrectTranscript(ctx context.Context, req CorrectTran
 	return CorrectTranscriptResult{Edits: edits}, nil
 }
 
+// Probe sends a minimal JSON completion request to verify connectivity, credentials,
+// and model availability. When audioData is non-empty, it attaches an input_audio
+// multimodal content part to verify audio-grounded correction support.
+func (c *OpenAICompatLLM) Probe(ctx context.Context, audioData []byte, audioFormat string) error {
+	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	sysPrompt := `你是一个连通性检测助手。请只输出合法 JSON 对象 {"ok":true}，不要输出任何额外说明。`
+	userMsg := openAIChatMessage{
+		Role:    "user",
+		Content: "ping",
+	}
+	if len(audioData) > 0 {
+		fmtName := cmp.Or(strings.ToLower(strings.TrimSpace(audioFormat)), "mp3")
+		userMsg = openAIChatMessage{
+			Role: "user",
+			Parts: []openAIChatContentPart{
+				{
+					Type: "text",
+					Text: `请确认可以接收音频输入并只返回 {"ok":true}。`,
+				},
+				{
+					Type: "input_audio",
+					InputAudio: &openAIChatInputAudio{
+						Data:   base64.StdEncoding.EncodeToString(audioData),
+						Format: fmtName,
+					},
+				},
+			},
+		}
+	}
+	_, err := c.chatCompletionJSON(probeCtx, sysPrompt, userMsg, 0)
+	if err != nil {
+		if apiErr, ok := errors.AsType[*APIError](err); ok && c.apiKey != "" {
+			apiErr.Body = strings.ReplaceAll(apiErr.Body, c.apiKey, "[REDACTED]")
+		}
+		return err
+	}
+	return nil
+}
+
 func (c *OpenAICompatLLM) resolveTemperature(defaultTemp float64) (*float64, bool) {
 	if c.omitTemperature {
 		return nil, false

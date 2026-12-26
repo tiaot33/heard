@@ -1346,3 +1346,58 @@ func TestSeedASRConfigEnvFlagsAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestPipelineFieldSourcesAndLocks(t *testing.T) {
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "config.yaml")
+	yamlContent := `
+server:
+  auth_token: "tok"
+asr:
+  seed_api_key: "yaml-seed-key"
+llm:
+  base_url: "https://yaml.example.com/v1"
+  api_key: "yaml-llm-key"
+  model: "gpt-4o-mini"
+correction:
+  audio_grounded: true
+  audio_mode: "manual"
+`
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+
+	env := map[string]string{
+		"HEARD_CONFIG":        yamlPath,
+		"HEARD_LLM_API_KEY":   "env-llm-key",
+		"HEARD_LOCAL_INFER_URL": "http://127.0.0.1:8090",
+	}
+	cfg, err := LoadLookup([]string{"--asr-provider", "seed_asr"}, func(k string) (string, bool) {
+		v, ok := env[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatalf("LoadLookup: %v", err)
+	}
+
+	if cfg.FieldSource("asr_mode") != "env_locked" || !cfg.IsFieldLocked("asr_mode") {
+		t.Fatalf("asr_mode source = %q, want env_locked", cfg.FieldSource("asr_mode"))
+	}
+	if cfg.FieldSource("llm.api_key") != "env_locked" || cfg.FieldSource("local_infer.url") != "env_locked" {
+		t.Fatalf("expected env_locked on llm.api_key and local_infer.url")
+	}
+	if cfg.FieldSource("seed_asr.api_key") != "yaml" || cfg.IsFieldLocked("seed_asr.api_key") {
+		t.Fatalf("seed_asr.api_key source = %q, want yaml", cfg.FieldSource("seed_asr.api_key"))
+	}
+	if cfg.FieldSource("correction.audio_grounded") != "yaml" || cfg.FieldSource("correction.audio_mode") != "yaml" {
+		t.Fatalf("correction audio fields source = (%q, %q), want (yaml, yaml)",
+			cfg.FieldSource("correction.audio_grounded"), cfg.FieldSource("correction.audio_mode"))
+	}
+	if cfg.FieldSource("seed_asr.resource_id") != "default" {
+		t.Fatalf("seed_asr.resource_id source = %q, want default", cfg.FieldSource("seed_asr.resource_id"))
+	}
+	if cfg.RawCorrectionBaseURL != "" || cfg.RawCorrectionAPIKey != "" || cfg.RawCorrectionModel != "" {
+		t.Fatalf("expected empty RawCorrection* when inherited from llm, got (%q, %q, %q)",
+			cfg.RawCorrectionBaseURL, cfg.RawCorrectionAPIKey, cfg.RawCorrectionModel)
+	}
+}

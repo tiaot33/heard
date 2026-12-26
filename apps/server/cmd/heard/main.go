@@ -380,18 +380,20 @@ func buildCapabilitiesSnapshot(cfg config.Config, monitor *provider.LocalInferMo
 	}
 	asrConfigured := effASR != "" && effASR != "disabled"
 	return httpapi.Capabilities{
-		Version:             version,
-		MaxUploadBytes:      cfg.MaxUploadBytes,
-		Timezone:            cfg.ResolvedTimezone(),
-		ASRConfigured:       asrConfigured,
-		ASRBackend:          effASR,
-		LocalInferActive:    li.Active,
-		LocalInferOnline:    li.Online,
-		LocalInfer:          toLocalInferNodeStatus(monitor),
-		LLMConfigured:       cfg.LLMEnabled(),
-		CorrectionEnabled:   cfg.CorrectionActive(),
-		EmbeddingConfigured: cfg.EmbeddingEnabled(),
-		VoiceprintEnabled:   vpResolved.effectiveActive(li),
+		Version:                 version,
+		MaxUploadBytes:          cfg.MaxUploadBytes,
+		Timezone:                cfg.ResolvedTimezone(),
+		ASRConfigured:           asrConfigured,
+		ASRBackend:              effASR,
+		LocalInferActive:        li.Active,
+		LocalInferOnline:        li.Online,
+		LocalInfer:              toLocalInferNodeStatus(monitor),
+		LLMConfigured:           cfg.LLMEnabled(),
+		CorrectionEnabled:       cfg.CorrectionActive(),
+		CorrectionAudioGrounded: cfg.CorrectionActive() && cfg.CorrectionAudioGrounded,
+		CorrectionAudioMode:     cfg.EffectiveCorrectionAudioMode(),
+		EmbeddingConfigured:     cfg.EmbeddingEnabled(),
+		VoiceprintEnabled:       vpResolved.effectiveActive(li),
 	}
 }
 
@@ -486,11 +488,6 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	localInferMonitor := buildLocalInferMonitor(cfg, logger)
-	if localInferMonitor != nil {
-		localInferMonitor.ProbeOnce(ctx)
-	}
-
 	store, err := db.Open(ctx, cfg.DBPath())
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
@@ -501,16 +498,34 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		}
 	}()
 
+	settingsMgr, err := httpapi.NewPipelineSettingsManager(httpapi.PipelineSettingsManagerConfig{
+		Store:      store,
+		BaseConfig: cfg,
+	})
+	if err != nil {
+		return fmt.Errorf("init pipeline settings manager: %w", err)
+	}
+	effCfg, err := settingsMgr.LoadInitial(ctx)
+	if err != nil {
+		return fmt.Errorf("load persisted pipeline settings: %w", err)
+	}
+
+	localInferMonitor := buildManagedLocalInferMonitor(effCfg, logger)
+	settingsMgr.SetLocalInferMonitor(localInferMonitor)
+	if localInferMonitor.Status().URL != "" {
+		localInferMonitor.ProbeOnce(ctx)
+	}
+
 	ingestSvc, err := ingest.NewService(
 		store,
-		cfg.ArchiveDir(),
+		effCfg.ArchiveDir(),
 		logger,
-		ingest.WithFFmpegBin(cfg.FFmpegBin),
+		ingest.WithFFmpegBin(effCfg.FFmpegBin),
 		ingest.WithLocation(loc),
 		ingest.WithContinuousAudio(ingest.ContinuousAudioConfig{
-			Enabled:           cfg.VADEnabled(),
-			MinDuration:       cfg.VADMinDuration,
-			MinSpeechDuration: cfg.VADMinSpeechDuration,
+			Enabled:           effCfg.VADEnabled(),
+			MinDuration:       effCfg.VADMinDuration,
+			MinSpeechDuration: effCfg.VADMinSpeechDuration,
 		}),
 	)
 	if err != nil {
@@ -518,28 +533,28 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 	}
 	ingestSvc.SweepStaleTempFiles()
 
-	watcher, err := ingest.NewWatcher(cfg.InboxDir, cfg.InboxPollInterval, ingestSvc, logger)
+	watcher, err := ingest.NewWatcher(effCfg.InboxDir, effCfg.InboxPollInterval, ingestSvc, logger)
 	if err != nil {
 		return fmt.Errorf("init inbox watcher: %w", err)
 	}
 	watcher.SetLocation(loc)
 	watcher.RecoverProcessing(ctx)
 
-	emb, err := buildEmbeddingProvider(cfg)
+	emb, err := buildEmbeddingProvider(effCfg)
 	if err != nil {
 		return fmt.Errorf("init embedding provider: %w", err)
 	}
 
-	resolvedONNX := cfg.ResolveONNX()
-	vpResolved, err := resolveVoiceprint(ctx, cfg, resolvedONNX, localInferMonitor)
+	resolvedONNX := effCfg.ResolveONNX()
+	vpResolved, err := resolveVoiceprint(ctx, effCfg, resolvedONNX, localInferMonitor)
 	if err != nil {
 		return fmt.Errorf("init voiceprint extractor: %w", err)
 	}
 	vpThresholds := voiceprint.MatchThresholds{
-		HighThreshold: cfg.VoiceprintHighThreshold,
-		LowThreshold:  cfg.VoiceprintLowThreshold,
-		MinMargin:     cfg.VoiceprintMargin,
-		AutoBindSelf:  cfg.VoiceprintAutoBindSelf,
+		HighThreshold: effCfg.VoiceprintHighThreshold,
+		LowThreshold:  effCfg.VoiceprintLowThreshold,
+		MinMargin:     effCfg.VoiceprintMargin,
+		AutoBindSelf:  effCfg.VoiceprintAutoBindSelf,
 		TopK:          voiceprint.DefaultTopK,
 	}
 
@@ -548,22 +563,25 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		emb,
 		service.WithLocation(loc),
 		service.WithStorageOps(service.StorageOpsConfig{
-			ArchiveDir:      cfg.ArchiveDir(),
-			BackupDir:       cfg.BackupDir(),
-			BackupKeepCount: cfg.StorageBackupKeepCount,
+			ArchiveDir:      effCfg.ArchiveDir(),
+			BackupDir:       effCfg.BackupDir(),
+			BackupKeepCount: effCfg.StorageBackupKeepCount,
 		}),
-		service.WithVoiceprint(buildServiceVoiceprintConfig(cfg, vpResolved, vpThresholds, localInferMonitor)),
+		service.WithVoiceprint(buildServiceVoiceprintConfig(effCfg, vpResolved, vpThresholds, localInferMonitor)),
 		service.WithRuntimeStatus(func() service.PipelineRuntimeStatus {
-			caps := buildCapabilitiesSnapshot(cfg, localInferMonitor, vpResolved)
+			curCfg := settingsMgr.EffectiveConfig()
+			caps := buildCapabilitiesSnapshot(curCfg, localInferMonitor, vpResolved)
 			return service.PipelineRuntimeStatus{
-				ASRConfigured:       caps.ASRConfigured,
-				ASRBackend:          caps.ASRBackend,
-				LocalInferActive:    caps.LocalInferActive,
-				LocalInferOnline:    caps.LocalInferOnline,
-				LLMConfigured:       caps.LLMConfigured,
-				CorrectionEnabled:   caps.CorrectionEnabled,
-				EmbeddingConfigured: caps.EmbeddingConfigured,
-				VoiceprintEnabled:   caps.VoiceprintEnabled,
+				ASRConfigured:           caps.ASRConfigured,
+				ASRBackend:              caps.ASRBackend,
+				LocalInferActive:        caps.LocalInferActive,
+				LocalInferOnline:        caps.LocalInferOnline,
+				LLMConfigured:           caps.LLMConfigured,
+				CorrectionEnabled:       caps.CorrectionEnabled,
+				CorrectionAudioGrounded: caps.CorrectionAudioGrounded,
+				CorrectionAudioMode:     caps.CorrectionAudioMode,
+				EmbeddingConfigured:     caps.EmbeddingConfigured,
+				VoiceprintEnabled:       caps.VoiceprintEnabled,
 			}
 		}),
 	)
@@ -571,16 +589,40 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		return fmt.Errorf("init app service: %w", err)
 	}
 
-	pipelineWorker, err := buildPipelineWorkerWithDeps(cfg, store, emb, vpResolved, vpThresholds, resolvedONNX, localInferMonitor, logger)
+	pipelineWorker, err := buildManagedPipelineWorker(effCfg, store, emb, vpResolved, vpThresholds, resolvedONNX, localInferMonitor, logger)
 	if err != nil {
 		return fmt.Errorf("init pipeline worker: %w", err)
 	}
 
-	if localInferMonitor != nil && pipelineWorker != nil {
-		wireLocalInferOnlineWake(ctx, localInferMonitor, store, pipelineWorker.Wake, logger)
-	}
+	settingsMgr.SetApplyHook(func(nextCfg config.Config) (func(), error) {
+		rp, monURL, monConfigured, err := buildRuntimeProviders(nextCfg, resolvedONNX, localInferMonitor)
+		if err != nil {
+			return nil, err
+		}
+		return func() {
+			localInferMonitor.Reconfigure(monURL, monConfigured)
+			if monURL != "" {
+				go func() {
+					probeCtx, cancel := context.WithTimeout(ctx, provider.DefaultLocalInferRemoteProbeTimeout)
+					defer cancel()
+					localInferMonitor.ProbeOnce(probeCtx)
+				}()
+			}
+			pipelineWorker.SwapRuntime(rp)
+			wakeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if woken, wakeErr := store.WakeDeferredJobs(wakeCtx, time.Now().UTC()); wakeErr != nil {
+				logger.Warn("wake deferred jobs after pipeline settings update failed", "err", wakeErr)
+			} else if woken > 0 {
+				logger.Info("woke deferred jobs after pipeline settings update", "woken_jobs", woken)
+			}
+			pipelineWorker.Wake()
+		}, nil
+	})
 
-	pullMgr, err := buildPullSyncManager(cfg, store, ingestSvc, loc, logger)
+	wireLocalInferOnlineWake(ctx, localInferMonitor, store, pipelineWorker.Wake, logger)
+
+	pullMgr, err := buildPullSyncManager(effCfg, store, ingestSvc, loc, logger)
 	if err != nil {
 		return fmt.Errorf("init pullsync manager: %w", err)
 	}
@@ -588,31 +630,32 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 
 	webHandler, err := web.New(web.Config{
 		Service:    appSvc,
-		ArchiveDir: cfg.ArchiveDir(),
-		AuthToken:  cfg.AuthToken,
+		ArchiveDir: effCfg.ArchiveDir(),
+		AuthToken:  effCfg.AuthToken,
 		Logger:     logger,
 	})
 	if err != nil {
 		return fmt.Errorf("init web UI handler: %w", err)
 	}
 
-	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	listener, err := net.Listen("tcp", effCfg.ListenAddr)
 	if err != nil {
-		return fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
+		return fmt.Errorf("listen %s: %w", effCfg.ListenAddr, err)
 	}
 
 	var handlerOpts = []httpapi.HandlerOption{
 		httpapi.WithService(appSvc),
 		httpapi.WithPullSync(pullMgr),
-		httpapi.WithInboxDir(cfg.InboxDir),
+		httpapi.WithPipelineSettings(settingsMgr),
+		httpapi.WithInboxDir(effCfg.InboxDir),
 		httpapi.WithWebHandler(webHandler),
 		httpapi.WithCapabilities(func() httpapi.Capabilities {
-			return buildCapabilitiesSnapshot(cfg, localInferMonitor, vpResolved)
+			return buildCapabilitiesSnapshot(settingsMgr.EffectiveConfig(), localInferMonitor, vpResolved)
 		}),
 		httpapi.WithLocalInferProbe(func(probeCtx context.Context) {
 			if localInferMonitor != nil {
 				st := localInferMonitor.Status()
-				if st.LastCheckedAt.IsZero() || time.Since(st.LastCheckedAt) >= 200*time.Millisecond {
+				if st.URL != "" && (st.LastCheckedAt.IsZero() || time.Since(st.LastCheckedAt) >= 200*time.Millisecond) {
 					localInferMonitor.ProbeOnce(probeCtx)
 				}
 			}
@@ -623,8 +666,8 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 	}
 	handler := httpapi.NewHandler(
 		ingestSvc,
-		cfg.AuthToken,
-		cfg.MaxUploadBytes,
+		effCfg.AuthToken,
+		effCfg.MaxUploadBytes,
 		logger,
 		handlerOpts...,
 	)
@@ -637,28 +680,27 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 	}
 
 	var wg sync.WaitGroup
-	if localInferMonitor != nil {
-		wg.Go(func() {
-			localInferMonitor.Run(ctx)
-		})
-	}
+	wg.Go(func() {
+		localInferMonitor.Run(ctx)
+	})
 	wg.Go(func() {
 		watcher.Run(ctx)
 	})
 	if pipelineWorker != nil {
-		caps := buildCapabilitiesSnapshot(cfg, localInferMonitor, vpResolved)
+		curCfg := settingsMgr.EffectiveConfig()
+		caps := buildCapabilitiesSnapshot(curCfg, localInferMonitor, vpResolved)
 		logger.Info("pipeline worker enabled",
 			"asr_backend", cmp.Or(caps.ASRBackend, "none"),
 			"asr_configured", caps.ASRConfigured,
 			"local_infer_active", caps.LocalInferActive,
 			"local_infer_online", caps.LocalInferOnline,
-			"vad_mode", cfg.VADMode,
-			"workers", cfg.PipelineWorkers,
+			"vad_mode", curCfg.VADMode,
+			"workers", curCfg.PipelineWorkers,
 			"embedding_enabled", caps.EmbeddingConfigured,
 			"llm_enabled", caps.LLMConfigured,
 			"correction_enabled", caps.CorrectionEnabled,
-			"correction_audio_grounded", cfg.CorrectionAudioGrounded,
-			"correction_audio_mode", cfg.EffectiveCorrectionAudioMode(),
+			"correction_audio_grounded", curCfg.CorrectionAudioGrounded,
+			"correction_audio_mode", curCfg.EffectiveCorrectionAudioMode(),
 			"voiceprint_enabled", caps.VoiceprintEnabled,
 			"voiceprint_mode", vpResolved.mode,
 			"voiceprint_model_id", vpResolved.modelID,
@@ -836,6 +878,248 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.Embedd
 		TopK:          voiceprint.DefaultTopK,
 	}
 	return buildPipelineWorkerWithDeps(cfg, store, emb, vpResolved, vpThresholds, resolvedONNX, monitor, logger)
+}
+
+func resolveLocalInferMonitorTarget(cfg config.Config) (rootURL string, configured bool) {
+	if cfg.EffectiveASRProvider() == "local_infer" {
+		return cmp.Or(cfg.NormalizedLocalInferURL(), defaultLocalInferDiscoveryURL), true
+	}
+	if cfg.LocalInferConfigured() && cfg.EffectiveASRProvider() == "" {
+		return cfg.NormalizedLocalInferURL(), true
+	}
+	if cfg.ShouldAutoDiscoverLocalInfer() {
+		return defaultLocalInferDiscoveryURL, false
+	}
+	return "", false
+}
+
+func buildManagedLocalInferMonitor(cfg config.Config, logger *slog.Logger) *provider.LocalInferMonitor {
+	rootURL, configured := resolveLocalInferMonitorTarget(cfg)
+	timeout := provider.DefaultLocalInferProbeTimeout
+	if configured || rootURL != defaultLocalInferDiscoveryURL {
+		timeout = provider.DefaultLocalInferRemoteProbeTimeout
+	}
+	return provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
+		URL:          rootURL,
+		Configured:   configured,
+		ProbeTimeout: timeout,
+		PollInterval: defaultLocalInferDiscoveryInterval,
+		Logger:       logger,
+	})
+}
+
+func buildRuntimeProviders(
+	cfg config.Config,
+	resolvedONNX config.ResolvedONNX,
+	localInferMonitor *provider.LocalInferMonitor,
+) (pipeline.RuntimeProviders, string, bool, error) {
+	vadCfg := pipeline.VADConfig{
+		Mode:                   cfg.VADMode,
+		SileroBin:              resolvedONNX.Bin,
+		SileroModel:            resolvedONNX.VADModel,
+		SileroThreshold:        cfg.VADSileroThreshold,
+		MinGap:                 cfg.VADMinGap,
+		MaxEpisodeDuration:     cfg.VADMaxEpisodeDuration,
+		MinSpeechDuration:      cfg.VADMinSpeechDuration,
+		Padding:                cfg.VADPadding,
+		FFmpegNoiseDB:          cfg.VADFFmpegNoiseDB,
+		NearfieldFilterSources: cfg.VADNearfieldFilterSources,
+	}
+
+	var (
+		llmClient *provider.OpenAICompatLLM
+		llmCfg    provider.OpenAICompatLLMConfig
+		llm       provider.LLMProvider
+		err       error
+	)
+	if cfg.LLMEnabled() {
+		llmCfg = buildLLMProviderConfig(cfg)
+		llmClient, err = provider.NewOpenAICompatLLM(llmCfg)
+		if err != nil {
+			return pipeline.RuntimeProviders{}, "", false, err
+		}
+		llm = llmClient
+	}
+
+	var corrector provider.TranscriptCorrector
+	if cfg.CorrectionActive() {
+		corrCfg := buildCorrectionProviderConfig(cfg)
+		if llmClient != nil && sameLLMProviderConfig(llmCfg, corrCfg) {
+			corrector = llmClient
+		} else {
+			corrector, err = provider.NewOpenAICompatLLM(corrCfg)
+			if err != nil {
+				return pipeline.RuntimeProviders{}, "", false, fmt.Errorf("init transcript corrector: %w", err)
+			}
+		}
+	}
+
+	monURL, monConfigured := resolveLocalInferMonitorTarget(cfg)
+	effASR := cfg.EffectiveASRProvider()
+	autoDiscoverLocalInfer := effASR == "" && monURL != ""
+
+	rp := pipeline.RuntimeProviders{
+		LLM:                     llm,
+		Corrector:               corrector,
+		CorrectionAudioGrounded: cfg.CorrectionAudioGrounded,
+		CorrectionAudioMode:     cfg.EffectiveCorrectionAudioMode(),
+		VAD:                     vadCfg,
+	}
+
+	if (effASR == "" && !autoDiscoverLocalInfer) || effASR == "disabled" {
+		rp.SliceOnly = true
+		return rp, monURL, monConfigured, nil
+	}
+
+	switch {
+	case effASR == "local_infer" || autoDiscoverLocalInfer:
+		rootURL := cmp.Or(monURL, defaultLocalInferDiscoveryURL)
+		asr, err := provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
+			BaseURL:                 rootURL + "/v1",
+			APIKey:                  cfg.LocalInferAPIKey,
+			AllowEmptyAPIKey:        true,
+			Model:                   cmp.Or(cfg.ASRModel, config.DefaultLocalInferModel),
+			Language:                cfg.ASRLanguage,
+			ResponseFormat:          cfg.ASRResponseFormat,
+			AlwaysDiarize:           true,
+			SupportsNearfieldFilter: true,
+			Timeout:                 cfg.ASRTimeout,
+		})
+		if err != nil {
+			return pipeline.RuntimeProviders{}, "", false, err
+		}
+		rp.ASRProviderName = "local_infer"
+		rp.ASR = asr
+		rp.SerializeDualTrack = true
+		rp.VAD.LocalInferURL = rootURL
+		rp.VAD.LocalInferAPIKey = cfg.LocalInferAPIKey
+		vadMode := strings.ToLower(strings.TrimSpace(cfg.VADMode))
+		if autoDiscoverLocalInfer {
+			if localInferMonitor != nil {
+				rp.VAD.LocalInferActive = localInferMonitor.IsActive
+				if vadMode == "" || vadMode == "auto" {
+					rp.SliceReady = func() bool {
+						st := localInferMonitor.Status()
+						return !st.Active || st.Online
+					}
+				}
+			}
+		} else if localInferMonitor != nil && (vadMode == "" || vadMode == "auto") {
+			rp.SliceReady = localInferMonitor.IsOnline
+		}
+		if localInferMonitor != nil {
+			rp.ASRReady = localInferMonitor.IsOnline
+		}
+	case effASR == "openai_compat":
+		asr, err := provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
+			BaseURL:        cfg.ASRBaseURL,
+			APIKey:         cfg.ASRAPIKey,
+			Model:          cfg.ASRModel,
+			Language:       cfg.ASRLanguage,
+			ResponseFormat: cfg.ASRResponseFormat,
+			Timeout:        cfg.ASRTimeout,
+		})
+		if err != nil {
+			return pipeline.RuntimeProviders{}, "", false, err
+		}
+		rp.ASRProviderName = "openai_compat"
+		rp.ASR = asr
+	case effASR == "deepgram":
+		asr, err := provider.NewDeepgramASR(provider.DeepgramASRConfig{
+			BaseURL:  cfg.ASRBaseURL,
+			APIKey:   cfg.ASRAPIKey,
+			Model:    cfg.ASRModel,
+			Language: cfg.ASRLanguage,
+		})
+		if err != nil {
+			return pipeline.RuntimeProviders{}, "", false, err
+		}
+		rp.ASRProviderName = "deepgram"
+		rp.ASR = asr
+	case effASR == "seed_asr":
+		asr, err := provider.NewSeedASR(provider.SeedASRConfig{
+			BaseURL:    cfg.EffectiveSeedASRBaseURL(),
+			APIKey:     cfg.EffectiveSeedASRAPIKey(),
+			ResourceID: cfg.EffectiveSeedASRResourceID(),
+			Timeout:    cfg.EffectiveSeedASRTimeout(),
+			FFmpegBin:  cfg.FFmpegBin,
+		})
+		if err != nil {
+			return pipeline.RuntimeProviders{}, "", false, err
+		}
+		rp.ASRProviderName = "seed_asr"
+		rp.ASR = asr
+		rp.DualTrackMaxWindow = provider.SeedASRMaxWindowDuration
+		rp.SingleTrackMaxWindow = provider.SeedASRMaxWindowDuration
+		rp.ASRMaxRawBytes = provider.SeedASRMaxRawAudioBytes
+	default:
+		return pipeline.RuntimeProviders{}, "", false, fmt.Errorf("unsupported ASR provider %q", effASR)
+	}
+	return rp, monURL, monConfigured, nil
+}
+
+func buildManagedPipelineWorker(
+	cfg config.Config,
+	store *db.Store,
+	emb provider.EmbeddingProvider,
+	vpResolved resolvedVoiceprint,
+	vpThresholds voiceprint.MatchThresholds,
+	resolvedONNX config.ResolvedONNX,
+	localInferMonitor *provider.LocalInferMonitor,
+	logger *slog.Logger,
+) (*pipeline.Worker, error) {
+	vpCfg := pipeline.VoiceprintConfig{
+		Enabled:              vpResolved.active(),
+		ModelID:              vpResolved.modelID,
+		Extractor:            vpResolved.extractor,
+		Thresholds:           vpThresholds,
+		MaxSamplesPerSpeaker: cfg.VoiceprintMaxSamplesPerSpeaker,
+		Timeout:              cfg.VoiceprintTimeout,
+	}
+	if vpResolved.viaLocalInfer && localInferMonitor != nil && vpResolved.enabled && vpResolved.extractor != nil {
+		vpCfg.Enabled = true
+		vpCfg.ModelIDFunc = func() string {
+			return cmp.Or(strings.TrimSpace(vpResolved.modelID), localInferMonitor.Status().VoiceprintModelID)
+		}
+		vpCfg.Ready = func() bool {
+			st := localInferMonitor.Status()
+			return st.Online && cmp.Or(strings.TrimSpace(vpResolved.modelID), st.VoiceprintModelID) != ""
+		}
+	}
+
+	rp, _, _, err := buildRuntimeProviders(cfg, resolvedONNX, localInferMonitor)
+	if err != nil {
+		return nil, err
+	}
+	return pipeline.NewWorker(pipeline.WorkerConfig{
+		Store:                     store,
+		DataDir:                   cfg.DataDir,
+		SliceOnly:                 rp.SliceOnly,
+		AllowIdle:                 true,
+		ASRProviderName:           rp.ASRProviderName,
+		ASR:                       rp.ASR,
+		ASRReady:                  rp.ASRReady,
+		SliceReady:                rp.SliceReady,
+		SerializeDualTrack:        rp.SerializeDualTrack,
+		DualTrackMaxWindow:        rp.DualTrackMaxWindow,
+		SingleTrackMaxWindow:      rp.SingleTrackMaxWindow,
+		ASRMaxRawBytes:            rp.ASRMaxRawBytes,
+		Embedding:                 emb,
+		LLM:                       rp.LLM,
+		Corrector:                 rp.Corrector,
+		CorrectionMaxWindowTokens: cfg.CorrectionMaxWindowTokens,
+		CorrectionAudioGrounded:   rp.CorrectionAudioGrounded,
+		CorrectionAudioMode:       rp.CorrectionAudioMode,
+		ASRLanguage:               cfg.ASRLanguage,
+		FFmpegBin:                 cfg.FFmpegBin,
+		VAD:                       rp.VAD,
+		Voiceprint:                vpCfg,
+		ShortEpisodeMaxDuration:   cfg.ShortEpisodeMaxDuration,
+		Workers:                   cfg.PipelineWorkers,
+		LeaseTTL:                  cfg.PipelineLeaseTTL,
+		PollInterval:              cfg.PipelinePollInterval,
+		Logger:                    logger,
+	})
 }
 
 func buildPipelineWorkerWithDeps(

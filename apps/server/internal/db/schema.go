@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 	echo_segments_removed INTEGER NOT NULL DEFAULT 0,
 	echo_bleed_ratio REAL NOT NULL DEFAULT 0,
 	audio_pruned INTEGER NOT NULL DEFAULT 0,
+	asr_provider TEXT NOT NULL DEFAULT '',
+	correction_mode TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -374,6 +376,12 @@ CREATE TABLE IF NOT EXISTS pull_sync_items (
 	PRIMARY KEY (source_name, external_id)
 );
 
+CREATE TABLE IF NOT EXISTS runtime_settings (
+	key TEXT PRIMARY KEY,
+	value_json TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
 `
 
 const schemaIndexesSQL = `
@@ -534,6 +542,14 @@ func ensureSessionsColumns(ctx context.Context, conn *sql.Conn) error {
 		{
 			name: "audio_pruned",
 			ddl:  `ALTER TABLE sessions ADD COLUMN audio_pruned INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "asr_provider",
+			ddl:  `ALTER TABLE sessions ADD COLUMN asr_provider TEXT NOT NULL DEFAULT ''`,
+		},
+		{
+			name: "correction_mode",
+			ddl:  `ALTER TABLE sessions ADD COLUMN correction_mode TEXT NOT NULL DEFAULT ''`,
 		},
 	}
 	for _, col := range additions {

@@ -192,14 +192,16 @@ type LocalInferMonitorConfig struct {
 }
 
 type LocalInferMonitor struct {
-	url          string
-	configured   bool
-	probeTimeout time.Duration
 	pollInterval time.Duration
-	client       *http.Client
 	logger       *slog.Logger
 
 	mu                sync.RWMutex
+	url               string
+	configured        bool
+	probeTimeout      time.Duration
+	client            *http.Client
+	customHTTPClient  bool
+	gen               uint64
 	onOnline          func(LocalInferStatus)
 	probeFlight       *localInferProbeFlight
 	discovered        bool
@@ -235,6 +237,7 @@ func NewLocalInferMonitor(cfg LocalInferMonitorConfig) *LocalInferMonitor {
 		pollInterval = DefaultLocalInferDiscoveryInterval
 	}
 	client := cfg.HTTPClient
+	customClient := client != nil
 	if client == nil {
 		client = &http.Client{
 			Timeout: probeTimeout,
@@ -248,20 +251,75 @@ func NewLocalInferMonitor(cfg LocalInferMonitorConfig) *LocalInferMonitor {
 		logger = slog.Default()
 	}
 	return &LocalInferMonitor{
-		url:          trimmedURL,
-		configured:   cfg.Configured,
-		probeTimeout: probeTimeout,
-		pollInterval: pollInterval,
-		client:       client,
-		logger:       logger,
-		onOnline:     cfg.OnOnline,
+		url:              trimmedURL,
+		configured:       cfg.Configured,
+		probeTimeout:     probeTimeout,
+		pollInterval:     pollInterval,
+		client:           client,
+		customHTTPClient: customClient,
+		logger:           logger,
+		onOnline:         cfg.OnOnline,
 	}
+}
+
+// Reconfigure atomically updates the monitored local-infer target URL and configured state
+// without restarting the server. Pass an empty url to pause active probing.
+func (m *LocalInferMonitor) Reconfigure(rawURL string, configured bool) {
+	if m == nil {
+		return
+	}
+	trimmedURL := strings.TrimRight(strings.TrimSpace(rawURL), "/")
+	if lower := strings.ToLower(trimmedURL); strings.HasSuffix(lower, "/v1") {
+		trimmedURL = strings.TrimRight(trimmedURL[:len(trimmedURL)-3], "/")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.url == trimmedURL && m.configured == configured {
+		return
+	}
+	m.gen++
+	m.url = trimmedURL
+	m.configured = configured
+	m.probeFlight = nil
+	if !m.customHTTPClient {
+		if configured || !isLoopbackURL(trimmedURL) {
+			m.probeTimeout = DefaultLocalInferRemoteProbeTimeout
+		} else {
+			m.probeTimeout = DefaultLocalInferProbeTimeout
+		}
+		m.client = &http.Client{
+			Timeout: m.probeTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	// Reset cached status from the previous target so stale health never leaks across URL changes.
+	m.discovered = false
+	m.online = false
+	m.device = ""
+	m.vadBackend = ""
+	m.asrBackend = ""
+	m.diarizerBackend = ""
+	m.modelsLoaded = false
+	m.activeJobs = 0
+	m.queuedJobs = 0
+	m.maxQueueSize = 0
+	m.voiceprintModelID = ""
+	m.voiceprintDim = 0
+	m.runtime = nil
+	m.pipeline = nil
+	m.lastCheckedAt = time.Time{}
+	m.lastError = ""
 }
 
 func (m *LocalInferMonitor) ProbeTimeout() time.Duration {
 	if m == nil {
 		return 0
 	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.probeTimeout
 }
 
@@ -330,6 +388,11 @@ func (m *LocalInferMonitor) ProbeOnce(ctx context.Context) LocalInferStatus {
 	}
 
 	m.mu.Lock()
+	if m.url == "" {
+		st := m.statusLocked()
+		m.mu.Unlock()
+		return st
+	}
 	if flight := m.probeFlight; flight != nil {
 		m.mu.Unlock()
 		select {
@@ -341,22 +404,34 @@ func (m *LocalInferMonitor) ProbeOnce(ctx context.Context) LocalInferStatus {
 	}
 	flight := &localInferProbeFlight{done: make(chan struct{})}
 	m.probeFlight = flight
+	targetURL := m.url
+	probeTimeout := m.probeTimeout
+	client := m.client
+	gen := m.gen
 	m.mu.Unlock()
 
 	// Run the actual HTTP probe on an independent timeout context so a caller cancelling its
 	// own HTTP request (e.g., closing the desktop settings window) never aborts the shared
 	// health check or falsely marks a healthy local-infer node offline.
 	go func() {
-		probeCtx, cancel := context.WithTimeout(context.Background(), m.probeTimeout)
+		probeCtx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 		defer cancel()
 
-		health, probeErr := ProbeLocalInferHealthDetail(probeCtx, m.url, m.client)
+		health, probeErr := ProbeLocalInferHealthDetail(probeCtx, targetURL, client)
 		ok := probeErr == nil
 		checkedAt := time.Now().UTC()
 
 		m.mu.Lock()
+		if m.gen != gen {
+			// Target was reconfigured while this probe was in flight; discard stale result.
+			flight.st = m.statusLocked()
+			m.mu.Unlock()
+			close(flight.done)
+			return
+		}
 		wasOnline := m.online
 		wasDiscovered := m.discovered
+		configured := m.configured
 		onOnline := m.onOnline
 		m.lastCheckedAt = checkedAt
 		if ok {
@@ -397,16 +472,16 @@ func (m *LocalInferMonitor) ProbeOnce(ctx context.Context) LocalInferStatus {
 		// so ProbeOnce callers observe completed recovery callbacks without risk of deadlock.
 		defer close(flight.done)
 
-		if ok && !m.configured && !wasDiscovered {
+		if ok && !configured && !wasDiscovered {
 			m.logger.Info("discovered local heard-local-infer service",
-				"url", m.url,
+				"url", targetURL,
 				"device", cmp.Or(health.Device, "unknown"),
 				"voiceprint_model_id", health.VoiceprintModelID,
 			)
-		} else if ok && !wasOnline && (m.configured || wasDiscovered) {
-			m.logger.Info("heard-local-infer online", "url", m.url)
+		} else if ok && !wasOnline && (configured || wasDiscovered) {
+			m.logger.Info("heard-local-infer online", "url", targetURL)
 		} else if !ok && wasOnline {
-			m.logger.Warn("heard-local-infer went offline", "url", m.url, "err", probeErr)
+			m.logger.Warn("heard-local-infer went offline", "url", targetURL, "err", probeErr)
 		}
 		if ok && !wasOnline && onOnline != nil {
 			onOnline(st)

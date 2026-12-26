@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -44,6 +45,8 @@ type WorkerConfig struct {
 	Store                     *db.Store
 	DataDir                   string
 	SliceOnly                 bool
+	AllowIdle                 bool
+	ASRProviderName           string
 	ASR                       provider.ASRProvider
 	ASRReady                  func() bool
 	SliceReady                func() bool
@@ -74,28 +77,54 @@ type WorkerConfig struct {
 	Now                       func() time.Time
 }
 
+// RuntimeProviders holds the hot-swappable ASR, LLM, Corrector, and VAD settings
+// for a running pipeline.Worker. Callers swap the entire bundle atomically via
+// Worker.SwapRuntime so in-flight jobs finish on their captured immutable snapshot
+// while newly claimed jobs immediately pick up the new providers.
+type RuntimeProviders struct {
+	SliceOnly               bool
+	ASRProviderName         string
+	ASR                     provider.ASRProvider
+	ASRReady                func() bool
+	SliceReady              func() bool
+	SerializeDualTrack      bool
+	DualTrackMaxWindow      time.Duration
+	SingleTrackMaxWindow    time.Duration
+	ASRMaxRawBytes          int64
+	LLM                     provider.LLMProvider
+	Corrector               provider.TranscriptCorrector
+	CorrectionAudioGrounded bool
+	CorrectionAudioMode     string
+	VAD                     VADConfig
+}
+
+type workerRuntime struct {
+	sliceOnly               bool
+	claimTypes              []string
+	asrProviderName         string
+	asr                     provider.ASRProvider
+	asrReady                func() bool
+	sliceReady              func() bool
+	serializeDualTrack      bool
+	asrSem                  chan struct{}
+	dualTrackMaxWindow      time.Duration
+	singleTrackMaxWindow    time.Duration
+	asrMaxRawBytes          int64
+	llm                     provider.LLMProvider
+	corrector               provider.TranscriptCorrector
+	correctionAudioGrounded bool
+	correctionAudioMode     string
+	vad                     VADConfig
+}
+
 type Worker struct {
 	store                     *db.Store
 	dataDir                   string
-	sliceOnly                 bool
-	claimTypes                []string
-	asr                       provider.ASRProvider
-	asrReady                  func() bool
-	sliceReady                func() bool
-	serializeDualTrack        bool
-	asrSem                    chan struct{}
-	dualTrackMaxWindow        time.Duration
-	singleTrackMaxWindow      time.Duration
-	asrMaxRawBytes            int64
+	runtime                   atomic.Pointer[workerRuntime]
 	embedding                 provider.EmbeddingProvider
-	llm                       provider.LLMProvider
-	corrector                 provider.TranscriptCorrector
 	correctionMaxWindowTokens int
-	correctionAudioGrounded   bool
-	correctionAudioMode       string
 	asrLanguage               string
 	ffmpegBin                 string
-	vad                       VADConfig
 	vadDetector               VADDetector
 	voiceprint                VoiceprintConfig
 	shortEpisodeMaxDuration   time.Duration
@@ -111,32 +140,28 @@ type Worker struct {
 	now                       func() time.Time
 }
 
-func NewWorker(cfg WorkerConfig) (*Worker, error) {
-	if cfg.Store == nil {
-		return nil, errors.New("pipeline store is required")
-	}
-	if strings.TrimSpace(cfg.DataDir) == "" {
-		return nil, errors.New("pipeline data directory is required")
-	}
-	vadCfg := normalizeVADConfig(cfg.VAD)
-	vpCfg := normalizeVoiceprintConfig(cfg.Voiceprint)
-	vadEnabled := vadCfg.Mode != "disabled" || cfg.VADDetector != nil
-	vpConfigured := vpCfg.Enabled && vpCfg.Extractor != nil && (vpCfg.ModelID != "" || vpCfg.ModelIDFunc != nil)
+func buildWorkerRuntime(
+	rp RuntimeProviders,
+	hasVADDetector bool,
+	hasEmbedding bool,
+	vpConfigured bool,
+) *workerRuntime {
+	vadCfg := normalizeVADConfig(rp.VAD)
+	vadEnabled := vadCfg.Mode != "disabled" || hasVADDetector
 
 	var claimTypes []string
-	hasCognitive := cfg.LLM != nil || cfg.Embedding != nil || cfg.Corrector != nil
 	appendCognitiveClaims := func() {
-		if cfg.Corrector != nil {
+		if rp.Corrector != nil {
 			claimTypes = append(claimTypes, "rerun_correct")
 		}
-		if cfg.LLM != nil {
+		if rp.LLM != nil {
 			claimTypes = append(claimTypes, "rerun_summarize")
 		}
-		if cfg.Embedding != nil {
+		if hasEmbedding {
 			claimTypes = append(claimTypes, "rerun_embed")
 		}
 	}
-	if cfg.SliceOnly {
+	if rp.SliceOnly || rp.ASR == nil {
 		if vadEnabled {
 			claimTypes = append(claimTypes, "slice")
 		}
@@ -144,23 +169,85 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		if vpConfigured {
 			claimTypes = append(claimTypes, "voiceprint")
 		}
-		if len(claimTypes) == 0 {
-			return nil, errors.New("slice-only pipeline worker requires VAD, voiceprint, or cognitive providers to be enabled")
-		}
 	} else {
-		if cfg.ASR == nil && !vpConfigured && !hasCognitive {
-			return nil, errors.New("pipeline ASR provider is required")
-		}
-		if cfg.ASR != nil {
-			claimTypes = append(claimTypes, "slice", "transcribe")
-		} else if vadEnabled {
-			claimTypes = append(claimTypes, "slice")
-		}
+		claimTypes = append(claimTypes, "slice", "transcribe")
 		appendCognitiveClaims()
 		if vpConfigured {
 			claimTypes = append(claimTypes, "voiceprint")
 		}
 	}
+
+	dualTrackMaxWindow := rp.DualTrackMaxWindow
+	if dualTrackMaxWindow <= 0 {
+		dualTrackMaxWindow = defaultDualTrackMaxWindow
+	}
+	var asrSem chan struct{}
+	if rp.SerializeDualTrack {
+		asrSem = make(chan struct{}, 1)
+	}
+	corrAudioMode := strings.ToLower(strings.TrimSpace(rp.CorrectionAudioMode))
+	if corrAudioMode != "manual" {
+		corrAudioMode = "auto"
+	}
+
+	return &workerRuntime{
+		sliceOnly:               rp.SliceOnly,
+		claimTypes:              claimTypes,
+		asrProviderName:         strings.ToLower(strings.TrimSpace(rp.ASRProviderName)),
+		asr:                     rp.ASR,
+		asrReady:                rp.ASRReady,
+		sliceReady:              rp.SliceReady,
+		serializeDualTrack:      rp.SerializeDualTrack,
+		asrSem:                  asrSem,
+		dualTrackMaxWindow:      dualTrackMaxWindow,
+		singleTrackMaxWindow:    rp.SingleTrackMaxWindow,
+		asrMaxRawBytes:          rp.ASRMaxRawBytes,
+		llm:                     rp.LLM,
+		corrector:               rp.Corrector,
+		correctionAudioGrounded: rp.CorrectionAudioGrounded,
+		correctionAudioMode:     corrAudioMode,
+		vad:                     vadCfg,
+	}
+}
+
+func NewWorker(cfg WorkerConfig) (*Worker, error) {
+	if cfg.Store == nil {
+		return nil, errors.New("pipeline store is required")
+	}
+	if strings.TrimSpace(cfg.DataDir) == "" {
+		return nil, errors.New("pipeline data directory is required")
+	}
+	vpCfg := normalizeVoiceprintConfig(cfg.Voiceprint)
+	vpConfigured := vpCfg.Enabled && vpCfg.Extractor != nil && (vpCfg.ModelID != "" || vpCfg.ModelIDFunc != nil)
+	hasCognitive := cfg.LLM != nil || cfg.Embedding != nil || cfg.Corrector != nil
+
+	rt := buildWorkerRuntime(RuntimeProviders{
+		SliceOnly:               cfg.SliceOnly,
+		ASRProviderName:         cfg.ASRProviderName,
+		ASR:                     cfg.ASR,
+		ASRReady:                cfg.ASRReady,
+		SliceReady:              cfg.SliceReady,
+		SerializeDualTrack:      cfg.SerializeDualTrack,
+		DualTrackMaxWindow:      cfg.DualTrackMaxWindow,
+		SingleTrackMaxWindow:    cfg.SingleTrackMaxWindow,
+		ASRMaxRawBytes:          cfg.ASRMaxRawBytes,
+		LLM:                     cfg.LLM,
+		Corrector:               cfg.Corrector,
+		CorrectionAudioGrounded: cfg.CorrectionAudioGrounded,
+		CorrectionAudioMode:     cfg.CorrectionAudioMode,
+		VAD:                     cfg.VAD,
+	}, cfg.VADDetector != nil, cfg.Embedding != nil, vpConfigured)
+
+	if !cfg.AllowIdle {
+		if cfg.SliceOnly {
+			if len(rt.claimTypes) == 0 {
+				return nil, errors.New("slice-only pipeline worker requires VAD, voiceprint, or cognitive providers to be enabled")
+			}
+		} else if cfg.ASR == nil && !vpConfigured && !hasCognitive {
+			return nil, errors.New("pipeline ASR provider is required")
+		}
+	}
+
 	workers := cfg.Workers
 	if workers <= 0 {
 		workers = 1
@@ -192,14 +279,6 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	if computeMaxBackoff < computeBaseBackoff {
 		computeMaxBackoff = computeBaseBackoff
 	}
-	dualTrackMaxWindow := cfg.DualTrackMaxWindow
-	if dualTrackMaxWindow <= 0 {
-		dualTrackMaxWindow = defaultDualTrackMaxWindow
-	}
-	var asrSem chan struct{}
-	if cfg.SerializeDualTrack {
-		asrSem = make(chan struct{}, 1)
-	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -212,32 +291,13 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	if corrMaxWindowTokens <= 0 {
 		corrMaxWindowTokens = DefaultCorrectionMaxWindowTokens
 	}
-	corrAudioMode := strings.ToLower(strings.TrimSpace(cfg.CorrectionAudioMode))
-	if corrAudioMode != "manual" {
-		corrAudioMode = "auto"
-	}
-	return &Worker{
+	w := &Worker{
 		store:                     cfg.Store,
 		dataDir:                   cfg.DataDir,
-		sliceOnly:                 cfg.SliceOnly,
-		claimTypes:                claimTypes,
-		asr:                       cfg.ASR,
-		asrReady:                  cfg.ASRReady,
-		sliceReady:                cfg.SliceReady,
-		serializeDualTrack:        cfg.SerializeDualTrack,
-		asrSem:                    asrSem,
-		dualTrackMaxWindow:        dualTrackMaxWindow,
-		singleTrackMaxWindow:      cfg.SingleTrackMaxWindow,
-		asrMaxRawBytes:            cfg.ASRMaxRawBytes,
 		embedding:                 cfg.Embedding,
-		llm:                       cfg.LLM,
-		corrector:                 cfg.Corrector,
 		correctionMaxWindowTokens: corrMaxWindowTokens,
-		correctionAudioGrounded:   cfg.CorrectionAudioGrounded,
-		correctionAudioMode:       corrAudioMode,
 		asrLanguage:               cmp.Or(strings.TrimSpace(cfg.ASRLanguage), "zh"),
 		ffmpegBin:                 cmp.Or(strings.TrimSpace(cfg.FFmpegBin), "ffmpeg"),
-		vad:                       vadCfg,
 		vadDetector:               cfg.VADDetector,
 		voiceprint:                vpCfg,
 		shortEpisodeMaxDuration:   max(time.Duration(0), cfg.ShortEpisodeMaxDuration),
@@ -251,7 +311,22 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		wakeCh:                    make(chan struct{}, workers),
 		logger:                    logger,
 		now:                       nowFn,
-	}, nil
+	}
+	w.runtime.Store(rt)
+	return w, nil
+}
+
+// SwapRuntime atomically replaces the worker's ASR / LLM / Corrector / VAD runtime
+// snapshot and nudges idle poll loops. In-flight jobs continue safely on the snapshot
+// they captured at job start; newly claimed jobs immediately use the swapped providers.
+func (w *Worker) SwapRuntime(rp RuntimeProviders) {
+	if w == nil {
+		return
+	}
+	vpConfigured := w.voiceprint.Enabled && w.voiceprint.Extractor != nil && (w.voiceprint.ModelID != "" || w.voiceprint.ModelIDFunc != nil)
+	next := buildWorkerRuntime(rp, w.vadDetector != nil, w.embedding != nil, vpConfigured)
+	w.runtime.Store(next)
+	w.Wake()
 }
 
 // Wake nudges idle worker poll loops to check the queue immediately (for example
@@ -306,12 +381,15 @@ func (w *Worker) runLoop(ctx context.Context) {
 	}
 }
 
-func (w *Worker) effectiveClaimTypes() []string {
-	asrOK := w.asrReady == nil || w.asrReady()
-	sliceOK := w.sliceReady == nil || w.sliceReady()
+func (w *Worker) effectiveClaimTypes(rt *workerRuntime) []string {
+	if rt == nil || len(rt.claimTypes) == 0 {
+		return nil
+	}
+	asrOK := rt.asrReady == nil || rt.asrReady()
+	sliceOK := rt.sliceReady == nil || rt.sliceReady()
 	vpOK := w.voiceprintReady()
-	filtered := make([]string, 0, len(w.claimTypes))
-	for _, jt := range w.claimTypes {
+	filtered := make([]string, 0, len(rt.claimTypes))
+	for _, jt := range rt.claimTypes {
 		switch jt {
 		case "transcribe":
 			if !asrOK {
@@ -332,7 +410,8 @@ func (w *Worker) effectiveClaimTypes() []string {
 }
 
 func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
-	claimTypes := w.effectiveClaimTypes()
+	rt := w.runtime.Load()
+	claimTypes := w.effectiveClaimTypes(rt)
 	if len(claimTypes) == 0 {
 		return false, nil
 	}
@@ -344,13 +423,16 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	if err := w.executeJob(ctx, job); err != nil {
+	if err := w.executeJob(ctx, rt, job); err != nil {
 		return true, err
 	}
 	return true, nil
 }
 
-func (w *Worker) executeJob(ctx context.Context, job db.Job) error {
+func (w *Worker) executeJob(ctx context.Context, rt *workerRuntime, job db.Job) error {
+	if rt == nil {
+		rt = w.runtime.Load()
+	}
 	jobCtx, cancelJob := context.WithCancelCause(ctx)
 	defer cancelJob(nil)
 
@@ -383,20 +465,20 @@ func (w *Worker) executeJob(ctx context.Context, job db.Job) error {
 	var err error
 	switch job.JobType {
 	case "slice":
-		err = w.runSliceJob(jobCtx, job)
+		err = w.runSliceJob(jobCtx, rt, job)
 	case "voiceprint":
 		err = w.runVoiceprintJob(jobCtx, job)
 	case "rerun_summarize":
-		err = w.runStageRerunSummarize(jobCtx, job)
+		err = w.runStageRerunSummarize(jobCtx, rt, job)
 	case "rerun_embed":
 		err = w.runStageRerunEmbed(jobCtx, job)
 	case "rerun_correct":
-		err = w.runStageRerunCorrect(jobCtx, job)
+		err = w.runStageRerunCorrect(jobCtx, rt, job)
 	default:
-		if w.asr == nil {
+		if rt.asr == nil {
 			err = permanentErrorf("pipeline ASR provider is disabled")
 		} else {
-			err = w.runPipeline(jobCtx, job)
+			err = w.runPipeline(jobCtx, rt, job)
 		}
 	}
 	if err == nil {
@@ -481,7 +563,7 @@ func (w *Worker) executeJob(ctx context.Context, job db.Job) error {
 	return err
 }
 
-func (w *Worker) runSliceJob(ctx context.Context, job db.Job) error {
+func (w *Worker) runSliceJob(ctx context.Context, rt *workerRuntime, job db.Job) error {
 	raw, err := w.store.GetRawRecording(ctx, job.RawRecordingID)
 	if err != nil {
 		return permanentErrorf("load raw recording %s: %w", job.RawRecordingID, err)
@@ -516,7 +598,7 @@ func (w *Worker) runSliceJob(ctx context.Context, job db.Job) error {
 
 	detector := w.vadDetector
 	if detector == nil {
-		detector, err = NewVADDetector(w.vad, w.ffmpegBin, w.logger)
+		detector, err = NewVADDetector(rt.vad, w.ffmpegBin, w.logger)
 		if err != nil {
 			return err
 		}
@@ -526,7 +608,7 @@ func (w *Worker) runSliceJob(ctx context.Context, job db.Job) error {
 		return err
 	}
 	vadCtx := ctx
-	if w.vad.ShouldNearfieldFilter(raw.SourceType) {
+	if rt.vad.ShouldNearfieldFilter(raw.SourceType) {
 		vadCtx = WithVADNearfieldFilter(ctx, true)
 	}
 	speechSegs, err := detector.DetectSpeech(vadCtx, audioPath, totalDurMs)
@@ -537,7 +619,7 @@ func (w *Worker) runSliceJob(ctx context.Context, job db.Job) error {
 	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "slicing", w.now()); err != nil {
 		return err
 	}
-	episodes := BuildEpisodes(speechSegs, totalDurMs, w.vad)
+	episodes := BuildEpisodes(speechSegs, totalDurMs, rt.vad)
 
 	defaultKind := db.SessionKindConversation
 	if raw.SourceType == "phone_memo" {
@@ -585,7 +667,7 @@ func (w *Worker) runSliceJob(ctx context.Context, job db.Job) error {
 	})
 }
 
-func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
+func (w *Worker) runPipeline(ctx context.Context, rt *workerRuntime, job db.Job) error {
 	asset, err := w.store.GetAudioAsset(ctx, job.AssetID)
 	if err != nil {
 		return permanentErrorf("load audio asset %s: %w", job.AssetID, err)
@@ -595,7 +677,7 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 	}
 
 	var snap db.SessionTranscriptSnapshot
-	requireCorrection := w.corrector != nil
+	requireCorrection := rt.corrector != nil
 	if asset.ASRDone {
 		snap, err = w.store.LoadSessionTranscriptForFinalize(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, requireCorrection, w.now())
 		if err != nil {
@@ -716,7 +798,7 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 
 			if useDualSplit {
 				trackDurMs := max(asset.DurationMs, probedDurationMs)
-				snap, err = w.runDualTrackASR(ctx, job, asset, leftPath, rightPath, leftSilent, leftDone, rightDone, trackDurMs, offsetMs, hotwords, nowStr, tmpDir)
+				snap, err = w.runDualTrackASR(ctx, rt, job, asset, leftPath, rightPath, leftSilent, leftDone, rightDone, trackDurMs, offsetMs, hotwords, nowStr, tmpDir)
 				if err != nil {
 					return err
 				}
@@ -731,8 +813,8 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 				if useClipExtract {
 					clipDurMs = asset.SourceEndMs - max(int64(0), asset.SourceOffsetMs)
 				}
-				nearfieldFilter := !originallyDualTrack && asset.ChannelLayout != "dual_me_remote" && w.vad.ShouldNearfieldFilter(sess.SourceType)
-				rawSegs, err := w.transcribeTrackWithWindows(ctx, asrPath, clipDurMs, w.singleTrackMaxWindow, true, nearfieldFilter, hotwords, tmpDir)
+				nearfieldFilter := !originallyDualTrack && asset.ChannelLayout != "dual_me_remote" && rt.vad.ShouldNearfieldFilter(sess.SourceType)
+				rawSegs, err := w.transcribeTrackWithWindows(ctx, rt, asrPath, clipDurMs, rt.singleTrackMaxWindow, true, nearfieldFilter, hotwords, tmpDir)
 				if err != nil {
 					return fmt.Errorf("transcribe mixed audio: %w", err)
 				}
@@ -774,12 +856,17 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 				job.SessionID = snap.Session.ID
 				asset.CorrectionDone = false
 			}
+			if rt.asrProviderName != "" {
+				if metaErr := w.store.UpdateSessionProcessingMetadata(ctx, job.SessionID, rt.asrProviderName, "", w.now()); metaErr != nil {
+					w.logger.Warn("record session asr_provider failed", "session_id", job.SessionID, "err", metaErr)
+				}
+			}
 		}
 	}
 
-	if w.corrector != nil && !asset.CorrectionDone {
+	if rt.corrector != nil && !asset.CorrectionDone {
 		var corrDone bool
-		snap, corrDone, err = w.correctAssetTranscript(ctx, job, asset, snap)
+		snap, corrDone, err = w.correctAssetTranscript(ctx, rt, job, asset, snap)
 		if err != nil {
 			return err
 		}
@@ -855,9 +942,9 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			summaryOut = BuildLightweightShortSummary(sess, asset, segments, speakerStats)
 			updateSummary = true
 			updateKind = db.IsValidSessionKind(summaryOut.Kind)
-		} else if w.llm != nil && len(segments) > 0 {
+		} else if rt.llm != nil && len(segments) > 0 {
 			sumReq := BuildSummarizeRequestWithContext(sess, segments, speakerStats, preMatch.displayNames, knownContacts)
-			sumRes, err := w.llm.Summarize(ctx, sumReq)
+			sumRes, err := rt.llm.Summarize(ctx, sumReq)
 			if err != nil {
 				return fmt.Errorf("summarize transcript: %w", err)
 			}
@@ -929,21 +1016,21 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 	return nil
 }
 
-func (w *Worker) shouldUseAudioGroundedCorrection(rerunMode bool) bool {
-	if !w.correctionAudioGrounded {
+func (rt *workerRuntime) shouldUseAudioGroundedCorrection(rerunMode bool) bool {
+	if rt == nil || !rt.correctionAudioGrounded {
 		return false
 	}
-	if w.correctionAudioMode == "manual" {
+	if rt.correctionAudioMode == "manual" {
 		return rerunMode
 	}
 	return true
 }
 
-func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, asset db.AudioAsset, snap db.SessionTranscriptSnapshot) (db.SessionTranscriptSnapshot, bool, error) {
-	return w.correctAssetTranscriptWithMode(ctx, job, asset, snap, false)
+func (w *Worker) correctAssetTranscript(ctx context.Context, rt *workerRuntime, job db.Job, asset db.AudioAsset, snap db.SessionTranscriptSnapshot) (db.SessionTranscriptSnapshot, bool, error) {
+	return w.correctAssetTranscriptWithMode(ctx, rt, job, asset, snap, false)
 }
 
-func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, job db.Job, asset db.AudioAsset, snap db.SessionTranscriptSnapshot, rerunMode bool) (db.SessionTranscriptSnapshot, bool, error) {
+func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerRuntime, job db.Job, asset db.AudioAsset, snap db.SessionTranscriptSnapshot, rerunMode bool) (db.SessionTranscriptSnapshot, bool, error) {
 	assetID := asset.ID
 	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "correcting", w.now()); err != nil {
 		return db.SessionTranscriptSnapshot{}, false, err
@@ -1106,7 +1193,7 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, job db.Job,
 			req.AudioData = mp3Bytes
 		}
 
-		res, corrErr := w.corrector.CorrectTranscript(ctx, req)
+		res, corrErr := rt.corrector.CorrectTranscript(ctx, req)
 		if corrErr != nil {
 			if ctx.Err() != nil {
 				return context.Cause(ctx)
@@ -1129,7 +1216,7 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, job db.Job,
 		return nil
 	}
 
-	useAudio := w.shouldUseAudioGroundedCorrection(rerunMode)
+	useAudio := rt.shouldUseAudioGroundedCorrection(rerunMode)
 	var audioPath string
 	if useAudio {
 		resolvedPath, resolveErr := ResolveArchivedAudioPath(w.dataDir, asset.StoragePath)
@@ -1278,11 +1365,21 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, job db.Job,
 		)
 	}
 
+	corrModeLabel := "text"
+	if useAudio {
+		corrModeLabel = "audio_grounded"
+	}
 	if rerunMode {
 		saved, err := w.store.ReplaceAssetCorrections(ctx, job.ID, job.LeaseToken, job.SessionID, assetID, updatesByID, w.now())
+		if err == nil {
+			_ = w.store.UpdateSessionProcessingMetadata(ctx, job.SessionID, "", corrModeLabel, w.now())
+		}
 		return saved, err == nil, err
 	}
 	saved, err := w.store.SaveAssetCorrectionsWithStatus(ctx, job.ID, job.LeaseToken, job.SessionID, assetID, updatesByID, markDone, w.now())
+	if err == nil && markDone {
+		_ = w.store.UpdateSessionProcessingMetadata(ctx, job.SessionID, "", corrModeLabel, w.now())
+	}
 	return saved, markDone && err == nil, err
 }
 
@@ -1294,8 +1391,8 @@ func namespaceChunkSpeakerLabel(chunkIndex int, label string) string {
 	return fmt.Sprintf("c%d_%s", chunkIndex, lbl)
 }
 
-func (w *Worker) runStageRerunSummarize(ctx context.Context, job db.Job) error {
-	if w.llm == nil {
+func (w *Worker) runStageRerunSummarize(ctx context.Context, rt *workerRuntime, job db.Job) error {
+	if rt.llm == nil {
 		return permanentErrorf("LLM provider is not configured for summarize rerun")
 	}
 	sess, err := w.store.GetSession(ctx, job.SessionID)
@@ -1325,7 +1422,7 @@ func (w *Worker) runStageRerunSummarize(ctx context.Context, job db.Job) error {
 	replaceDrafts := false
 	if len(segments) > 0 {
 		sumReq := BuildSummarizeRequestWithContext(sess, segments, speakerStats, preMatch.displayNames, knownContacts)
-		sumRes, err := w.llm.Summarize(ctx, sumReq)
+		sumRes, err := rt.llm.Summarize(ctx, sumReq)
 		if err != nil {
 			return fmt.Errorf("summarize transcript rerun: %w", err)
 		}
@@ -1419,8 +1516,8 @@ func (w *Worker) runStageRerunEmbed(ctx context.Context, job db.Job) error {
 	return nil
 }
 
-func (w *Worker) runStageRerunCorrect(ctx context.Context, job db.Job) error {
-	if w.corrector == nil {
+func (w *Worker) runStageRerunCorrect(ctx context.Context, rt *workerRuntime, job db.Job) error {
+	if rt.corrector == nil {
 		return permanentErrorf("transcript corrector is not configured for correct rerun")
 	}
 	sess, err := w.store.GetSession(ctx, job.SessionID)
@@ -1442,7 +1539,7 @@ func (w *Worker) runStageRerunCorrect(ctx context.Context, job db.Job) error {
 			return err
 		}
 		var corrDone bool
-		snap, corrDone, err = w.correctAssetTranscriptWithMode(ctx, job, a, snap, true)
+		snap, corrDone, err = w.correctAssetTranscriptWithMode(ctx, rt, job, a, snap, true)
 		if err != nil {
 			return err
 		}
@@ -1501,12 +1598,12 @@ func (w *Worker) runStageRerunCorrect(ctx context.Context, job db.Job) error {
 		updateSummary := false
 		updateKind := false
 		replaceDrafts := false
-		if w.llm != nil && len(segments) > 0 {
+		if rt.llm != nil && len(segments) > 0 {
 			if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "summarizing", w.now()); err != nil {
 				return err
 			}
 			sumReq := BuildSummarizeRequestWithContext(sess, segments, speakerStats, preMatch.displayNames, knownContacts)
-			sumRes, err := w.llm.Summarize(ctx, sumReq)
+			sumRes, err := rt.llm.Summarize(ctx, sumReq)
 			if err != nil {
 				return fmt.Errorf("summarize transcript after correct rerun: %w", err)
 			}
@@ -1651,38 +1748,39 @@ func (w *Worker) loadHotwordTerms(ctx context.Context) ([]string, error) {
 	return terms, nil
 }
 
-func (w *Worker) transcribeWithGate(ctx context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
-	if w.asrSem != nil {
+func (w *Worker) transcribeWithGate(ctx context.Context, rt *workerRuntime, req provider.ASRRequest) ([]provider.ASRSegment, error) {
+	if rt.asrSem != nil {
 		select {
-		case w.asrSem <- struct{}{}:
-			defer func() { <-w.asrSem }()
+		case rt.asrSem <- struct{}{}:
+			defer func() { <-rt.asrSem }()
 		case <-ctx.Done():
 			return nil, context.Cause(ctx)
 		}
 	}
-	return w.asr.Transcribe(ctx, req)
+	return rt.asr.Transcribe(ctx, req)
 }
 
 func (w *Worker) planDualTrackWindows(ctx context.Context, trackPath string, trackDurMs int64) ([]SpeechSegment, error) {
-	return w.planTrackWindows(ctx, trackPath, trackDurMs, w.dualTrackMaxWindow.Milliseconds())
+	rt := w.runtime.Load()
+	return w.planTrackWindows(ctx, rt, trackPath, trackDurMs, rt.dualTrackMaxWindow.Milliseconds())
 }
 
-func (w *Worker) planTrackWindows(ctx context.Context, trackPath string, trackDurMs, maxWinMs int64) ([]SpeechSegment, error) {
+func (w *Worker) planTrackWindows(ctx context.Context, rt *workerRuntime, trackPath string, trackDurMs, maxWinMs int64) ([]SpeechSegment, error) {
 	if maxWinMs <= 0 || trackDurMs <= maxWinMs {
 		return []SpeechSegment{{StartMs: 0, EndMs: trackDurMs}}, nil
 	}
 
 	detector := w.vadDetector
-	if detector == nil && w.vad.Mode != "disabled" {
-		if det, err := NewVADDetector(w.vad, w.ffmpegBin, w.logger); err == nil {
+	if detector == nil && rt.vad.Mode != "disabled" {
+		if det, err := NewVADDetector(rt.vad, w.ffmpegBin, w.logger); err == nil {
 			detector = det
 		}
 	}
 	if detector == nil {
 		detector = &FFmpegSilenceVAD{
 			FFmpegBin:          w.ffmpegBin,
-			NoiseDB:            w.vad.FFmpegNoiseDB,
-			MinSilenceDuration: computeFFmpegSilenceDuration(w.vad),
+			NoiseDB:            rt.vad.FFmpegNoiseDB,
+			MinSilenceDuration: computeFFmpegSilenceDuration(rt.vad),
 		}
 	}
 
@@ -1705,7 +1803,7 @@ func (w *Worker) planTrackWindows(ctx context.Context, trackPath string, trackDu
 	if len(speech) == 0 {
 		return nil, nil
 	}
-	return buildTrackASRWindows(speech, trackDurMs, maxWinMs, w.vad.Padding.Milliseconds()), nil
+	return buildTrackASRWindows(speech, trackDurMs, maxWinMs, rt.vad.Padding.Milliseconds()), nil
 }
 
 const minByteBudgetWindowMs int64 = 60_000
@@ -1726,19 +1824,19 @@ func effectiveTrackMaxWindowMs(trackPath string, trackDurMs, maxWinMs, maxBytes 
 	return effMaxWinMs
 }
 
-func (w *Worker) transcribeSingleTrack(ctx context.Context, trackPath string, trackDurMs int64, diarize bool, hotwords []string, tmpDir string) ([]provider.ASRSegment, error) {
-	return w.transcribeTrackWithWindows(ctx, trackPath, trackDurMs, w.dualTrackMaxWindow, diarize, false, hotwords, tmpDir)
+func (w *Worker) transcribeSingleTrack(ctx context.Context, rt *workerRuntime, trackPath string, trackDurMs int64, diarize bool, hotwords []string, tmpDir string) ([]provider.ASRSegment, error) {
+	return w.transcribeTrackWithWindows(ctx, rt, trackPath, trackDurMs, rt.dualTrackMaxWindow, diarize, false, hotwords, tmpDir)
 }
 
-func (w *Worker) transcribeTrackWithWindows(ctx context.Context, trackPath string, trackDurMs int64, maxWindow time.Duration, diarize, nearfieldFilter bool, hotwords []string, tmpDir string) ([]provider.ASRSegment, error) {
-	if trackDurMs <= 0 && (maxWindow > 0 || w.asrMaxRawBytes > 0) {
+func (w *Worker) transcribeTrackWithWindows(ctx context.Context, rt *workerRuntime, trackPath string, trackDurMs int64, maxWindow time.Duration, diarize, nearfieldFilter bool, hotwords []string, tmpDir string) ([]provider.ASRSegment, error) {
+	if trackDurMs <= 0 && (maxWindow > 0 || rt.asrMaxRawBytes > 0) {
 		if probe, err := ingest.ProbeAudio(ctx, trackPath); err == nil && probe.DurationMs > 0 {
 			trackDurMs = probe.DurationMs
 		}
 	}
-	maxWinMs := effectiveTrackMaxWindowMs(trackPath, trackDurMs, maxWindow.Milliseconds(), w.asrMaxRawBytes)
+	maxWinMs := effectiveTrackMaxWindowMs(trackPath, trackDurMs, maxWindow.Milliseconds(), rt.asrMaxRawBytes)
 	if maxWinMs <= 0 || trackDurMs <= maxWinMs {
-		return w.transcribeWithGate(ctx, provider.ASRRequest{
+		return w.transcribeWithGate(ctx, rt, provider.ASRRequest{
 			AudioPath:       trackPath,
 			Language:        w.asrLanguage,
 			Diarize:         diarize,
@@ -1747,7 +1845,7 @@ func (w *Worker) transcribeTrackWithWindows(ctx context.Context, trackPath strin
 		})
 	}
 
-	windows, err := w.planTrackWindows(ctx, trackPath, trackDurMs, maxWinMs)
+	windows, err := w.planTrackWindows(ctx, rt, trackPath, trackDurMs, maxWinMs)
 	if err != nil {
 		return nil, err
 	}
@@ -1755,7 +1853,7 @@ func (w *Worker) transcribeTrackWithWindows(ctx context.Context, trackPath strin
 		return nil, nil
 	}
 	if len(windows) == 1 && windows[0].StartMs == 0 && windows[0].EndMs >= trackDurMs {
-		return w.transcribeWithGate(ctx, provider.ASRRequest{
+		return w.transcribeWithGate(ctx, rt, provider.ASRRequest{
 			AudioPath:       trackPath,
 			Language:        w.asrLanguage,
 			Diarize:         diarize,
@@ -1783,7 +1881,7 @@ func (w *Worker) transcribeTrackWithWindows(ctx context.Context, trackPath strin
 		if err := ExtractSpeechClipOpus(ctx, w.ffmpegBin, trackPath, winPath, win.StartMs, win.EndMs); err != nil {
 			return nil, fmt.Errorf("extract track window %d [%d..%d]: %w", i, win.StartMs, win.EndMs, err)
 		}
-		segs, asrErr := w.transcribeWithGate(ctx, provider.ASRRequest{
+		segs, asrErr := w.transcribeWithGate(ctx, rt, provider.ASRRequest{
 			AudioPath:       winPath,
 			Language:        w.asrLanguage,
 			Diarize:         diarize,
@@ -1930,6 +2028,7 @@ func (w *Worker) finalizeCheckpointedDualTrack(ctx context.Context, job db.Job, 
 
 func (w *Worker) runDualTrackASR(
 	ctx context.Context,
+	rt *workerRuntime,
 	job db.Job,
 	asset db.AudioAsset,
 	leftPath, rightPath string,
@@ -1952,7 +2051,7 @@ func (w *Worker) runDualTrackASR(
 			}
 			assetSegments = segs
 		} else {
-			rightSegs, trErr := w.transcribeSingleTrack(ctx, rightPath, trackDurMs, true, hotwords, tmpDir)
+			rightSegs, trErr := w.transcribeSingleTrack(ctx, rt, rightPath, trackDurMs, true, hotwords, tmpDir)
 			if trErr != nil {
 				return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe right track: %w", trErr)
 			}
@@ -1967,7 +2066,7 @@ func (w *Worker) runDualTrackASR(
 			"session_id", job.SessionID,
 			"asset_id", asset.ID,
 		)
-		rightSegs, err := w.transcribeSingleTrack(ctx, rightPath, trackDurMs, true, hotwords, tmpDir)
+		rightSegs, err := w.transcribeSingleTrack(ctx, rt, rightPath, trackDurMs, true, hotwords, tmpDir)
 		if err != nil {
 			return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe right track: %w", err)
 		}
@@ -1984,7 +2083,7 @@ func (w *Worker) runDualTrackASR(
 			"session_id", job.SessionID,
 			"asset_id", asset.ID,
 		)
-		leftSegs, err := w.transcribeSingleTrack(ctx, leftPath, trackDurMs, false, hotwords, tmpDir)
+		leftSegs, err := w.transcribeSingleTrack(ctx, rt, leftPath, trackDurMs, false, hotwords, tmpDir)
 		if err != nil {
 			return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe left track: %w", err)
 		}
@@ -1995,8 +2094,8 @@ func (w *Worker) runDualTrackASR(
 		return w.finalizeCheckpointedDualTrack(ctx, job, asset)
 	}
 
-	if w.serializeDualTrack {
-		leftSegs, err := w.transcribeSingleTrack(ctx, leftPath, trackDurMs, false, hotwords, tmpDir)
+	if rt.serializeDualTrack {
+		leftSegs, err := w.transcribeSingleTrack(ctx, rt, leftPath, trackDurMs, false, hotwords, tmpDir)
 		if err != nil {
 			return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe left track: %w", err)
 		}
@@ -2005,7 +2104,7 @@ func (w *Worker) runDualTrackASR(
 			return db.SessionTranscriptSnapshot{}, err
 		}
 
-		rightSegs, err := w.transcribeSingleTrack(ctx, rightPath, trackDurMs, true, hotwords, tmpDir)
+		rightSegs, err := w.transcribeSingleTrack(ctx, rt, rightPath, trackDurMs, true, hotwords, tmpDir)
 		if err != nil {
 			return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe right track: %w", err)
 		}
@@ -2037,13 +2136,13 @@ func (w *Worker) runDualTrackASR(
 		})
 	}
 	wg.Go(func() {
-		leftSegs, leftErr = w.transcribeSingleTrack(subCtx, leftPath, trackDurMs, false, hotwords, tmpDir)
+		leftSegs, leftErr = w.transcribeSingleTrack(subCtx, rt, leftPath, trackDurMs, false, hotwords, tmpDir)
 		if leftErr != nil {
 			recordErr("left", leftErr)
 		}
 	})
 	wg.Go(func() {
-		rightSegs, rightErr = w.transcribeSingleTrack(subCtx, rightPath, trackDurMs, true, hotwords, tmpDir)
+		rightSegs, rightErr = w.transcribeSingleTrack(subCtx, rt, rightPath, trackDurMs, true, hotwords, tmpDir)
 		if rightErr != nil {
 			recordErr("right", rightErr)
 		}

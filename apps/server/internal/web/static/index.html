@@ -61,6 +61,9 @@
       <button class="tab" role="tab" aria-selected="false" data-tab="hotwords" type="button">
         热词表
       </button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="settings" type="button">
+        方案配置
+      </button>
       <button class="tab" role="tab" aria-selected="false" data-tab="ops" type="button">
         任务与同步
       </button>
@@ -214,6 +217,8 @@
                     <div id="detail-meta" class="meta-row"></div>
                   </div>
                   <div class="detail-head-actions">
+                    <span id="detail-asr-badge" class="badge badge-muted hidden"></span>
+                    <span id="detail-corr-badge" class="badge hidden"></span>
                     <span id="detail-kind" class="badge hidden"></span>
                     <span id="detail-status" class="badge"></span>
                     <button id="detail-edit-btn" class="btn btn-ghost btn-sm" type="button">编辑</button>
@@ -400,6 +405,249 @@
           <h3>已配置热词</h3>
           <div id="hotwords-list" class="hotwords-list"></div>
         </div>
+      </section>
+
+      <section id="panel-settings" class="panel hidden" data-panel="settings">
+        <div class="panel-header">
+          <div class="toolbar">
+            <h2>转写与校准方案</h2>
+            <span id="settings-active-badge" class="badge badge-muted">加载中...</span>
+          </div>
+          <div class="toolbar">
+            <span id="settings-updated-at" class="muted"></span>
+            <button id="settings-refresh-btn" class="btn btn-ghost" type="button">刷新</button>
+          </div>
+        </div>
+
+        <form id="pipeline-settings-form" class="settings-stack" autocomplete="off">
+          <div class="tier-grid">
+            <div id="tier-card-seed" class="card tier-card" data-tier="seed_asr">
+              <div class="tier-card-head">
+                <label class="tier-select-label">
+                  <input id="tier-radio-seed" type="radio" name="asr_mode" value="seed_asr">
+                  <span class="tier-title">档位 1 · 省心纯云端（Seed-ASR 2.0）</span>
+                </label>
+                <span id="tier-seed-badge" class="badge badge-muted">未选用</span>
+              </div>
+              <p class="muted tier-desc">火山引擎大模型录音文件识别 2.0：国内直连免代理，原生支持中英混说、说话人分离与词级时间戳，直接上传音频无需公网 URL。估算成本约 15–21 元/月（按日均 1–2 小时会议）。</p>
+              <div class="tier-fields">
+                <label class="field">
+                  <span class="field-label-row">
+                    <span>API Key</span>
+                    <span id="src-seed-api-key" class="badge badge-muted source-badge hidden"></span>
+                  </span>
+                  <input id="cfg-seed-api-key" class="input" type="password" placeholder="填写火山引擎 X-Api-Key" autocomplete="new-password" spellcheck="false">
+                  <span id="hint-seed-api-key" class="field-hint muted"></span>
+                </label>
+              </div>
+              <details id="tier-seed-advanced" class="tier-advanced">
+                <summary>高阶参数（Resource ID / Base URL）</summary>
+                <div class="tier-advanced-body">
+                  <label class="field">
+                    <span class="field-label-row">
+                      <span>Resource ID</span>
+                      <span id="src-seed-resource-id" class="badge badge-muted source-badge hidden"></span>
+                    </span>
+                    <input id="cfg-seed-resource-id" class="input" type="text" placeholder="volc.seedasr.auc" spellcheck="false">
+                  </label>
+                  <label class="field">
+                    <span class="field-label-row">
+                      <span>Base URL</span>
+                      <span id="src-seed-base-url" class="badge badge-muted source-badge hidden"></span>
+                    </span>
+                    <input id="cfg-seed-base-url" class="input" type="text" placeholder="openspeech.bytedance.com/api/v3/auc/bigmodel（留空用默认）" spellcheck="false">
+                  </label>
+                </div>
+              </details>
+              <div class="tier-card-foot">
+                <button id="test-seed-btn" class="btn btn-ghost btn-sm" type="button">测试连接</button>
+                <span id="test-seed-result" class="test-result hidden"></span>
+              </div>
+            </div>
+
+            <div id="tier-card-local" class="card tier-card" data-tier="local_infer">
+              <div class="tier-card-head">
+                <label class="tier-select-label">
+                  <input id="tier-radio-local" type="radio" name="asr_mode" value="local_infer">
+                  <span class="tier-title">档位 2 · 隐私纯本地（local-infer + CrispASR）</span>
+                </label>
+                <span id="tier-local-badge" class="badge badge-muted">未选用</span>
+              </div>
+              <p class="muted tier-desc">在自有 Mac / GPU 上运行 heard-local-infer（默认 VibeVoice-ASR + ForcedAligner），音频完全不出私网、零云端转写费用。</p>
+              <div id="tier-local-node-status" class="node-inline-status"></div>
+              <div class="tier-fields">
+                <label class="field">
+                  <span class="field-label-row">
+                    <span>节点地址</span>
+                    <span id="src-local-url" class="badge badge-muted source-badge hidden"></span>
+                  </span>
+                  <input id="cfg-local-url" class="input" type="text" placeholder="127.0.0.1:8090（同机默认）或 Tailscale 地址" spellcheck="false">
+                </label>
+                <label class="field">
+                  <span class="field-label-row">
+                    <span>API Key（本机回环可留空，跨机必填）</span>
+                    <span id="src-local-api-key" class="badge badge-muted source-badge hidden"></span>
+                  </span>
+                  <input id="cfg-local-api-key" class="input" type="password" placeholder="跨机访问时的 Bearer API Key" autocomplete="new-password" spellcheck="false">
+                  <span id="hint-local-api-key" class="field-hint muted"></span>
+                </label>
+              </div>
+              <div class="tier-card-foot">
+                <button id="test-local-btn" class="btn btn-ghost btn-sm" type="button">测试连接</button>
+                <span id="test-local-result" class="test-result hidden"></span>
+              </div>
+            </div>
+          </div>
+
+          <div id="tier-card-audio" class="card tier-card tier-overlay-card">
+            <div class="tier-card-head">
+              <div class="toolbar">
+                <span class="badge badge-vp">可选叠加</span>
+                <h3>档位 3 · 顶配音频精校（可叠加在档位 1 或 2 之上）</h3>
+              </div>
+              <span id="tier-audio-badge" class="badge badge-muted">未开启</span>
+            </div>
+            <p class="muted tier-desc">锁定前置 ASR 时间戳与说话人归属，仅将 4 分钟 16kHz MP3 原声窗与逐字稿一起发给多模态模型做稀疏错词校准，显著提升专有名词与远场含糊句准确率。</p>
+            <div class="overlay-controls">
+              <label class="fold-toggle-label">
+                <input id="cfg-corr-audio-grounded" type="checkbox">
+                <span>开启多模态带音频稀疏校准</span>
+                <span id="src-corr-audio-grounded" class="badge badge-muted source-badge hidden"></span>
+              </label>
+              <label class="fold-toggle-label">
+                <input id="cfg-corr-enabled" type="checkbox">
+                <span>启用错字校对</span>
+                <span id="src-corr-enabled" class="badge badge-muted source-badge hidden"></span>
+              </label>
+              <div id="cfg-corr-audio-mode-wrap" class="toolbar">
+                <div class="segmented" role="group" aria-label="音频精校触发模式">
+                  <button id="corr-mode-auto" class="seg-btn active" data-corr-audio-mode="auto" type="button">自动全量</button>
+                  <button id="corr-mode-manual" class="seg-btn" data-corr-audio-mode="manual" type="button">仅手动按需</button>
+                </div>
+                <span id="src-corr-audio-mode" class="badge badge-muted source-badge hidden"></span>
+              </div>
+            </div>
+            <div id="cfg-corr-audio-mode-hint" class="muted tier-hint"></div>
+            <div id="cfg-corr-inherit-note" class="muted tier-hint"></div>
+
+            <details id="tier-corr-advanced" class="tier-advanced">
+              <summary>单独覆盖精校模型 / 接口 / Key（默认继承下方基础 LLM）</summary>
+              <div class="tier-advanced-body form-grid">
+                <label class="field">
+                  <span class="field-label-row">
+                    <span>精校 Base URL</span>
+                    <span id="src-corr-base-url" class="badge badge-muted source-badge hidden"></span>
+                  </span>
+                  <input id="cfg-corr-base-url" class="input" type="text" placeholder="留空自动继承基础 LLM Base URL" spellcheck="false">
+                </label>
+                <label class="field">
+                  <span class="field-label-row">
+                    <span>精校 API Key</span>
+                    <span id="src-corr-api-key" class="badge badge-muted source-badge hidden"></span>
+                  </span>
+                  <input id="cfg-corr-api-key" class="input" type="password" placeholder="同源留空自动继承，跨源需单独填写" autocomplete="new-password" spellcheck="false">
+                  <span id="hint-corr-api-key" class="field-hint muted"></span>
+                </label>
+                <label class="field">
+                  <span class="field-label-row">
+                    <span>精校 Model</span>
+                    <span id="src-corr-model" class="badge badge-muted source-badge hidden"></span>
+                  </span>
+                  <input id="cfg-corr-model" class="input" type="text" placeholder="留空继承基础 LLM（音频精校需多模态模型）" spellcheck="false">
+                </label>
+                <label class="field">
+                  <span class="field-label-row">
+                    <span>Reasoning Effort</span>
+                    <span id="src-corr-reasoning-effort" class="badge badge-muted source-badge hidden"></span>
+                  </span>
+                  <select id="cfg-corr-reasoning-effort" class="input">
+                    <option value="">继承基础 LLM</option>
+                    <option value="none">none</option>
+                    <option value="minimal">minimal</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                    <option value="max">max</option>
+                    <option value="omit">omit（显式不传）</option>
+                  </select>
+                </label>
+              </div>
+            </details>
+            <div class="tier-card-foot">
+              <button id="test-corr-btn" class="btn btn-ghost btn-sm" type="button">测试精校模型</button>
+              <span id="test-corr-result" class="test-result hidden"></span>
+            </div>
+          </div>
+
+          <div id="tier-card-llm" class="card tier-card">
+            <div class="tier-card-head">
+              <h3>基础 LLM 配置（AI 纪要与精校默认继承）</h3>
+              <span id="tier-llm-badge" class="badge badge-muted">未配置</span>
+            </div>
+            <p class="muted tier-desc">用于会话 AI 纪要、关键结论与说话人姓名推断；档位 3 精校未单独覆盖时默认继承此处接口与密钥。</p>
+            <div class="form-grid">
+              <label class="field">
+                <span class="field-label-row">
+                  <span>Base URL</span>
+                  <span id="src-llm-base-url" class="badge badge-muted source-badge hidden"></span>
+                </span>
+                <input id="cfg-llm-base-url" class="input" type="text" placeholder="例如 api.openai.com/v1 或兼容 OpenAI 网关" spellcheck="false">
+              </label>
+              <label class="field">
+                <span class="field-label-row">
+                  <span>API Key</span>
+                  <span id="src-llm-api-key" class="badge badge-muted source-badge hidden"></span>
+                </span>
+                <input id="cfg-llm-api-key" class="input" type="password" placeholder="填写 OpenAI 兼容 API Key" autocomplete="new-password" spellcheck="false">
+                <span id="hint-llm-api-key" class="field-hint muted"></span>
+              </label>
+              <label class="field">
+                <span class="field-label-row">
+                  <span>Model</span>
+                  <span id="src-llm-model" class="badge badge-muted source-badge hidden"></span>
+                </span>
+                <input id="cfg-llm-model" class="input" type="text" placeholder="例如 gemini-2.5-flash / gpt-4o-mini" spellcheck="false">
+              </label>
+              <label class="field">
+                <span class="field-label-row">
+                  <span>Reasoning Effort</span>
+                  <span id="src-llm-reasoning-effort" class="badge badge-muted source-badge hidden"></span>
+                </span>
+                <select id="cfg-llm-reasoning-effort" class="input">
+                  <option value="">默认不传</option>
+                  <option value="none">none</option>
+                  <option value="minimal">minimal</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="xhigh">xhigh</option>
+                  <option value="max">max</option>
+                  <option value="omit">omit（显式不传）</option>
+                </select>
+              </label>
+            </div>
+            <div class="tier-card-foot">
+              <button id="test-llm-btn" class="btn btn-ghost btn-sm" type="button">测试 LLM 连接</button>
+              <span id="test-llm-result" class="test-result hidden"></span>
+            </div>
+          </div>
+
+          <div class="card settings-save-bar">
+            <div class="settings-save-left">
+              <label class="tier-select-label tier-disabled-option">
+                <input id="tier-radio-disabled" type="radio" name="asr_mode" value="disabled">
+                <span>暂不启用转写（仅归档排队）</span>
+                <span id="src-asr-mode" class="badge badge-muted source-badge hidden"></span>
+              </label>
+              <span class="muted">保存后进程内原子热切换，无需重启服务端；运行中任务安全完成，新任务立即生效。</span>
+            </div>
+            <div class="toolbar">
+              <button id="settings-reset-btn" class="btn btn-ghost" type="button">还原</button>
+              <button id="settings-save-btn" class="btn btn-primary" type="submit">保存并立即生效</button>
+            </div>
+          </div>
+        </form>
       </section>
 
       <section id="panel-ops" class="panel hidden" data-panel="ops">

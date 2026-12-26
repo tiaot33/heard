@@ -2,6 +2,8 @@
 
 `heard` 是一套**个人全场景语音记忆系统**：电脑端安静地双轨采集会议声音并自动上传，轻量 Go 服务端在单文件 SQLite 中完成转写、校对、跨设备去重、跨场声纹识别、摘要统计与混合检索，最后通过 **Streamable HTTP MCP** 与 **`SKILL.md`** 把语音记忆开放给你的 AI 助手，并通过内置离线 Web 管理台承接人工审阅与原声回听。
 
+> **让 AI 助手全自动帮你安装**：把 [`docs/ai-install.md`](docs/ai-install.md) 直接发给 Claude Code / Antigravity / Codex / Cursor，AI 会先自动探测你的硬件与依赖，再给出三档转写方案对照表（纯云端 Seed-ASR 2.0 / 纯本地 CrispASR / 顶配音频精校），你只需回答 2 个问题即可全自动完成部署与端到端验收。
+
 ---
 
 ## 系统如何协作

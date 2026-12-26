@@ -561,6 +561,8 @@ type SessionOverview struct {
 	EchoSegmentsRemoved  int                   `json:"echo_segments_removed,omitzero"`
 	EchoBleedRatio       float64               `json:"echo_bleed_ratio,omitzero"`
 	AudioPruned          bool                  `json:"audio_pruned,omitzero"`
+	ASRProvider          string                `json:"asr_provider,omitempty"`
+	CorrectionMode       string                `json:"correction_mode,omitempty"`
 	TranscriptTotalPages int                   `json:"transcript_total_pages"`
 	PendingDrafts        []PendingDraftSummary `json:"pending_drafts"`
 	PendingDraftsCount   int                   `json:"pending_drafts_count"`
@@ -733,6 +735,8 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 		EchoSegmentsRemoved:  qFlags.EchoSegmentsRemoved,
 		EchoBleedRatio:       qFlags.EchoBleedRatio,
 		AudioPruned:          qFlags.AudioPruned,
+		ASRProvider:          sess.ASRProvider,
+		CorrectionMode:       sess.CorrectionMode,
 		TranscriptTotalPages: len(pages),
 		PendingDrafts:        pendingDrafts,
 		PendingDraftsCount:   pendingCount,
@@ -1840,14 +1844,16 @@ func (s *Service) ListSpeakersDirectory(ctx context.Context, in ListSpeakersInpu
 }
 
 type PipelineRuntimeStatus struct {
-	ASRConfigured       bool   `json:"asr_configured"`
-	ASRBackend          string `json:"asr_backend,omitempty"`
-	LocalInferActive    bool   `json:"local_infer_active,omitzero"`
-	LocalInferOnline    bool   `json:"local_infer_online,omitzero"`
-	LLMConfigured       bool   `json:"llm_configured"`
-	CorrectionEnabled   bool   `json:"correction_enabled"`
-	EmbeddingConfigured bool   `json:"embedding_configured"`
-	VoiceprintEnabled   bool   `json:"voiceprint_enabled"`
+	ASRConfigured           bool   `json:"asr_configured"`
+	ASRBackend              string `json:"asr_backend,omitempty"`
+	LocalInferActive        bool   `json:"local_infer_active,omitzero"`
+	LocalInferOnline        bool   `json:"local_infer_online,omitzero"`
+	LLMConfigured           bool   `json:"llm_configured"`
+	CorrectionEnabled       bool   `json:"correction_enabled"`
+	CorrectionAudioGrounded bool   `json:"correction_audio_grounded,omitzero"`
+	CorrectionAudioMode     string `json:"correction_audio_mode,omitempty"`
+	EmbeddingConfigured     bool   `json:"embedding_configured"`
+	VoiceprintEnabled       bool   `json:"voiceprint_enabled"`
 }
 
 type PipelineJobCounts struct {

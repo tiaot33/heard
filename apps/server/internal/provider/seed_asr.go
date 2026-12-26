@@ -261,6 +261,35 @@ func (c *SeedASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegment,
 	return c.pollResult(jobCtx, outcome.reqID, req.Diarize)
 }
 
+// ProbeAuth verifies Seed-ASR 2.0 connectivity, API key authentication, and resource
+// entitlement by querying a fresh non-existent request ID on /query (never invokes
+// /submit and therefore never creates a billable transcription task).
+func (c *SeedASR) ProbeAuth(ctx context.Context) error {
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	reqID := newUUIDv4()
+	httpStatus, apiCode, apiMsg, retryAfter, rawBody, err := c.doRequest(probeCtx, c.queryURL, reqID, []byte("{}"))
+	if err != nil {
+		return err
+	}
+	if httpStatus >= 200 && httpStatus < 300 {
+		switch apiCode {
+		case "20000000", "20000001", "20000002", "20000003":
+			return nil
+		}
+	}
+	if isSeedTaskNotFound(httpStatus, apiCode, apiMsg) {
+		return nil
+	}
+	// Volcano Engine /query returns 45000001 (missing/invalid task) or 45000000 after
+	// auth & resource checks pass when the synthetic reqID has no task record.
+	if apiCode == "45000001" && !strings.Contains(strings.ToLower(apiMsg), "auth") && !strings.Contains(strings.ToLower(apiMsg), "resource") {
+		return nil
+	}
+	return c.seedStatusToAPIError(httpStatus, apiCode, apiMsg, retryAfter, rawBody)
+}
+
 func isSeedNativeCompressedAudio(audioPath string) bool {
 	switch strings.ToLower(filepath.Ext(audioPath)) {
 	case ".ogg", ".opus", ".mp3", ".m4a":

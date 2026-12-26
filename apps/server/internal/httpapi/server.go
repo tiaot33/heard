@@ -115,18 +115,20 @@ type LocalInferNodeStatus struct {
 }
 
 type Capabilities struct {
-	Version             string                `json:"version"`
-	MaxUploadBytes      int64                 `json:"max_upload_bytes"`
-	Timezone            string                `json:"timezone"`
-	ASRConfigured       bool                  `json:"asr_configured"`
-	ASRBackend          string                `json:"asr_backend"`
-	LocalInferActive    bool                  `json:"local_infer_active"`
-	LocalInferOnline    bool                  `json:"local_infer_online"`
-	LocalInfer          *LocalInferNodeStatus `json:"local_infer,omitempty"`
-	LLMConfigured       bool                  `json:"llm_configured"`
-	CorrectionEnabled   bool                  `json:"correction_enabled"`
-	EmbeddingConfigured bool                  `json:"embedding_configured"`
-	VoiceprintEnabled   bool                  `json:"voiceprint_enabled"`
+	Version                 string                `json:"version"`
+	MaxUploadBytes          int64                 `json:"max_upload_bytes"`
+	Timezone                string                `json:"timezone"`
+	ASRConfigured           bool                  `json:"asr_configured"`
+	ASRBackend              string                `json:"asr_backend"`
+	LocalInferActive        bool                  `json:"local_infer_active"`
+	LocalInferOnline        bool                  `json:"local_infer_online"`
+	LocalInfer              *LocalInferNodeStatus `json:"local_infer,omitempty"`
+	LLMConfigured           bool                  `json:"llm_configured"`
+	CorrectionEnabled       bool                  `json:"correction_enabled"`
+	CorrectionAudioGrounded bool                  `json:"correction_audio_grounded,omitzero"`
+	CorrectionAudioMode     string                `json:"correction_audio_mode,omitempty"`
+	EmbeddingConfigured     bool                  `json:"embedding_configured"`
+	VoiceprintEnabled       bool                  `json:"voiceprint_enabled"`
 }
 
 type OpsStatus struct {
@@ -160,6 +162,12 @@ func WithPullSync(mgr *pullsync.Manager) HandlerOption {
 	}
 }
 
+func WithPipelineSettings(mgr *PipelineSettingsManager) HandlerOption {
+	return func(h *Handler) {
+		h.pipelineSettings = mgr
+	}
+}
+
 func WithInboxDir(inboxDir string) HandlerOption {
 	return func(h *Handler) {
 		h.inboxDir = strings.TrimSpace(inboxDir)
@@ -178,6 +186,7 @@ type Handler struct {
 	svc                   *ingest.Service
 	appSvc                *service.Service
 	pullSync              *pullsync.Manager
+	pipelineSettings      *PipelineSettingsManager
 	capabilitiesFn        func() Capabilities
 	localInferProbeFn     func(context.Context)
 	jobsWakeFn            func()
@@ -257,6 +266,11 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("GET /api/v1/pullsync/{source}/items", h.requireAuth(h.handlePullSyncListItems))
 		h.mux.HandleFunc("DELETE /api/v1/pullsync/{source}/tombstones", h.requireAuth(h.handlePullSyncClearTombstones))
 		h.mux.HandleFunc("POST /api/v1/pullsync/plaud/token", h.requireAuth(h.handlePlaudTokenImport))
+	}
+	if h.pipelineSettings != nil {
+		h.mux.HandleFunc("GET /api/v1/settings/pipeline", h.requireAuth(h.handleGetPipelineSettings))
+		h.mux.HandleFunc("PUT /api/v1/settings/pipeline", h.requireAuth(h.handlePutPipelineSettings))
+		h.mux.HandleFunc("POST /api/v1/settings/pipeline/test", h.requireAuth(h.handleTestPipelineSettings))
 	}
 	if h.webHandler != nil {
 		h.webHandler.RegisterRoutes(h.mux)

@@ -123,6 +123,19 @@
     anker_lark: "Anker 飞书妙记 (anker_lark)",
   };
 
+  const ASR_PROVIDER_LABELS = {
+    seed_asr: "Seed-ASR 2.0",
+    local_infer: "本地 CrispASR",
+    openai_compat: "云端 ASR",
+    deepgram: "Deepgram",
+  };
+
+  const SETTINGS_SOURCE_LABELS = {
+    env_locked: "环境变量锁定",
+    db: "Web 已保存",
+    yaml: "来自 YAML",
+  };
+
   const state = {
     token: "",
     rememberToken: false,
@@ -177,6 +190,10 @@
     showSingletonClusters: false,
     voiceprintStatus: null,
     opsStatus: null,
+    asrBannerDismissed: false,
+    pipelineSettings: null,
+    settingsAudioMode: "auto",
+    settingsSaving: false,
     hotwords: [],
     hotwordSuggestions: [],
     jobStatusFilter: "",
@@ -210,6 +227,7 @@
     inlinePreviewReqSeq: 0,
     voiceprintStatusReqSeq: 0,
     opsStatusReqSeq: 0,
+    pipelineSettingsReqSeq: 0,
     hotwordsReqSeq: 0,
     hotwordSuggestionsReqSeq: 0,
     jobsReqSeq: 0,
@@ -512,20 +530,49 @@
   function renderCapabilitiesBanner(caps) {
     const banner = $("asr-unconfigured-banner");
     if (!banner) return;
-    if (!caps || caps.asr_configured) {
+    if (!caps || caps.asr_configured || state.asrBannerDismissed) {
       banner.classList.add("hidden");
+      banner.replaceChildren();
       banner.textContent = "";
       return;
     }
-    banner.textContent = "未配置转写服务（ASR）：当前录音和收件箱音频仍会正常归档排队。启动本机 heard-local-infer 或在 config.yaml 中配置 local_infer / asr 后将自动开始转写。";
-    banner.classList.remove("hidden");
+    banner.replaceChildren();
+    banner.className = "alert alert-warn banner-with-actions";
+    banner.appendChild(
+      el(
+        "span",
+        "",
+        "未配置转写方案（ASR）：当前录音和收件箱音频仍会正常归档排队，选择并配置云端 Seed-ASR 2.0 或本地 CrispASR 后将自动开始转写。"
+      )
+    );
+    const actions = el("div", "toolbar");
+    const goBtn = el("button", "btn btn-primary btn-sm", "前往方案配置 →");
+    goBtn.id = "asr-banner-goto-settings";
+    goBtn.type = "button";
+    goBtn.addEventListener("click", () => switchTab("settings"));
+    const dismissBtn = el("button", "btn btn-ghost btn-sm", "暂不提示");
+    dismissBtn.id = "asr-banner-dismiss";
+    dismissBtn.type = "button";
+    dismissBtn.addEventListener("click", () => {
+      state.asrBannerDismissed = true;
+      renderCapabilitiesBanner(state.capabilities);
+    });
+    actions.appendChild(goBtn);
+    actions.appendChild(dismissBtn);
+    banner.appendChild(actions);
   }
 
   async function loadCapabilities() {
     try {
       const caps = await apiFetch("/api/v1/capabilities");
       state.capabilities = caps || null;
+      if (state.capabilities && state.capabilities.asr_configured) {
+        state.asrBannerDismissed = false;
+      }
       renderCapabilitiesBanner(state.capabilities);
+      if (state.selectedSessionDetail) {
+        renderDetailRerunBar(state.selectedSessionDetail);
+      }
     } catch {
       renderCapabilitiesBanner(null);
     }
@@ -772,6 +819,7 @@
     state.inlinePreviewReqSeq += 1;
     state.voiceprintStatusReqSeq += 1;
     state.opsStatusReqSeq += 1;
+    state.pipelineSettingsReqSeq += 1;
     state.hotwordsReqSeq += 1;
     state.hotwordSuggestionsReqSeq += 1;
     state.jobsReqSeq += 1;
@@ -826,6 +874,10 @@
     state.showSingletonClusters = false;
     state.voiceprintStatus = null;
     state.opsStatus = null;
+    state.asrBannerDismissed = false;
+    state.pipelineSettings = null;
+    state.settingsAudioMode = "auto";
+    state.settingsSaving = false;
     state.hotwords = [];
     state.hotwordSuggestions = [];
     updateSpeakersDatalist();
@@ -872,6 +924,16 @@
     const dupList = $("detail-duplicate-sessions");
     if (dupList) dupList.replaceChildren();
     $("detail-title").textContent = "";
+    const detailAsr = $("detail-asr-badge");
+    if (detailAsr) {
+      detailAsr.textContent = "";
+      detailAsr.className = "badge badge-muted hidden";
+    }
+    const detailCorr = $("detail-corr-badge");
+    if (detailCorr) {
+      detailCorr.textContent = "";
+      detailCorr.className = "badge hidden";
+    }
     const detailKind = $("detail-kind");
     if (detailKind) {
       detailKind.textContent = "";
@@ -970,6 +1032,8 @@
       await Promise.all([loadSpeakersDirectory(), loadUnmatchedClusters({ silent: true })]);
     } else if (state.activeTab === "hotwords") {
       await loadHotwords();
+    } else if (state.activeTab === "settings") {
+      await loadPipelineSettings();
     } else if (state.activeTab === "ops") {
       await Promise.all([
         loadOpsStatus(),
@@ -1636,6 +1700,31 @@
     $("session-detail-content").classList.remove("hidden");
 
     $("detail-title").textContent = detail.title || detail.session_id;
+    const asrBadgeEl = $("detail-asr-badge");
+    if (asrBadgeEl) {
+      const asrProv = (detail.asr_provider || "").trim();
+      if (asrProv) {
+        asrBadgeEl.textContent = ASR_PROVIDER_LABELS[asrProv] || asrProv;
+        asrBadgeEl.className = "badge badge-muted";
+      } else {
+        asrBadgeEl.textContent = "";
+        asrBadgeEl.className = "badge badge-muted hidden";
+      }
+    }
+    const corrBadgeEl = $("detail-corr-badge");
+    if (corrBadgeEl) {
+      const corrMode = (detail.correction_mode || "").trim();
+      if (corrMode === "audio_grounded") {
+        corrBadgeEl.textContent = "已音频精校";
+        corrBadgeEl.className = "badge badge-ok";
+      } else if (corrMode === "text") {
+        corrBadgeEl.textContent = "已文本校对";
+        corrBadgeEl.className = "badge badge-muted";
+      } else {
+        corrBadgeEl.textContent = "";
+        corrBadgeEl.className = "badge hidden";
+      }
+    }
     const kindEl = $("detail-kind");
     if (kindEl) {
       if (detail.kind) {
@@ -1737,11 +1826,27 @@
     renderDetailSpeakers(detail);
   }
 
+  function isAudioGroundedEnabled() {
+    if (state.capabilities && typeof state.capabilities.correction_audio_grounded === "boolean") {
+      return state.capabilities.correction_audio_grounded;
+    }
+    const ps = state.pipelineSettings;
+    return Boolean(ps && ps.correction && ps.correction.enabled && ps.correction.audio_grounded);
+  }
+
   function renderDetailRerunBar(detail) {
     const bar = $("detail-rerun-bar");
     if (!bar) return;
     const canRerun = Boolean(detail && detail.status === "done");
     bar.classList.toggle("hidden", !canRerun);
+    const correctBtn = $("rerun-correct-btn");
+    if (correctBtn) {
+      const audioGrounded = isAudioGroundedEnabled();
+      correctBtn.textContent = audioGrounded ? "音频精校" : "重跑校对";
+      correctBtn.title = audioGrounded
+        ? "使用多模态模型结合原声重新校准逐字稿（不重新转写）"
+        : "使用 LLM 重新执行错字校对（不重新转写）";
+    }
     if (typeof bar.querySelectorAll === "function") {
       bar.querySelectorAll("[data-rerun-stage]").forEach((btn) => {
         btn.disabled = !canRerun;
@@ -1754,7 +1859,11 @@
     if (!state.token || !detail || detail.session_id !== state.selectedSessionId || detail.status !== "done") {
       return;
     }
-    const stageLabels = { correct: "错字校对", summarize: "AI 摘要", embed: "切块与向量化" };
+    const stageLabels = {
+      correct: isAudioGroundedEnabled() ? "音频精校" : "错字校对",
+      summarize: "AI 摘要",
+      embed: "切块与向量化",
+    };
     const bar = $("detail-rerun-bar");
     const buttons = bar && typeof bar.querySelectorAll === "function"
       ? Array.from(bar.querySelectorAll("[data-rerun-stage]"))
@@ -3977,6 +4086,500 @@
     }
   }
 
+  function renderSourceBadge(elId, source) {
+    const node = $(elId);
+    if (!node) return;
+    const label = SETTINGS_SOURCE_LABELS[source] || "";
+    if (!label) {
+      node.textContent = "";
+      node.className = "badge badge-muted source-badge hidden";
+      return;
+    }
+    node.textContent = label;
+    if (source === "env_locked") {
+      node.className = "badge badge-locked source-badge";
+    } else if (source === "db") {
+      node.className = "badge badge-ok source-badge";
+    } else {
+      node.className = "badge badge-muted source-badge";
+    }
+  }
+
+  function renderSecretHint(elId, configured, masked, inheritedNote = "") {
+    const node = $(elId);
+    if (!node) return;
+    if (configured) {
+      node.textContent = `已配置（${masked || "••••"}），留空将保持现有密钥不变`;
+    } else if (inheritedNote) {
+      node.textContent = inheritedNote;
+    } else {
+      node.textContent = "尚未配置密钥";
+    }
+  }
+
+  function getSelectedASRModeFromForm() {
+    const seedR = $("tier-radio-seed");
+    const localR = $("tier-radio-local");
+    const disabledR = $("tier-radio-disabled");
+    if (seedR && seedR.checked) return "seed_asr";
+    if (localR && localR.checked) return "local_infer";
+    if (disabledR && disabledR.checked) return "disabled";
+    return (state.pipelineSettings && state.pipelineSettings.asr_mode) || "disabled";
+  }
+
+  function updateSettingsVisualState() {
+    const mode = getSelectedASRModeFromForm();
+    const seedCard = $("tier-card-seed");
+    const localCard = $("tier-card-local");
+    const audioCard = $("tier-card-audio");
+    const seedBadge = $("tier-seed-badge");
+    const localBadge = $("tier-local-badge");
+    const audioBadge = $("tier-audio-badge");
+
+    if (seedCard) seedCard.classList.toggle("tier-card-selected", mode === "seed_asr");
+    if (localCard) localCard.classList.toggle("tier-card-selected", mode === "local_infer");
+    if (seedBadge) {
+      seedBadge.textContent = mode === "seed_asr" ? "当前选用" : "未选用";
+      seedBadge.className = mode === "seed_asr" ? "badge badge-ok" : "badge badge-muted";
+    }
+    if (localBadge) {
+      localBadge.textContent = mode === "local_infer" ? "当前选用" : "未选用";
+      localBadge.className = mode === "local_infer" ? "badge badge-ok" : "badge badge-muted";
+    }
+
+    const audioGroundedCb = $("cfg-corr-audio-grounded");
+    const corrEnabledCb = $("cfg-corr-enabled");
+    const audioOn = Boolean(audioGroundedCb && audioGroundedCb.checked);
+    const corrOn = Boolean(corrEnabledCb && corrEnabledCb.checked);
+    if (audioCard) audioCard.classList.toggle("tier-card-selected", audioOn);
+    if (audioBadge) {
+      if (audioOn) {
+        audioBadge.textContent = state.settingsAudioMode === "manual" ? "已开启 · 仅手动按需" : "已开启 · 自动全量";
+        audioBadge.className = "badge badge-ok";
+      } else if (corrOn) {
+        audioBadge.textContent = "纯文本校对";
+        audioBadge.className = "badge badge-muted";
+      } else {
+        audioBadge.textContent = "未开启";
+        audioBadge.className = "badge badge-muted";
+      }
+    }
+
+    const ps = state.pipelineSettings;
+    const modeLocked = Boolean(ps && ps.correction && ps.correction.audio_mode_source === "env_locked");
+    document.querySelectorAll("[data-corr-audio-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.corrAudioMode === state.settingsAudioMode);
+      btn.disabled = modeLocked || !audioOn;
+    });
+
+    const modeHint = $("cfg-corr-audio-mode-hint");
+    if (modeHint) {
+      if (!audioOn) {
+        modeHint.textContent = "关闭多模态音频精校时，常规按纯文本 LLM 校对（零音频 Token 开销）。";
+      } else if (state.settingsAudioMode === "manual") {
+        modeHint.textContent = "仅手动按需：日常自动流水线保持纯文本校对，在会话详情页点击「音频精校」按钮时才附带原声窗精校。";
+      } else {
+        modeHint.textContent = "自动全量：所有新入库会话自动附带 4 分钟 16kHz MP3 音频窗进行多模态稀疏校准。";
+      }
+    }
+
+    const inheritNote = $("cfg-corr-inherit-note");
+    if (inheritNote) {
+      const llmModel = ($("cfg-llm-model") && $("cfg-llm-model").value.trim()) || "";
+      const corrModel = ($("cfg-corr-model") && $("cfg-corr-model").value.trim()) || "";
+      const effModel = corrModel || llmModel;
+      inheritNote.textContent = corrModel
+        ? `当前使用单独覆盖模型：${corrModel}`
+        : (effModel ? `默认继承下方基础 LLM 配置（当前生效模型：${effModel}）` : "默认继承下方基础 LLM 配置（请先填写基础 LLM 或展开下方覆盖项）");
+    }
+  }
+
+  function renderLocalInferInlineNodeStatus(node) {
+    const box = $("tier-local-node-status");
+    if (!box) return;
+    box.replaceChildren();
+    if (!node || (!node.online && !node.url && !node.last_error)) {
+      box.appendChild(el("span", "badge badge-muted", "待检测"));
+      box.appendChild(el("span", "muted", "默认后端：VibeVoice-ASR + ForcedAligner（点击「测试连接」探测节点）"));
+      return;
+    }
+    box.appendChild(el("span", node.online ? "badge badge-ok" : "badge badge-err", node.online ? "节点在线" : "节点离线"));
+    const backendLabel = node.asr_backend || "VibeVoice-ASR + ForcedAligner";
+    if (node.online) {
+      const deviceText = node.device ? `设备：${node.device} · ` : "";
+      box.appendChild(el("span", "", `${deviceText}后端：${backendLabel}`));
+      if (node.voiceprint_model_id) {
+        box.appendChild(el("span", "badge badge-vp", `声纹：${node.voiceprint_model_id}`));
+      }
+    } else {
+      box.appendChild(el("span", "muted", node.last_error ? `最近探活：${node.last_error}` : "未连接到本机或远端 heard-local-infer"));
+    }
+  }
+
+  function renderPipelineSettings(data) {
+    if (!data) return;
+    const activeBadge = $("settings-active-badge");
+    if (activeBadge) {
+      const backend = (data.readiness && data.readiness.asr_backend) || "";
+      const audioReady = Boolean(data.readiness && data.readiness.audio_grounded_ready);
+      if (data.readiness && data.readiness.asr_configured) {
+        const baseLabel = ASR_PROVIDER_LABELS[backend] || backend;
+        activeBadge.textContent = audioReady ? `当前生效：${baseLabel} + 音频精校` : `当前生效：${baseLabel}`;
+        activeBadge.className = "badge badge-ok";
+      } else {
+        activeBadge.textContent = "当前未启用转写";
+        activeBadge.className = "badge badge-warn";
+      }
+    }
+    const updatedEl = $("settings-updated-at");
+    if (updatedEl) {
+      updatedEl.textContent = data.updated_at ? `上次保存：${formatDateTime(data.updated_at)}` : "";
+    }
+
+    const mode = data.asr_mode || "disabled";
+    const asrModeLocked = data.asr_mode_source === "env_locked";
+    const seedRadio = $("tier-radio-seed");
+    const localRadio = $("tier-radio-local");
+    const disabledRadio = $("tier-radio-disabled");
+    if (seedRadio) {
+      seedRadio.checked = mode === "seed_asr";
+      seedRadio.disabled = asrModeLocked;
+    }
+    if (localRadio) {
+      localRadio.checked = mode === "local_infer";
+      localRadio.disabled = asrModeLocked;
+    }
+    if (disabledRadio) {
+      disabledRadio.checked = mode !== "seed_asr" && mode !== "local_infer";
+      disabledRadio.disabled = asrModeLocked;
+    }
+    renderSourceBadge("src-asr-mode", data.asr_mode_source);
+
+    // Tier 1: Seed-ASR 2.0
+    const seed = data.seed_asr || {};
+    const seedKeyInput = $("cfg-seed-api-key");
+    if (seedKeyInput) {
+      seedKeyInput.value = "";
+      seedKeyInput.disabled = seed.api_key_source === "env_locked";
+      seedKeyInput.placeholder = seed.api_key_configured
+        ? `已配置 (${seed.api_key_masked || "••••"})，留空保持不变`
+        : "填写火山引擎 X-Api-Key";
+    }
+    renderSourceBadge("src-seed-api-key", seed.api_key_source);
+    renderSecretHint("hint-seed-api-key", seed.api_key_configured, seed.api_key_masked);
+
+    const seedResInput = $("cfg-seed-resource-id");
+    if (seedResInput) {
+      seedResInput.value = seed.resource_id || "volc.seedasr.auc";
+      seedResInput.disabled = seed.resource_id_source === "env_locked";
+    }
+    renderSourceBadge("src-seed-resource-id", seed.resource_id_source);
+
+    const seedUrlInput = $("cfg-seed-base-url");
+    if (seedUrlInput) {
+      seedUrlInput.value = seed.base_url || "";
+      seedUrlInput.disabled = seed.base_url_source === "env_locked";
+    }
+    renderSourceBadge("src-seed-base-url", seed.base_url_source);
+
+    // Tier 2: local-infer
+    const li = data.local_infer || {};
+    const liUrlInput = $("cfg-local-url");
+    if (liUrlInput) {
+      liUrlInput.value = li.url || "";
+      liUrlInput.disabled = li.url_source === "env_locked";
+    }
+    renderSourceBadge("src-local-url", li.url_source);
+
+    const liKeyInput = $("cfg-local-api-key");
+    if (liKeyInput) {
+      liKeyInput.value = "";
+      liKeyInput.disabled = li.api_key_source === "env_locked";
+      liKeyInput.placeholder = li.api_key_configured
+        ? `已配置 (${li.api_key_masked || "••••"})，留空保持不变`
+        : "本机回环可留空，跨机必填";
+    }
+    renderSourceBadge("src-local-api-key", li.api_key_source);
+    renderSecretHint("hint-local-api-key", li.api_key_configured, li.api_key_masked, "本机 127.0.0.1:8090 回环免密，跨机访问时填写");
+    renderLocalInferInlineNodeStatus(li.node);
+
+    // Base LLM
+    const llm = data.llm || {};
+    const llmBadge = $("tier-llm-badge");
+    if (llmBadge) {
+      const llmReady = Boolean(data.readiness && data.readiness.llm_ready);
+      llmBadge.textContent = llmReady ? `已就绪 · ${llm.model}` : "未配置";
+      llmBadge.className = llmReady ? "badge badge-ok" : "badge badge-muted";
+    }
+    const llmUrlInput = $("cfg-llm-base-url");
+    if (llmUrlInput) {
+      llmUrlInput.value = llm.base_url || "";
+      llmUrlInput.disabled = llm.base_url_source === "env_locked";
+    }
+    renderSourceBadge("src-llm-base-url", llm.base_url_source);
+
+    const llmKeyInput = $("cfg-llm-api-key");
+    if (llmKeyInput) {
+      llmKeyInput.value = "";
+      llmKeyInput.disabled = llm.api_key_source === "env_locked";
+      llmKeyInput.placeholder = llm.api_key_configured
+        ? `已配置 (${llm.api_key_masked || "••••"})，留空保持不变`
+        : "填写 OpenAI 兼容 API Key";
+    }
+    renderSourceBadge("src-llm-api-key", llm.api_key_source);
+    renderSecretHint("hint-llm-api-key", llm.api_key_configured, llm.api_key_masked);
+
+    const llmModelInput = $("cfg-llm-model");
+    if (llmModelInput) {
+      llmModelInput.value = llm.model || "";
+      llmModelInput.disabled = llm.model_source === "env_locked";
+    }
+    renderSourceBadge("src-llm-model", llm.model_source);
+
+    const llmReSelect = $("cfg-llm-reasoning-effort");
+    if (llmReSelect) {
+      llmReSelect.value = llm.reasoning_effort || "";
+      llmReSelect.disabled = llm.reasoning_effort_source === "env_locked";
+    }
+    renderSourceBadge("src-llm-reasoning-effort", llm.reasoning_effort_source);
+
+    // Tier 3: Correction / Audio-Grounded Overlay
+    const corr = data.correction || {};
+    const corrEnabledCb = $("cfg-corr-enabled");
+    if (corrEnabledCb) {
+      corrEnabledCb.checked = Boolean(corr.enabled);
+      corrEnabledCb.disabled = corr.enabled_source === "env_locked";
+    }
+    renderSourceBadge("src-corr-enabled", corr.enabled_source);
+
+    const corrAudioCb = $("cfg-corr-audio-grounded");
+    if (corrAudioCb) {
+      corrAudioCb.checked = Boolean(corr.audio_grounded);
+      corrAudioCb.disabled = corr.audio_grounded_source === "env_locked";
+    }
+    renderSourceBadge("src-corr-audio-grounded", corr.audio_grounded_source);
+
+    state.settingsAudioMode = corr.audio_mode === "manual" ? "manual" : "auto";
+    renderSourceBadge("src-corr-audio-mode", corr.audio_mode_source);
+
+    const corrUrlInput = $("cfg-corr-base-url");
+    if (corrUrlInput) {
+      corrUrlInput.value = corr.base_url || "";
+      corrUrlInput.disabled = corr.base_url_source === "env_locked";
+    }
+    renderSourceBadge("src-corr-base-url", corr.base_url_source);
+
+    const corrKeyInput = $("cfg-corr-api-key");
+    if (corrKeyInput) {
+      corrKeyInput.value = "";
+      corrKeyInput.disabled = corr.api_key_source === "env_locked";
+      corrKeyInput.placeholder = corr.api_key_configured
+        ? `已单独配置 (${corr.api_key_masked || "••••"})，留空保持不变`
+        : "留空自动继承同源基础 LLM Key";
+    }
+    renderSourceBadge("src-corr-api-key", corr.api_key_source);
+    renderSecretHint(
+      "hint-corr-api-key",
+      corr.api_key_configured,
+      corr.api_key_masked,
+      corr.api_key_effective_configured ? "当前继承基础 LLM API Key" : "尚未配置密钥"
+    );
+
+    const corrModelInput = $("cfg-corr-model");
+    if (corrModelInput) {
+      corrModelInput.value = corr.model || "";
+      corrModelInput.disabled = corr.model_source === "env_locked";
+    }
+    renderSourceBadge("src-corr-model", corr.model_source);
+
+    const corrReSelect = $("cfg-corr-reasoning-effort");
+    if (corrReSelect) {
+      corrReSelect.value = corr.reasoning_effort || "";
+      corrReSelect.disabled = corr.reasoning_effort_source === "env_locked";
+    }
+    renderSourceBadge("src-corr-reasoning-effort", corr.reasoning_effort_source);
+
+    updateSettingsVisualState();
+  }
+
+  async function loadPipelineSettings({ silent = false } = {}) {
+    if (!state.token) return;
+    if (!silent) showAlert("");
+    const seq = ++state.pipelineSettingsReqSeq;
+    try {
+      const data = await apiFetch("/api/v1/settings/pipeline");
+      if (seq !== state.pipelineSettingsReqSeq || !state.token) return;
+      state.pipelineSettings = data;
+      renderPipelineSettings(data);
+    } catch (err) {
+      if (seq !== state.pipelineSettingsReqSeq || !state.token) return;
+      if (!silent) showAlert(`加载方案配置失败：${err.message}`);
+    }
+  }
+
+  function buildPipelineSettingsPayload({ forTest = false } = {}) {
+    const ps = state.pipelineSettings || {};
+    const isLocked = (src) => !forTest && src === "env_locked";
+
+    const payload = {};
+    if (!forTest && !isLocked(ps.asr_mode_source)) {
+      payload.asr_mode = getSelectedASRModeFromForm();
+    }
+
+    const seed = ps.seed_asr || {};
+    const seedOut = {};
+    const seedKey = ($("cfg-seed-api-key") && $("cfg-seed-api-key").value.trim()) || "";
+    if (seedKey && !isLocked(seed.api_key_source)) seedOut.api_key = seedKey;
+    if (!isLocked(seed.resource_id_source) && $("cfg-seed-resource-id")) {
+      seedOut.resource_id = $("cfg-seed-resource-id").value.trim();
+    }
+    if (!isLocked(seed.base_url_source) && $("cfg-seed-base-url")) {
+      seedOut.base_url = $("cfg-seed-base-url").value.trim();
+    }
+    if (Object.keys(seedOut).length > 0) payload.seed_asr = seedOut;
+
+    const li = ps.local_infer || {};
+    const liOut = {};
+    if (!isLocked(li.url_source) && $("cfg-local-url")) {
+      liOut.url = $("cfg-local-url").value.trim();
+    }
+    const liKey = ($("cfg-local-api-key") && $("cfg-local-api-key").value.trim()) || "";
+    if (liKey && !isLocked(li.api_key_source)) liOut.api_key = liKey;
+    if (Object.keys(liOut).length > 0) payload.local_infer = liOut;
+
+    const llm = ps.llm || {};
+    const llmOut = {};
+    if (!isLocked(llm.base_url_source) && $("cfg-llm-base-url")) {
+      llmOut.base_url = $("cfg-llm-base-url").value.trim();
+    }
+    const llmKey = ($("cfg-llm-api-key") && $("cfg-llm-api-key").value.trim()) || "";
+    if (llmKey && !isLocked(llm.api_key_source)) llmOut.api_key = llmKey;
+    if (!isLocked(llm.model_source) && $("cfg-llm-model")) {
+      llmOut.model = $("cfg-llm-model").value.trim();
+    }
+    if (!isLocked(llm.reasoning_effort_source) && $("cfg-llm-reasoning-effort")) {
+      llmOut.reasoning_effort = $("cfg-llm-reasoning-effort").value.trim();
+    }
+    if (Object.keys(llmOut).length > 0) payload.llm = llmOut;
+
+    const corr = ps.correction || {};
+    const corrOut = {};
+    if (!isLocked(corr.enabled_source) && $("cfg-corr-enabled")) {
+      corrOut.enabled = Boolean($("cfg-corr-enabled").checked);
+    }
+    if (!isLocked(corr.audio_grounded_source) && $("cfg-corr-audio-grounded")) {
+      corrOut.audio_grounded = Boolean($("cfg-corr-audio-grounded").checked);
+    }
+    if (!isLocked(corr.audio_mode_source)) {
+      corrOut.audio_mode = state.settingsAudioMode === "manual" ? "manual" : "auto";
+    }
+    if (!isLocked(corr.base_url_source) && $("cfg-corr-base-url")) {
+      corrOut.base_url = $("cfg-corr-base-url").value.trim();
+    }
+    const corrKey = ($("cfg-corr-api-key") && $("cfg-corr-api-key").value.trim()) || "";
+    if (corrKey && !isLocked(corr.api_key_source)) corrOut.api_key = corrKey;
+    if (!isLocked(corr.model_source) && $("cfg-corr-model")) {
+      corrOut.model = $("cfg-corr-model").value.trim();
+    }
+    if (!isLocked(corr.reasoning_effort_source) && $("cfg-corr-reasoning-effort")) {
+      corrOut.reasoning_effort = $("cfg-corr-reasoning-effort").value.trim();
+    }
+    if (Object.keys(corrOut).length > 0) payload.correction = corrOut;
+
+    return payload;
+  }
+
+  async function handlePipelineSettingsSubmit(evt) {
+    evt.preventDefault();
+    if (!state.token || state.settingsSaving) return;
+    const saveBtn = $("settings-save-btn");
+    state.settingsSaving = true;
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = "保存中...";
+    }
+    showAlert("");
+    try {
+      const payload = buildPipelineSettingsPayload({ forTest: false });
+      const updated = await apiFetch("/api/v1/settings/pipeline", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!state.token) return;
+      state.pipelineSettings = updated;
+      renderPipelineSettings(updated);
+      await loadCapabilities();
+      showAlert("方案配置已保存并在进程内热切换生效，无需重启服务端。", "success");
+    } catch (err) {
+      if (!state.token) return;
+      showAlert(`保存方案配置失败：${err.message}`);
+    } finally {
+      state.settingsSaving = false;
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = "保存并立即生效";
+      }
+    }
+  }
+
+  async function handleTestPipelineTarget(target, btnId, resultId) {
+    if (!state.token) return;
+    const btn = $(btnId);
+    const resEl = $(resultId);
+    const origText = btn ? btn.textContent : "测试连接";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "测试中...";
+    }
+    if (resEl) {
+      resEl.textContent = "正在探测连通性...";
+      resEl.className = "test-result";
+    }
+    try {
+      const formPayload = buildPipelineSettingsPayload({ forTest: true });
+      const testReq = { target };
+      if (target === "seed_asr" && formPayload.seed_asr) testReq.seed_asr = formPayload.seed_asr;
+      if (target === "local_infer" && formPayload.local_infer) testReq.local_infer = formPayload.local_infer;
+      if (target === "llm" && formPayload.llm) testReq.llm = formPayload.llm;
+      if (target === "correction") {
+        if (formPayload.llm) testReq.llm = formPayload.llm;
+        if (formPayload.correction) testReq.correction = formPayload.correction;
+      }
+      const res = await apiFetch("/api/v1/settings/pipeline/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(testReq),
+      });
+      if (!state.token) return;
+      const ms = Number(res && res.latency_ms) || 0;
+      const suffix = ms > 0 ? ` (${ms} ms)` : "";
+      if (resEl) {
+        resEl.textContent = `${(res && res.message) || "测试完成"}${suffix}`;
+        resEl.className = res && res.ok ? "test-result test-result-ok" : "test-result test-result-err";
+      }
+      if (target === "local_infer" && res && res.ok && res.details) {
+        renderLocalInferInlineNodeStatus({
+          online: true,
+          device: res.details.device,
+          asr_backend: res.details.asr_backend,
+          voiceprint_model_id: res.details.voiceprint_model_id,
+        });
+      }
+    } catch (err) {
+      if (!state.token) return;
+      if (resEl) {
+        resEl.textContent = `测试失败：${err.message}`;
+        resEl.className = "test-result test-result-err";
+      }
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    }
+  }
+
   async function loadOpsStatus({ silent = false } = {}) {
     if (!state.token) return;
     const seq = ++state.opsStatusReqSeq;
@@ -5568,6 +6171,61 @@
 
     $("hotwords-add-form").addEventListener("submit", handleAddHotwordsSubmit);
     $("hotwords-refresh-btn").addEventListener("click", loadHotwords);
+
+    const settingsForm = $("pipeline-settings-form");
+    if (settingsForm) {
+      settingsForm.addEventListener("submit", handlePipelineSettingsSubmit);
+    }
+    const settingsRefreshBtn = $("settings-refresh-btn");
+    if (settingsRefreshBtn) settingsRefreshBtn.addEventListener("click", () => loadPipelineSettings());
+    const settingsResetBtn = $("settings-reset-btn");
+    if (settingsResetBtn) {
+      settingsResetBtn.addEventListener("click", () => {
+        if (state.pipelineSettings) renderPipelineSettings(state.pipelineSettings);
+      });
+    }
+    for (const radioId of ["tier-radio-seed", "tier-radio-local", "tier-radio-disabled"]) {
+      const r = $(radioId);
+      if (r) r.addEventListener("change", updateSettingsVisualState);
+    }
+    const corrAudioCb = $("cfg-corr-audio-grounded");
+    if (corrAudioCb) {
+      corrAudioCb.addEventListener("change", () => {
+        const enabledCb = $("cfg-corr-enabled");
+        if (corrAudioCb.checked && enabledCb && !enabledCb.disabled) {
+          enabledCb.checked = true;
+        }
+        updateSettingsVisualState();
+      });
+    }
+    const corrEnabledCb = $("cfg-corr-enabled");
+    if (corrEnabledCb) {
+      corrEnabledCb.addEventListener("change", () => {
+        if (!corrEnabledCb.checked && corrAudioCb && !corrAudioCb.disabled) {
+          corrAudioCb.checked = false;
+        }
+        updateSettingsVisualState();
+      });
+    }
+    document.querySelectorAll("[data-corr-audio-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        state.settingsAudioMode = btn.dataset.corrAudioMode === "manual" ? "manual" : "auto";
+        updateSettingsVisualState();
+      });
+    });
+    for (const id of ["cfg-llm-model", "cfg-corr-model"]) {
+      const inp = $(id);
+      if (inp) inp.addEventListener("input", updateSettingsVisualState);
+    }
+    const testSeedBtn = $("test-seed-btn");
+    if (testSeedBtn) testSeedBtn.addEventListener("click", () => handleTestPipelineTarget("seed_asr", "test-seed-btn", "test-seed-result"));
+    const testLocalBtn = $("test-local-btn");
+    if (testLocalBtn) testLocalBtn.addEventListener("click", () => handleTestPipelineTarget("local_infer", "test-local-btn", "test-local-result"));
+    const testCorrBtn = $("test-corr-btn");
+    if (testCorrBtn) testCorrBtn.addEventListener("click", () => handleTestPipelineTarget("correction", "test-corr-btn", "test-corr-result"));
+    const testLLMBtn = $("test-llm-btn");
+    if (testLLMBtn) testLLMBtn.addEventListener("click", () => handleTestPipelineTarget("llm", "test-llm-btn", "test-llm-result"));
 
     document.querySelectorAll("[data-job-status]").forEach((btn) => {
       btn.addEventListener("click", () => {
