@@ -1179,7 +1179,7 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 		req.ContextAfter = toCorrectionLines(win.ContextAfter)
 		audioAttached := loadAudio != nil
 		if audioAttached {
-			req.AudioFormat = "mp3"
+			req.AudioFormat = provider.DefaultAudioGroundedFormat
 		}
 
 		if estTokens := EstimateCorrectionPromptTokens(req); estTokens > w.correctionMaxWindowTokens {
@@ -1197,13 +1197,13 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 		}
 
 		if audioAttached {
-			mp3Bytes, audioErr := loadAudio()
+			audioBytes, audioErr := loadAudio()
 			if audioErr != nil {
 				if ctx.Err() != nil {
 					return context.Cause(ctx)
 				}
 				failedWindows++
-				w.logger.Warn("audio-grounded correction MP3 extraction failed; degrading gracefully",
+				w.logger.Warn("audio-grounded correction Ogg Opus extraction failed; degrading gracefully",
 					"job_id", job.ID,
 					"session_id", job.SessionID,
 					"asset_id", assetID,
@@ -1212,7 +1212,7 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 				)
 				return nil
 			}
-			req.AudioData = mp3Bytes
+			req.AudioData = audioBytes
 		}
 
 		res, corrErr := rt.corrector.CorrectTranscript(ctx, req)
@@ -1310,14 +1310,14 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 						if fileEndMs <= fileStartMs {
 							return nil, errors.New("audio window has non-positive duration")
 						}
-						mp3Path := filepath.Join(tmpDir, fmt.Sprintf("win-%04d.mp3", winIdx))
-						if extErr := ExtractAudioClipMP3(ctx, w.ffmpegBin, audioPath, mp3Path, fileStartMs, fileEndMs); extErr != nil {
-							_ = os.Remove(mp3Path)
+						oggPath := filepath.Join(tmpDir, fmt.Sprintf("win-%04d.ogg", winIdx))
+						if extErr := ExtractSpeechClipOpus(ctx, w.ffmpegBin, audioPath, oggPath, fileStartMs, fileEndMs); extErr != nil {
+							_ = os.Remove(oggPath)
 							return nil, extErr
 						}
-						mp3Bytes, readErr := os.ReadFile(mp3Path)
-						_ = os.Remove(mp3Path)
-						return mp3Bytes, readErr
+						oggBytes, readErr := os.ReadFile(oggPath)
+						_ = os.Remove(oggPath)
+						return oggBytes, readErr
 					}
 
 					if err := runWindow(win.CorrectionWindow, metaReq, winIdx, loadAudio); err != nil {
