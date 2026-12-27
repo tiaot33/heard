@@ -23,14 +23,14 @@ func TestProbeLocalInferHealthValidatesServiceIdentity(t *testing.T) {
 		t.Fatal("expected ProbeLocalInferHealth to reject unrelated service")
 	}
 
-	// 2. Genuine heard-local-infer service is accepted with voiceprint_model_id.
+	// 2. Genuine heard-local-infer service is accepted.
 	genuine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/healthz" {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","device":"metal","models_loaded":true,"voiceprint_model_id":"wespeaker-cnceleb-resnet34-lm-v1"}`))
+		_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","device":"metal","models_loaded":true}`))
 	}))
 	defer genuine.Close()
 
@@ -38,21 +38,20 @@ func TestProbeLocalInferHealthValidatesServiceIdentity(t *testing.T) {
 	if !ok {
 		t.Fatal("expected ProbeLocalInferHealth to accept heard-local-infer")
 	}
-	if h.Service != LocalInferServiceIdentity || !h.ModelsLoaded || h.VoiceprintModelID != "wespeaker-cnceleb-resnet34-lm-v1" {
+	if h.Service != LocalInferServiceIdentity || !h.ModelsLoaded || h.Device != "metal" {
 		t.Fatalf("unexpected health payload: %+v", h)
 	}
-	if h.Runtime != nil || h.Pipeline != nil || h.VADBackend != "" || h.ASRBackend != "" || h.DiarizerBackend != "" || h.AlignerBackend != "" {
-		t.Fatalf("expected legacy health payload without optional fields to stay zero/nil, got %+v", h)
+	if h.Runtime != nil || h.ASRBackend != "" || h.DiarizerBackend != "" || h.AlignerBackend != "" {
+		t.Fatalf("expected minimal health payload without optional fields to stay zero/nil, got %+v", h)
 	}
 
-	// 3. Full CrispASR /healthz payload with aligner_backend, runtime governance, and 4-item VAD pipeline snapshot.
+	// 3. Full CrispASR /healthz payload with aligner_backend and runtime governance snapshot.
 	fullNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"service":"heard-local-infer",
 			"status":"ok",
 			"device":"metal",
-			"vad_backend":"onnx/silero_vad.onnx",
 			"asr_backend":"crispasr/vibevoice/vibevoice-asr-q4_k.gguf",
 			"diarizer_backend":"crispasr/native",
 			"aligner_backend":"crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf",
@@ -60,8 +59,6 @@ func TestProbeLocalInferHealthValidatesServiceIdentity(t *testing.T) {
 			"active_jobs":0,
 			"queued_jobs":0,
 			"max_queue_size":1,
-			"voiceprint_model_id":"wespeaker-cnceleb-resnet34-lm-v1",
-			"voiceprint_dim":256,
 			"runtime":{
 				"backend":"vibevoice",
 				"threads":0,
@@ -70,12 +67,6 @@ func TestProbeLocalInferHealthValidatesServiceIdentity(t *testing.T) {
 				"max_upload_bytes":536870912,
 				"upload_timeout_sec":120,
 				"auto_download":true
-			},
-			"pipeline":{
-				"vad_threshold":0.5,
-				"vad_min_speech_ms":150,
-				"vad_min_silence_ms":800,
-				"vad_speech_pad_ms":200
 			}
 		}`))
 	}))
@@ -87,23 +78,19 @@ func TestProbeLocalInferHealthValidatesServiceIdentity(t *testing.T) {
 		ProbeTimeout: time.Second,
 	})
 	st := mon.ProbeOnce(t.Context())
-	if !st.Online || st.VADBackend != "onnx/silero_vad.onnx" || st.ASRBackend != "crispasr/vibevoice/vibevoice-asr-q4_k.gguf" || st.DiarizerBackend != "crispasr/native" || st.AlignerBackend != "crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf" {
+	if !st.Online || st.ASRBackend != "crispasr/vibevoice/vibevoice-asr-q4_k.gguf" || st.DiarizerBackend != "crispasr/native" || st.AlignerBackend != "crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf" {
 		t.Fatalf("unexpected model backends in status: %+v", st)
 	}
 	if st.Runtime == nil || st.Runtime.Backend != "vibevoice" || st.Runtime.Threads != 0 || st.Runtime.Preload || st.Runtime.IdleUnloadSec != 180 || st.Runtime.MaxUploadBytes != 536870912 || st.Runtime.UploadTimeoutSec != 120 || !st.Runtime.AutoDownload {
 		t.Fatalf("unexpected runtime snapshot: %+v", st.Runtime)
 	}
-	if st.Pipeline == nil || st.Pipeline.VADThreshold != 0.5 || st.Pipeline.VADMinSpeechMs != 150 || st.Pipeline.VADMinSilenceMs != 800 || st.Pipeline.VADSpeechPadMs != 200 {
-		t.Fatalf("unexpected pipeline snapshot: %+v", st.Pipeline)
-	}
 	// Mutating returned pointer must not mutate monitor's internal state.
 	st.Runtime.Threads = 99
-	st.Pipeline.VADMinSpeechMs = 999
-	if fresh := mon.Status(); fresh.Runtime.Threads != 0 || fresh.Pipeline.VADMinSpeechMs != 150 {
-		t.Fatalf("monitor status pointers leaked mutable internal state: %+v / %+v", fresh.Runtime, fresh.Pipeline)
+	if fresh := mon.Status(); fresh.Runtime.Threads != 0 {
+		t.Fatalf("monitor status pointers leaked mutable internal state: %+v", fresh.Runtime)
 	}
 
-	// Reconfiguring to a node without aligner_backend clears stale aligner state.
+	// Reconfiguring to a node without aligner_backend clears stale aligner state and ignores legacy keys.
 	noAlignerNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
@@ -111,14 +98,15 @@ func TestProbeLocalInferHealthValidatesServiceIdentity(t *testing.T) {
 			"status":"ok",
 			"device":"metal",
 			"asr_backend":"crispasr/vibevoice/vibevoice-asr-q4_k.gguf",
-			"pipeline":{"vad_threshold":0.5,"vad_min_speech_ms":150,"vad_min_silence_ms":800,"vad_speech_pad_ms":200,"max_chunk_sec":28.0}
+			"vad_backend":"legacy/ignored",
+			"voiceprint_model_id":"legacy/ignored"
 		}`))
 	}))
 	defer noAlignerNode.Close()
 
 	mon.Reconfigure(noAlignerNode.URL, true)
 	st2 := mon.ProbeOnce(t.Context())
-	if !st2.Online || st2.AlignerBackend != "" || st2.Pipeline == nil || st2.Pipeline.VADThreshold != 0.5 {
+	if !st2.Online || st2.AlignerBackend != "" || st2.ASRBackend != "crispasr/vibevoice/vibevoice-asr-q4_k.gguf" {
 		t.Fatalf("expected aligner_backend cleared and extra legacy fields ignored, got %+v", st2)
 	}
 }
@@ -131,7 +119,7 @@ func TestLocalInferMonitorLateStartDiscoveryAndReconnect(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","voiceprint_model_id":"wespeaker-v1"}`))
+		_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","device":"metal"}`))
 	}))
 	defer srv.Close()
 
@@ -156,7 +144,7 @@ func TestLocalInferMonitorLateStartDiscoveryAndReconnect(t *testing.T) {
 	online.Store(true)
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		if st := mon.Status(); st.Active && st.Online && st.VoiceprintModelID == "wespeaker-v1" {
+		if st := mon.Status(); st.Active && st.Online && st.Device == "metal" {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)

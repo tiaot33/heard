@@ -538,22 +538,19 @@ func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
 		WithLocalInferProbe(func(context.Context) { probedCount++ }),
 		WithCapabilities(func() Capabilities {
 			node := &LocalInferNodeStatus{
-				Configured:        true,
-				Active:            true,
-				Online:            true,
-				URL:               "http://100.64.0.10:8090",
-				Device:            "metal",
-				ModelsLoaded:      true,
-				ActiveJobs:        1,
-				QueuedJobs:        0,
-				MaxQueueSize:      1,
-				QueueDepth:        0,
-				VoiceprintModelID: "wespeaker_cnceleb_resnet34_lm",
-				VoiceprintDim:     256,
-				LastCheckedAt:     tsTime,
+				Configured:    true,
+				Active:        true,
+				Online:        true,
+				URL:           "http://100.64.0.10:8090",
+				Device:        "metal",
+				ModelsLoaded:  true,
+				ActiveJobs:    1,
+				QueuedJobs:    0,
+				MaxQueueSize:  1,
+				QueueDepth:    0,
+				LastCheckedAt: tsTime,
 			}
 			if !legacyNodeMode {
-				node.VADBackend = "onnx/silero_vad.onnx"
 				node.ASRBackend = "crispasr/vibevoice/vibevoice-asr-q4_k.gguf"
 				node.DiarizerBackend = "crispasr/native"
 				node.AlignerBackend = "crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf"
@@ -565,12 +562,6 @@ func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
 					MaxUploadBytes:   512 << 20,
 					UploadTimeoutSec: 120,
 					AutoDownload:     true,
-				}
-				node.Pipeline = &LocalInferPipelineStatus{
-					VADThreshold:    0.5,
-					VADMinSpeechMs:  150,
-					VADMinSilenceMs: 800,
-					VADSpeechPadMs:  200,
 				}
 			}
 			return Capabilities{
@@ -605,23 +596,21 @@ func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
 	if err := json.Unmarshal(opsRec.Body.Bytes(), &opsSt); err != nil {
 		t.Fatalf("decode ops/status: %v", err)
 	}
-	if opsSt.LocalInfer == nil || !opsSt.LocalInfer.Online || opsSt.LocalInfer.VoiceprintDim != 256 || opsSt.LocalInfer.Device != "metal" || opsSt.LocalInfer.ActiveJobs != 1 {
+	if opsSt.LocalInfer == nil || !opsSt.LocalInfer.Online || opsSt.LocalInfer.Device != "metal" || opsSt.LocalInfer.ActiveJobs != 1 {
 		t.Fatalf("unexpected ops/status payload: %+v", opsSt)
 	}
-	if opsSt.LocalInfer.AlignerBackend != "crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf" || opsSt.LocalInfer.Runtime == nil || opsSt.LocalInfer.Runtime.Backend != "vibevoice" || opsSt.LocalInfer.Runtime.IdleUnloadSec != 180 || opsSt.LocalInfer.Pipeline == nil || opsSt.LocalInfer.Pipeline.VADMinSpeechMs != 150 {
-		t.Fatalf("expected aligner_backend, runtime & pipeline passthrough in ops/status, got %+v", opsSt.LocalInfer)
+	if opsSt.LocalInfer.AlignerBackend != "crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf" || opsSt.LocalInfer.Runtime == nil || opsSt.LocalInfer.Runtime.Backend != "vibevoice" || opsSt.LocalInfer.Runtime.IdleUnloadSec != 180 {
+		t.Fatalf("expected aligner_backend & runtime passthrough in ops/status, got %+v", opsSt.LocalInfer)
 	}
 	var rawFullEnvelope struct {
-		LocalInfer struct {
-			Pipeline map[string]any `json:"pipeline"`
-		} `json:"local_infer"`
+		LocalInfer map[string]any `json:"local_infer"`
 	}
 	if err := json.Unmarshal(opsRec.Body.Bytes(), &rawFullEnvelope); err != nil {
 		t.Fatalf("decode raw full ops/status envelope: %v", err)
 	}
-	for _, deadKey := range []string{"max_chunk_sec", "merge_gap_sec", "overlap_sec", "turn_min_overlap_sec", "turn_min_slice_sec", "merge_pause_sec", "max_merged_sec"} {
-		if _, exists := rawFullEnvelope.LocalInfer.Pipeline[deadKey]; exists {
-			t.Fatalf("expected legacy zero-value pipeline key %q to be omitted, got %v", deadKey, rawFullEnvelope.LocalInfer.Pipeline)
+	for _, removedKey := range []string{"vad_backend", "voiceprint_model_id", "voiceprint_dim", "pipeline"} {
+		if _, exists := rawFullEnvelope.LocalInfer[removedKey]; exists {
+			t.Fatalf("expected removed ONNX/VAD/voiceprint key %q to be absent from ops/status, got %v", removedKey, rawFullEnvelope.LocalInfer)
 		}
 	}
 	if probedCount != 0 {
@@ -643,7 +632,7 @@ func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
 	if err := json.Unmarshal(probeRec.Body.Bytes(), &rawEnvelope); err != nil {
 		t.Fatalf("decode raw ops/status envelope: %v", err)
 	}
-	for _, omittedKey := range []string{"runtime", "pipeline", "vad_backend", "asr_backend", "diarizer_backend", "aligner_backend"} {
+	for _, omittedKey := range []string{"runtime", "asr_backend", "diarizer_backend", "aligner_backend"} {
 		if _, exists := rawEnvelope.LocalInfer[omittedKey]; exists {
 			t.Fatalf("legacy local-infer ops/status must omit local_infer.%s, body=%s", omittedKey, probeRec.Body.String())
 		}

@@ -77,35 +77,24 @@ type LocalInferRuntimeStatus struct {
 	AutoDownload     bool   `json:"auto_download"`
 }
 
-type LocalInferPipelineStatus struct {
-	VADThreshold    float64 `json:"vad_threshold"`
-	VADMinSpeechMs  int     `json:"vad_min_speech_ms"`
-	VADMinSilenceMs int     `json:"vad_min_silence_ms"`
-	VADSpeechPadMs  int     `json:"vad_speech_pad_ms"`
-}
-
 type LocalInferNodeStatus struct {
-	Configured        bool                      `json:"configured"`
-	Discovered        bool                      `json:"discovered"`
-	Active            bool                      `json:"active"`
-	Online            bool                      `json:"online"`
-	URL               string                    `json:"url,omitempty"`
-	Device            string                    `json:"device,omitempty"`
-	VADBackend        string                    `json:"vad_backend,omitempty"`
-	ASRBackend        string                    `json:"asr_backend,omitempty"`
-	DiarizerBackend   string                    `json:"diarizer_backend,omitempty"`
-	AlignerBackend    string                    `json:"aligner_backend,omitempty"`
-	ModelsLoaded      bool                      `json:"models_loaded"`
-	ActiveJobs        int                       `json:"active_jobs"`
-	QueuedJobs        int                       `json:"queued_jobs"`
-	MaxQueueSize      int                       `json:"max_queue_size"`
-	QueueDepth        int                       `json:"queue_depth"`
-	VoiceprintModelID string                    `json:"voiceprint_model_id,omitempty"`
-	VoiceprintDim     int                       `json:"voiceprint_dim,omitzero"`
-	Runtime           *LocalInferRuntimeStatus  `json:"runtime,omitempty"`
-	Pipeline          *LocalInferPipelineStatus `json:"pipeline,omitempty"`
-	LastCheckedAt     string                    `json:"last_checked_at,omitempty"`
-	LastError         string                    `json:"last_error,omitempty"`
+	Configured      bool                     `json:"configured"`
+	Discovered      bool                     `json:"discovered"`
+	Active          bool                     `json:"active"`
+	Online          bool                     `json:"online"`
+	URL             string                   `json:"url,omitempty"`
+	Device          string                   `json:"device,omitempty"`
+	ASRBackend      string                   `json:"asr_backend,omitempty"`
+	DiarizerBackend string                   `json:"diarizer_backend,omitempty"`
+	AlignerBackend  string                   `json:"aligner_backend,omitempty"`
+	ModelsLoaded    bool                     `json:"models_loaded"`
+	ActiveJobs      int                      `json:"active_jobs"`
+	QueuedJobs      int                      `json:"queued_jobs"`
+	MaxQueueSize    int                      `json:"max_queue_size"`
+	QueueDepth      int                      `json:"queue_depth"`
+	Runtime         *LocalInferRuntimeStatus `json:"runtime,omitempty"`
+	LastCheckedAt   string                   `json:"last_checked_at,omitempty"`
+	LastError       string                   `json:"last_error,omitempty"`
 }
 
 type Capabilities struct {

@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -125,127 +124,18 @@ func logStartupConfig(logger *slog.Logger, cfg config.Config) {
 }
 
 type resolvedVoiceprint struct {
-	enabled       bool
-	mode          string
-	modelID       string
-	endpoint      string
-	extractor     voiceprint.Extractor
-	viaLocalInfer bool
+	enabled   bool
+	mode      string
+	modelID   string
+	extractor voiceprint.Extractor
 }
 
 func (r resolvedVoiceprint) active() bool {
 	return r.enabled && r.extractor != nil && strings.TrimSpace(r.modelID) != ""
 }
 
-func (r resolvedVoiceprint) matchesLocalInferStatus(li provider.LocalInferStatus) bool {
-	if r.endpoint == "" {
-		return true
-	}
-	return li.URL != "" && sameNormalizedNodeURL(r.endpoint, li.URL)
-}
-
-func (r resolvedVoiceprint) effectiveActive(li provider.LocalInferStatus) bool {
-	if r.active() {
-		return true
-	}
-	if r.viaLocalInfer && r.enabled && r.extractor != nil && li.Active && r.matchesLocalInferStatus(li) {
-		return cmp.Or(strings.TrimSpace(r.modelID), strings.TrimSpace(li.VoiceprintModelID)) != ""
-	}
-	return false
-}
-
-func sameURLOrigin(aRaw, bRaw string) bool {
-	ua, errA := url.Parse(strings.TrimSpace(aRaw))
-	ub, errB := url.Parse(strings.TrimSpace(bRaw))
-	if errA != nil || errB != nil {
-		return false
-	}
-	schemeA := strings.ToLower(strings.TrimSpace(ua.Scheme))
-	schemeB := strings.ToLower(strings.TrimSpace(ub.Scheme))
-	if (schemeA != "http" && schemeA != "https") || schemeA != schemeB {
-		return false
-	}
-	hostA := strings.ToLower(strings.TrimSpace(ua.Hostname()))
-	hostB := strings.ToLower(strings.TrimSpace(ub.Hostname()))
-	if hostA == "" || hostA != hostB {
-		return false
-	}
-	effectivePort := func(u *url.URL, scheme string) string {
-		if p := u.Port(); p != "" {
-			return p
-		}
-		if scheme == "https" {
-			return "443"
-		}
-		return "80"
-	}
-	return effectivePort(ua, schemeA) == effectivePort(ub, schemeB)
-}
-
-func normalizeNodeRootForCompare(raw string) string {
-	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if trimmed == "" {
-		return ""
-	}
-	if strings.HasSuffix(strings.ToLower(trimmed), "/v1/audio/speaker-embeddings") {
-		trimmed = strings.TrimRight(trimmed[:len(trimmed)-len("/v1/audio/speaker-embeddings")], "/")
-	}
-	return config.NormalizeLocalInferRootURL(trimmed)
-}
-
-func sameNormalizedNodeURL(aRaw, bRaw string) bool {
-	na := normalizeNodeRootForCompare(aRaw)
-	nb := normalizeNodeRootForCompare(bRaw)
-	if na == "" || nb == "" {
-		return false
-	}
-	if !sameURLOrigin(na, nb) {
-		return false
-	}
-	ua, errA := url.Parse(na)
-	ub, errB := url.Parse(nb)
-	if errA != nil || errB != nil {
-		return false
-	}
-	return strings.TrimRight(ua.EscapedPath(), "/") == strings.TrimRight(ub.EscapedPath(), "/")
-}
-
-func resolveVoiceprint(ctx context.Context, cfg config.Config, onnx config.ResolvedONNX, localInferMonitor *provider.LocalInferMonitor) (resolvedVoiceprint, error) {
+func resolveVoiceprint(ctx context.Context, cfg config.Config, onnx config.ResolvedONNX) (resolvedVoiceprint, error) {
 	mode := cfg.EffectiveVoiceprintMode(onnx)
-	explicitMode := strings.ToLower(strings.TrimSpace(cfg.VoiceprintMode))
-	liStatus := localInferMonitor.Status()
-	hasLocalONNX := onnx.Bin != "" && onnx.SpeakerModel != "" && onnx.VADModel != ""
-
-	// Auto mode: when local_infer is configured, already discovered online, or eligible
-	// for late-start discovery (with no local ONNX fallback), wire HTTPExtractor to local-infer.
-	if (explicitMode == "" || explicitMode == "auto") && strings.TrimSpace(cfg.VoiceprintEndpoint) == "" && localInferMonitor != nil {
-		liConfigured := cfg.LocalInferConfigured() || cfg.EffectiveASRProvider() == "local_infer"
-		if liConfigured || liStatus.Online || (!hasLocalONNX && cfg.ShouldAutoDiscoverLocalInfer()) {
-			rootURL := normalizeNodeRootForCompare(cmp.Or(cfg.NormalizedLocalInferURL(), liStatus.URL, defaultLocalInferDiscoveryURL))
-			ext, err := voiceprint.NewHTTPExtractor(voiceprint.HTTPExtractorConfig{
-				Endpoint:  rootURL,
-				APIKey:    cfg.LocalInferAPIKey,
-				ModelID:   cfg.VoiceprintModelID,
-				FFmpegBin: cfg.FFmpegBin,
-				Timeout:   cfg.VoiceprintTimeout,
-			})
-			if err != nil {
-				return resolvedVoiceprint{}, err
-			}
-			modelID := strings.TrimSpace(cfg.VoiceprintModelID)
-			if modelID == "" && liStatus.URL != "" && sameNormalizedNodeURL(rootURL, liStatus.URL) {
-				modelID = strings.TrimSpace(liStatus.VoiceprintModelID)
-			}
-			return resolvedVoiceprint{
-				enabled:       true,
-				mode:          "http",
-				modelID:       modelID,
-				endpoint:      rootURL,
-				extractor:     ext,
-				viaLocalInfer: true,
-			}, nil
-		}
-	}
 
 	switch mode {
 	case "disabled":
@@ -257,6 +147,7 @@ func resolveVoiceprint(ctx context.Context, cfg config.Config, onnx config.Resol
 			ModelID:      modelID,
 			ModelPath:    onnx.SpeakerModel,
 			VADModelPath: onnx.VADModel,
+			Threads:      onnx.Threads,
 			Timeout:      cfg.VoiceprintTimeout,
 		})
 		if err != nil {
@@ -270,20 +161,8 @@ func resolveVoiceprint(ctx context.Context, cfg config.Config, onnx config.Resol
 		}, nil
 	case "http":
 		endpoint := strings.TrimSpace(cfg.VoiceprintEndpoint)
-		viaLI := false
-		apiKey := ""
-		targetLIURL := cmp.Or(cfg.NormalizedLocalInferURL(), liStatus.URL)
-		if endpoint == "" && localInferMonitor != nil {
-			endpoint = normalizeNodeRootForCompare(cmp.Or(cfg.NormalizedLocalInferURL(), liStatus.URL, defaultLocalInferDiscoveryURL))
-			viaLI = true
-			apiKey = cfg.LocalInferAPIKey
-		} else if endpoint != "" && targetLIURL != "" && sameNormalizedNodeURL(endpoint, targetLIURL) {
-			viaLI = true
-			apiKey = cfg.LocalInferAPIKey
-		}
 		ext, err := voiceprint.NewHTTPExtractor(voiceprint.HTTPExtractorConfig{
 			Endpoint:  endpoint,
-			APIKey:    apiKey,
 			ModelID:   cfg.VoiceprintModelID,
 			FFmpegBin: cfg.FFmpegBin,
 			Timeout:   cfg.VoiceprintTimeout,
@@ -292,26 +171,17 @@ func resolveVoiceprint(ctx context.Context, cfg config.Config, onnx config.Resol
 			return resolvedVoiceprint{}, err
 		}
 		modelID := strings.TrimSpace(cfg.VoiceprintModelID)
-		if modelID == "" && viaLI && liStatus.URL != "" && sameNormalizedNodeURL(endpoint, liStatus.URL) {
-			modelID = strings.TrimSpace(liStatus.VoiceprintModelID)
-		}
-		if modelID == "" && (!viaLI || localInferMonitor == nil) {
+		if modelID == "" {
 			probeCtx, cancel := context.WithTimeout(ctx, provider.DefaultLocalInferRemoteProbeTimeout)
 			st := ext.Health(probeCtx)
 			cancel()
 			modelID = strings.TrimSpace(st.ModelID)
 		}
-		var resolvedEndpoint string
-		if viaLI {
-			resolvedEndpoint = normalizeNodeRootForCompare(endpoint)
-		}
 		return resolvedVoiceprint{
-			enabled:       true,
-			mode:          "http",
-			modelID:       modelID,
-			endpoint:      resolvedEndpoint,
-			extractor:     ext,
-			viaLocalInfer: viaLI,
+			enabled:   true,
+			mode:      "http",
+			modelID:   modelID,
+			extractor: ext,
 		}, nil
 	default:
 		return resolvedVoiceprint{}, fmt.Errorf("unsupported voiceprint mode %q", mode)
@@ -341,8 +211,8 @@ func buildLocalInferMonitor(cfg config.Config, logger *slog.Logger) *provider.Lo
 	return nil
 }
 
-func buildServiceVoiceprintConfig(cfg config.Config, vpResolved resolvedVoiceprint, vpThresholds voiceprint.MatchThresholds, monitor *provider.LocalInferMonitor) service.VoiceprintConfig {
-	svcCfg := service.VoiceprintConfig{
+func buildServiceVoiceprintConfig(cfg config.Config, vpResolved resolvedVoiceprint, vpThresholds voiceprint.MatchThresholds) service.VoiceprintConfig {
+	return service.VoiceprintConfig{
 		Enabled:              vpResolved.active(),
 		Mode:                 vpResolved.mode,
 		ModelID:              vpResolved.modelID,
@@ -350,20 +220,6 @@ func buildServiceVoiceprintConfig(cfg config.Config, vpResolved resolvedVoicepri
 		Thresholds:           vpThresholds,
 		MaxSamplesPerSpeaker: cfg.VoiceprintMaxSamplesPerSpeaker,
 	}
-	if vpResolved.viaLocalInfer && monitor != nil {
-		svcCfg.StatusFunc = func() (bool, string) {
-			st := monitor.Status()
-			modelID := strings.TrimSpace(vpResolved.modelID)
-			if modelID == "" && vpResolved.matchesLocalInferStatus(st) {
-				modelID = strings.TrimSpace(st.VoiceprintModelID)
-			}
-			if modelID == "" {
-				return false, ""
-			}
-			return vpResolved.effectiveActive(st), modelID
-		}
-	}
-	return svcCfg
 }
 
 func buildCapabilitiesSnapshot(cfg config.Config, monitor *provider.LocalInferMonitor, vpResolved resolvedVoiceprint) httpapi.Capabilities {
@@ -392,7 +248,7 @@ func buildCapabilitiesSnapshot(cfg config.Config, monitor *provider.LocalInferMo
 		CorrectionAudioGrounded: cfg.CorrectionActive() && cfg.CorrectionAudioGrounded,
 		CorrectionAudioMode:     cfg.EffectiveCorrectionAudioMode(),
 		EmbeddingConfigured:     cfg.EmbeddingEnabled(),
-		VoiceprintEnabled:       vpResolved.effectiveActive(li),
+		VoiceprintEnabled:       vpResolved.active(),
 	}
 }
 
@@ -548,7 +404,7 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 	}
 
 	resolvedONNX := effCfg.ResolveONNX()
-	vpResolved, err := resolveVoiceprint(ctx, effCfg, resolvedONNX, localInferMonitor)
+	vpResolved, err := resolveVoiceprint(ctx, effCfg, resolvedONNX)
 	if err != nil {
 		return fmt.Errorf("init voiceprint extractor: %w", err)
 	}
@@ -571,7 +427,7 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 			BackupDir:       effCfg.BackupDir(),
 			BackupKeepCount: effCfg.StorageBackupKeepCount,
 		}),
-		service.WithVoiceprint(buildServiceVoiceprintConfig(effCfg, vpResolved, vpThresholds, localInferMonitor)),
+		service.WithVoiceprint(buildServiceVoiceprintConfig(effCfg, vpResolved, vpThresholds)),
 		service.WithRuntimeStatus(func() service.PipelineRuntimeStatus {
 			curCfg := settingsMgr.EffectiveConfig()
 			caps := buildCapabilitiesSnapshot(curCfg, localInferMonitor, *currentVP.Load())
@@ -603,12 +459,12 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		if err != nil {
 			return nil, fmt.Errorf("init embedding provider: %w", err)
 		}
-		nextVP, err := resolveVoiceprint(ctx, nextCfg, resolvedONNX, localInferMonitor)
+		nextVP, err := resolveVoiceprint(ctx, nextCfg, resolvedONNX)
 		if err != nil {
 			return nil, fmt.Errorf("init voiceprint extractor: %w", err)
 		}
-		nextWorkerVP := buildWorkerVoiceprintConfig(nextCfg, nextVP, vpThresholds, localInferMonitor)
-		nextSvcVP := buildServiceVoiceprintConfig(nextCfg, nextVP, vpThresholds, localInferMonitor)
+		nextWorkerVP := buildWorkerVoiceprintConfig(nextCfg, nextVP, vpThresholds)
+		nextSvcVP := buildServiceVoiceprintConfig(nextCfg, nextVP, vpThresholds)
 
 		rp, monURL, monConfigured, err := buildRuntimeProviders(nextCfg, resolvedONNX, localInferMonitor)
 		if err != nil {
@@ -888,7 +744,7 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.Embedd
 	if cfg.LocalInferConfigured() || cfg.EffectiveASRProvider() == "local_infer" {
 		monitor = buildLocalInferMonitor(cfg, logger)
 	}
-	vpResolved, err := resolveVoiceprint(context.Background(), cfg, resolvedONNX, monitor)
+	vpResolved, err := resolveVoiceprint(context.Background(), cfg, resolvedONNX)
 	if err != nil {
 		return nil, err
 	}
@@ -937,6 +793,7 @@ func buildRuntimeProviders(
 		SileroBin:              resolvedONNX.Bin,
 		SileroModel:            resolvedONNX.VADModel,
 		SileroThreshold:        cfg.VADSileroThreshold,
+		ONNXThreads:            resolvedONNX.Threads,
 		MinGap:                 cfg.VADMinGap,
 		MaxEpisodeDuration:     cfg.VADMaxEpisodeDuration,
 		MinSpeechDuration:      cfg.VADMinSpeechDuration,
@@ -994,15 +851,14 @@ func buildRuntimeProviders(
 	case effASR == "local_infer" || autoDiscoverLocalInfer:
 		rootURL := cmp.Or(monURL, defaultLocalInferDiscoveryURL)
 		asr, err := provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
-			BaseURL:                 rootURL + "/v1",
-			APIKey:                  cfg.LocalInferAPIKey,
-			AllowEmptyAPIKey:        true,
-			Model:                   cmp.Or(cfg.ASRModel, config.DefaultLocalInferModel),
-			Language:                cfg.ASRLanguage,
-			ResponseFormat:          cfg.ASRResponseFormat,
-			AlwaysDiarize:           true,
-			SupportsNearfieldFilter: true,
-			Timeout:                 cfg.ASRTimeout,
+			BaseURL:          rootURL + "/v1",
+			APIKey:           cfg.LocalInferAPIKey,
+			AllowEmptyAPIKey: true,
+			Model:            cmp.Or(cfg.ASRModel, config.DefaultLocalInferModel),
+			Language:         cfg.ASRLanguage,
+			ResponseFormat:   cfg.ASRResponseFormat,
+			AlwaysDiarize:    true,
+			Timeout:          cfg.ASRTimeout,
 		})
 		if err != nil {
 			return pipeline.RuntimeProviders{}, "", false, err
@@ -1010,22 +866,6 @@ func buildRuntimeProviders(
 		rp.ASRProviderName = "local_infer"
 		rp.ASR = asr
 		rp.SerializeDualTrack = true
-		rp.VAD.LocalInferURL = rootURL
-		rp.VAD.LocalInferAPIKey = cfg.LocalInferAPIKey
-		vadMode := strings.ToLower(strings.TrimSpace(cfg.VADMode))
-		if autoDiscoverLocalInfer {
-			if localInferMonitor != nil {
-				rp.VAD.LocalInferActive = localInferMonitor.IsActive
-				if vadMode == "" || vadMode == "auto" {
-					rp.SliceReady = func() bool {
-						st := localInferMonitor.Status()
-						return !st.Active || st.Online
-					}
-				}
-			}
-		} else if localInferMonitor != nil && (vadMode == "" || vadMode == "auto") {
-			rp.SliceReady = localInferMonitor.IsOnline
-		}
 		if localInferMonitor != nil {
 			rp.ASRReady = localInferMonitor.IsOnline
 		}
@@ -1081,9 +921,8 @@ func buildWorkerVoiceprintConfig(
 	cfg config.Config,
 	vpResolved resolvedVoiceprint,
 	vpThresholds voiceprint.MatchThresholds,
-	localInferMonitor *provider.LocalInferMonitor,
 ) pipeline.VoiceprintConfig {
-	vpCfg := pipeline.VoiceprintConfig{
+	return pipeline.VoiceprintConfig{
 		Enabled:              vpResolved.active(),
 		ModelID:              vpResolved.modelID,
 		Extractor:            vpResolved.extractor,
@@ -1091,45 +930,6 @@ func buildWorkerVoiceprintConfig(
 		MaxSamplesPerSpeaker: cfg.VoiceprintMaxSamplesPerSpeaker,
 		Timeout:              cfg.VoiceprintTimeout,
 	}
-	if vpResolved.viaLocalInfer && localInferMonitor != nil && vpResolved.enabled && vpResolved.extractor != nil {
-		vpCfg.Enabled = true
-		var cachedModelID atomic.Value
-		if id := strings.TrimSpace(vpResolved.modelID); id != "" {
-			cachedModelID.Store(id)
-		}
-		vpCfg.ModelIDFunc = func() string {
-			if id := strings.TrimSpace(vpResolved.modelID); id != "" {
-				return id
-			}
-			st := localInferMonitor.Status()
-			if vpResolved.matchesLocalInferStatus(st) {
-				if id := strings.TrimSpace(st.VoiceprintModelID); id != "" {
-					cachedModelID.Store(id)
-					return id
-				}
-			}
-			if prev, ok := cachedModelID.Load().(string); ok {
-				return prev
-			}
-			return ""
-		}
-		vpCfg.Ready = func() bool {
-			st := localInferMonitor.Status()
-			if !vpResolved.matchesLocalInferStatus(st) {
-				return false
-			}
-			if !st.Online {
-				return false
-			}
-			id := cmp.Or(strings.TrimSpace(vpResolved.modelID), strings.TrimSpace(st.VoiceprintModelID))
-			if id != "" {
-				cachedModelID.Store(id)
-				return true
-			}
-			return false
-		}
-	}
-	return vpCfg
 }
 
 func buildManagedPipelineWorker(
@@ -1142,7 +942,7 @@ func buildManagedPipelineWorker(
 	localInferMonitor *provider.LocalInferMonitor,
 	logger *slog.Logger,
 ) (*pipeline.Worker, error) {
-	vpCfg := buildWorkerVoiceprintConfig(cfg, vpResolved, vpThresholds, localInferMonitor)
+	vpCfg := buildWorkerVoiceprintConfig(cfg, vpResolved, vpThresholds)
 
 	rp, _, _, err := buildRuntimeProviders(cfg, resolvedONNX, localInferMonitor)
 	if err != nil {
@@ -1194,6 +994,7 @@ func buildPipelineWorkerWithDeps(
 		SileroBin:              resolvedONNX.Bin,
 		SileroModel:            resolvedONNX.VADModel,
 		SileroThreshold:        cfg.VADSileroThreshold,
+		ONNXThreads:            resolvedONNX.Threads,
 		MinGap:                 cfg.VADMinGap,
 		MaxEpisodeDuration:     cfg.VADMaxEpisodeDuration,
 		MinSpeechDuration:      cfg.VADMinSpeechDuration,
@@ -1202,52 +1003,7 @@ func buildPipelineWorkerWithDeps(
 		NearfieldFilterSources: cfg.VADNearfieldFilterSources,
 	}
 
-	vpCfg := pipeline.VoiceprintConfig{
-		Enabled:              vpResolved.active(),
-		ModelID:              vpResolved.modelID,
-		Extractor:            vpResolved.extractor,
-		Thresholds:           vpThresholds,
-		MaxSamplesPerSpeaker: cfg.VoiceprintMaxSamplesPerSpeaker,
-		Timeout:              cfg.VoiceprintTimeout,
-	}
-	if vpResolved.viaLocalInfer && localInferMonitor != nil && vpResolved.enabled && vpResolved.extractor != nil {
-		vpCfg.Enabled = true
-		var cachedModelID atomic.Value
-		if id := strings.TrimSpace(vpResolved.modelID); id != "" {
-			cachedModelID.Store(id)
-		}
-		vpCfg.ModelIDFunc = func() string {
-			if id := strings.TrimSpace(vpResolved.modelID); id != "" {
-				return id
-			}
-			st := localInferMonitor.Status()
-			if vpResolved.matchesLocalInferStatus(st) {
-				if id := strings.TrimSpace(st.VoiceprintModelID); id != "" {
-					cachedModelID.Store(id)
-					return id
-				}
-			}
-			if prev, ok := cachedModelID.Load().(string); ok {
-				return prev
-			}
-			return ""
-		}
-		vpCfg.Ready = func() bool {
-			st := localInferMonitor.Status()
-			if !vpResolved.matchesLocalInferStatus(st) {
-				return false
-			}
-			if !st.Online {
-				return false
-			}
-			id := cmp.Or(strings.TrimSpace(vpResolved.modelID), strings.TrimSpace(st.VoiceprintModelID))
-			if id != "" {
-				cachedModelID.Store(id)
-				return true
-			}
-			return false
-		}
-	}
+	vpCfg := buildWorkerVoiceprintConfig(cfg, vpResolved, vpThresholds)
 
 	var err error
 	if emb == nil && cfg.EmbeddingEnabled() {
@@ -1329,35 +1085,16 @@ func buildPipelineWorkerWithDeps(
 			rootURL = localInferMonitor.Status().URL
 		}
 		asr, err = provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
-			BaseURL:                 rootURL + "/v1",
-			APIKey:                  cfg.LocalInferAPIKey,
-			AllowEmptyAPIKey:        true,
-			Model:                   cmp.Or(cfg.ASRModel, config.DefaultLocalInferModel),
-			Language:                cfg.ASRLanguage,
-			ResponseFormat:          cfg.ASRResponseFormat,
-			AlwaysDiarize:           true,
-			SupportsNearfieldFilter: true,
-			Timeout:                 cfg.ASRTimeout,
+			BaseURL:          rootURL + "/v1",
+			APIKey:           cfg.LocalInferAPIKey,
+			AllowEmptyAPIKey: true,
+			Model:            cmp.Or(cfg.ASRModel, config.DefaultLocalInferModel),
+			Language:         cfg.ASRLanguage,
+			ResponseFormat:   cfg.ASRResponseFormat,
+			AlwaysDiarize:    true,
+			Timeout:          cfg.ASRTimeout,
 		})
 		serializeDualTrack = true
-		vadCfg.LocalInferURL = rootURL
-		vadCfg.LocalInferAPIKey = cfg.LocalInferAPIKey
-		vadMode := strings.ToLower(strings.TrimSpace(cfg.VADMode))
-		if autoDiscoverLocalInfer {
-			if localInferMonitor != nil {
-				vadCfg.LocalInferActive = localInferMonitor.IsActive
-				if vadMode == "" || vadMode == "auto" {
-					sliceReady = func() bool {
-						st := localInferMonitor.Status()
-						return !st.Active || st.Online
-					}
-				}
-			}
-		} else {
-			if localInferMonitor != nil && (vadMode == "" || vadMode == "auto") {
-				sliceReady = localInferMonitor.IsOnline
-			}
-		}
 		if localInferMonitor != nil {
 			asrReady = localInferMonitor.IsOnline
 		}

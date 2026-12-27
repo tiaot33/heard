@@ -92,8 +92,81 @@ func TestVoiceprintAutoDetectionAndONNXConsolidation(t *testing.T) {
 	if mode := cfg.EffectiveVoiceprintMode(ResolvedONNX{}); mode != "disabled" {
 		t.Fatalf("EffectiveVoiceprintMode(neither) = %q, want disabled", mode)
 	}
-	if gotID := DeriveVoiceprintModelID("", "", spkPath); gotID != "cnceleb_resnet34_LM" {
-		t.Fatalf("DeriveVoiceprintModelID = %q, want cnceleb_resnet34_LM", gotID)
+	if gotID := DeriveVoiceprintModelID("", "", spkPath); gotID != DefaultVoiceprintModelID {
+		t.Fatalf("DeriveVoiceprintModelID(default WeSpeaker) = %q, want %q", gotID, DefaultVoiceprintModelID)
+	}
+	if gotID := DeriveVoiceprintModelID("", "", filepath.Join(modelsDir, "custom_speaker.onnx")); gotID != "custom_speaker" {
+		t.Fatalf("DeriveVoiceprintModelID(custom) = %q, want custom_speaker", gotID)
+	}
+	if resolved.Threads != DefaultONNXThreads {
+		t.Fatalf("resolved.Threads = %d, want %d", resolved.Threads, DefaultONNXThreads)
+	}
+}
+
+func TestONNXThreadsConfigPrecedenceAndValidation(t *testing.T) {
+	cfgDef, err := Load(nil, func(k string) string {
+		if k == "HEARD_AUTH_TOKEN" {
+			return "tok"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfgDef.ONNXThreads != 1 || cfgDef.ResolveONNX().Threads != 1 {
+		t.Fatalf("default ONNXThreads = %d (resolved=%d), want 1", cfgDef.ONNXThreads, cfgDef.ResolveONNX().Threads)
+	}
+
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(yamlPath, []byte("server:\n  auth_token: \"tok\"\nonnx:\n  threads: 2\n"), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	cfgYAML, err := Load([]string{"--config", yamlPath}, nil)
+	if err != nil {
+		t.Fatalf("Load yaml: %v", err)
+	}
+	if cfgYAML.ONNXThreads != 2 || cfgYAML.ResolveONNX().Threads != 2 {
+		t.Fatalf("yaml ONNXThreads = %d, want 2", cfgYAML.ONNXThreads)
+	}
+
+	cfgEnv, err := Load([]string{"--config", yamlPath}, func(k string) string {
+		if k == "HEARD_ONNX_THREADS" {
+			return "3"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("Load env: %v", err)
+	}
+	if cfgEnv.ONNXThreads != 3 || cfgEnv.ResolveONNX().Threads != 3 {
+		t.Fatalf("env ONNXThreads = %d, want 3", cfgEnv.ONNXThreads)
+	}
+
+	cfgFlag, err := Load([]string{"--config", yamlPath, "--onnx-threads", "4"}, func(k string) string {
+		if k == "HEARD_ONNX_THREADS" {
+			return "3"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("Load flag: %v", err)
+	}
+	if cfgFlag.ONNXThreads != 4 {
+		t.Fatalf("flag ONNXThreads = %d, want 4", cfgFlag.ONNXThreads)
+	}
+
+	if _, err := Load(nil, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_ONNX_THREADS":
+			return "0"
+		default:
+			return ""
+		}
+	}); err == nil || !strings.Contains(err.Error(), "HEARD_ONNX_THREADS") {
+		t.Fatalf("expected validation error for HEARD_ONNX_THREADS=0, got %v", err)
 	}
 }
 

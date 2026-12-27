@@ -7,24 +7,18 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
-	"mime/multipart"
-	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
-	"github.com/tiaot33/heard/apps/server/internal/provider"
 )
 
 const (
@@ -38,8 +32,6 @@ const (
 	maxVADStderrTailLines        = 20
 	defaultSileroVADTimeout      = 10 * time.Minute
 	defaultSileroVADWaitDelay    = 2 * time.Second
-	defaultLocalInferVADTimeout  = 10 * time.Minute
-	maxLocalInferVADErrorBytes   = 4 << 10
 )
 
 type SpeechSegment = db.SpeechSegment
@@ -56,22 +48,20 @@ type VADConfig struct {
 	SileroBin              string
 	SileroModel            string
 	SileroThreshold        float64
+	ONNXThreads            int
 	MinGap                 time.Duration
 	MaxEpisodeDuration     time.Duration
 	MinSpeechDuration      time.Duration
 	Padding                time.Duration
 	FFmpegNoiseDB          float64
 	NearfieldFilterSources []string
-	LocalInferURL          string
-	LocalInferAPIKey       string
-	LocalInferActive       func() bool
-	LocalInferTimeout      time.Duration
 }
 
 func DefaultVADConfig() VADConfig {
 	return VADConfig{
 		Mode:               "auto",
 		SileroThreshold:    defaultVADSileroThreshold,
+		ONNXThreads:        1,
 		MinGap:             defaultVADMinGap,
 		MaxEpisodeDuration: defaultVADMaxEpisodeDuration,
 		MinSpeechDuration:  2 * time.Second,
@@ -87,10 +77,11 @@ func normalizeVADConfig(cfg VADConfig) VADConfig {
 	}
 	cfg.SileroBin = strings.TrimSpace(cfg.SileroBin)
 	cfg.SileroModel = strings.TrimSpace(cfg.SileroModel)
-	cfg.LocalInferURL = strings.TrimRight(strings.TrimSpace(cfg.LocalInferURL), "/")
-	cfg.LocalInferAPIKey = strings.TrimSpace(cfg.LocalInferAPIKey)
 	if cfg.SileroThreshold <= 0 || cfg.SileroThreshold >= 1 || math.IsNaN(cfg.SileroThreshold) || math.IsInf(cfg.SileroThreshold, 0) {
 		cfg.SileroThreshold = defaultVADSileroThreshold
+	}
+	if cfg.ONNXThreads <= 0 {
+		cfg.ONNXThreads = 1
 	}
 	if cfg.MinGap <= 0 {
 		cfg.MinGap = defaultVADMinGap
@@ -152,8 +143,8 @@ func (cfg VADConfig) ShouldNearfieldFilter(sourceType string) bool {
 
 type vadNearfieldFilterCtxKey struct{}
 
-// WithVADNearfieldFilter annotates ctx so LocalInferVAD sends nearfield_filter=true
-// on POST /v1/audio/vad without changing the VADDetector interface.
+// WithVADNearfieldFilter annotates ctx to indicate whether near-field filtering
+// was requested for the current source without changing the VADDetector interface.
 func WithVADNearfieldFilter(ctx context.Context, enabled bool) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -208,19 +199,6 @@ func (d *fallbackVADDetector) DetectSpeech(ctx context.Context, audioPath string
 	return d.fallback.DetectSpeech(ctx, audioPath, totalDurationMs)
 }
 
-type dynamicLocalInferVAD struct {
-	local    VADDetector
-	fallback VADDetector
-	active   func() bool
-}
-
-func (d *dynamicLocalInferVAD) DetectSpeech(ctx context.Context, audioPath string, totalDurationMs int64) ([]SpeechSegment, error) {
-	if d.active != nil && d.active() {
-		return d.local.DetectSpeech(ctx, audioPath, totalDurationMs)
-	}
-	return d.fallback.DetectSpeech(ctx, audioPath, totalDurationMs)
-}
-
 func NewVADDetector(cfg VADConfig, ffmpegBin string, loggers ...*slog.Logger) (VADDetector, error) {
 	cfg = normalizeVADConfig(cfg)
 	ffmpegBin = cmp.Or(strings.TrimSpace(ffmpegBin), "ffmpeg")
@@ -245,6 +223,7 @@ func NewVADDetector(cfg VADConfig, ffmpegBin string, loggers ...*slog.Logger) (V
 						Bin:       cfg.SileroBin,
 						Model:     cfg.SileroModel,
 						Threshold: cfg.SileroThreshold,
+						Threads:   cfg.ONNXThreads,
 					},
 					fallback: ffmpegDetector,
 					logger:   logger,
@@ -263,28 +242,12 @@ func NewVADDetector(cfg VADConfig, ffmpegBin string, loggers ...*slog.Logger) (V
 			Bin:       cfg.SileroBin,
 			Model:     cfg.SileroModel,
 			Threshold: cfg.SileroThreshold,
+			Threads:   cfg.ONNXThreads,
 		}, nil
 	case "ffmpeg":
 		return ffmpegDetector, nil
 	case "auto":
-		localFallback := buildLocalFallback()
-		if cfg.LocalInferURL != "" {
-			liDetector := &LocalInferVAD{
-				BaseURL:   cfg.LocalInferURL,
-				APIKey:    cfg.LocalInferAPIKey,
-				Threshold: cfg.SileroThreshold,
-				Timeout:   cfg.LocalInferTimeout,
-			}
-			if cfg.LocalInferActive == nil {
-				return liDetector, nil
-			}
-			return &dynamicLocalInferVAD{
-				local:    liDetector,
-				fallback: localFallback,
-				active:   cfg.LocalInferActive,
-			}, nil
-		}
-		return localFallback, nil
+		return buildLocalFallback(), nil
 	case "disabled":
 		return nil, permanentErrorf("VAD slicing is disabled")
 	default:
@@ -292,138 +255,49 @@ func NewVADDetector(cfg VADConfig, ffmpegBin string, loggers ...*slog.Logger) (V
 	}
 }
 
-type LocalInferVAD struct {
-	BaseURL    string
-	APIKey     string
-	Threshold  float64
-	Timeout    time.Duration
-	HTTPClient *http.Client
-}
-
-func (v *LocalInferVAD) DetectSpeech(ctx context.Context, audioPath string, totalDurationMs int64) ([]SpeechSegment, error) {
-	base := strings.TrimRight(strings.TrimSpace(v.BaseURL), "/")
-	if base == "" {
-		return nil, permanentErrorf("local_infer VAD base URL is not configured")
-	}
-	if lower := strings.ToLower(base); strings.HasSuffix(lower, "/v1") {
-		base = strings.TrimRight(base[:len(base)-3], "/")
-	}
-	endpoint := base + "/v1/audio/vad"
-
-	audioFile, err := os.Open(audioPath)
-	if err != nil {
-		return nil, fmt.Errorf("open audio file for local_infer VAD: %w", err)
-	}
-	defer audioFile.Close()
-
-	threshold := v.Threshold
-	if threshold <= 0 || threshold >= 1 || math.IsNaN(threshold) || math.IsInf(threshold, 0) {
-		threshold = defaultVADSileroThreshold
-	}
-
-	timeout := v.Timeout
-	if timeout <= 0 {
-		timeout = defaultLocalInferVADTimeout
-	}
-	client := v.HTTPClient
-	if client == nil {
-		client = &http.Client{
-			Timeout: timeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return errors.New("local_infer VAD redirects are not allowed")
-			},
-		}
-	}
-
-	pr, pw := io.Pipe()
-	bw := bufio.NewWriterSize(pw, 256*1024)
-	mw := multipart.NewWriter(bw)
-	contentType := mw.FormDataContentType()
-	nearfieldFilter := VADNearfieldFilterFromContext(ctx)
-
-	var (
-		pipeErr   error
-		pipeWG    sync.WaitGroup
-		closeOnce sync.Once
-	)
-	pipeWG.Go(func() {
-		writeErr := func() error {
-			part, err := mw.CreateFormFile("file", filepath.Base(audioPath))
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(part, audioFile); err != nil {
-				return err
-			}
-			if err := mw.WriteField("threshold", strconv.FormatFloat(threshold, 'f', -1, 64)); err != nil {
-				return err
-			}
-			if nearfieldFilter {
-				if err := mw.WriteField("nearfield_filter", "true"); err != nil {
-					return err
-				}
-			}
-			if err := mw.Close(); err != nil {
-				return err
-			}
-			return bw.Flush()
-		}()
-		pipeErr = writeErr
-		_ = pw.CloseWithError(writeErr)
-	})
-	closePipe := func() {
-		closeOnce.Do(func() {
-			_ = pr.Close()
-			pipeWG.Wait()
-		})
-	}
-	defer closePipe()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, pr)
-	if err != nil {
-		closePipe()
-		return nil, fmt.Errorf("build local_infer VAD request: %w", err)
-	}
-	req.Header.Set("Content-Type", contentType)
-	if key := strings.TrimSpace(v.APIKey); key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
-	}
-
-	resp, err := client.Do(req)
-	closePipe()
-	if err != nil {
-		if pipeErr != nil && !errors.Is(pipeErr, io.ErrClosedPipe) && ctx.Err() == nil {
-			return nil, fmt.Errorf("local_infer VAD stream failed: %w", pipeErr)
-		}
-		return nil, fmt.Errorf("local_infer VAD request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, maxLocalInferVADErrorBytes))
-		return nil, &provider.APIError{
-			Provider:   "local_infer_vad",
-			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(rawErr)),
-			RetryAfter: provider.ParseRetryAfter(resp.Header.Get("Retry-After")),
-		}
-	}
-
-	rawOut, err := io.ReadAll(io.LimitReader(resp.Body, maxSileroStdoutBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read local_infer VAD response: %w", err)
-	}
-	if len(rawOut) > maxSileroStdoutBytes {
-		return nil, fmt.Errorf("local_infer VAD output exceeds %d bytes limit", maxSileroStdoutBytes)
-	}
-	return parseSileroVADOutput(rawOut, totalDurationMs)
-}
-
 type SileroCLIVAD struct {
 	Bin       string
 	Model     string
 	Threshold float64
+	Threads   int
 	Timeout   time.Duration
+}
+
+func withONNXThreadEnv(base []string, threads int) []string {
+	t := strconv.Itoa(max(1, threads))
+	overrides := map[string]string{
+		"OMP_NUM_THREADS":          t,
+		"OPENBLAS_NUM_THREADS":     t,
+		"MKL_NUM_THREADS":          t,
+		"NUMEXPR_NUM_THREADS":      t,
+		"VECLIB_MAXIMUM_THREADS":   t,
+		"ORT_INTRA_OP_NUM_THREADS": t,
+		"ORT_INTER_OP_NUM_THREADS": "1",
+		"HEARD_ONNX_THREADS":       t,
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, drop := overrides[k]; drop {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	for _, k := range []string{
+		"OMP_NUM_THREADS",
+		"OPENBLAS_NUM_THREADS",
+		"MKL_NUM_THREADS",
+		"NUMEXPR_NUM_THREADS",
+		"VECLIB_MAXIMUM_THREADS",
+		"ORT_INTRA_OP_NUM_THREADS",
+		"ORT_INTER_OP_NUM_THREADS",
+		"HEARD_ONNX_THREADS",
+	} {
+		out = append(out, k+"="+overrides[k])
+	}
+	return out
 }
 
 func (v *SileroCLIVAD) DetectSpeech(ctx context.Context, audioPath string, totalDurationMs int64) ([]SpeechSegment, error) {
@@ -435,6 +309,7 @@ func (v *SileroCLIVAD) DetectSpeech(ctx context.Context, audioPath string, total
 	if threshold <= 0 || threshold >= 1 {
 		threshold = defaultVADSileroThreshold
 	}
+	threads := max(1, v.Threads)
 
 	timeout := v.Timeout
 	if timeout <= 0 {
@@ -449,20 +324,12 @@ func (v *SileroCLIVAD) DetectSpeech(ctx context.Context, audioPath string, total
 	}
 	args = append(args,
 		"--threshold", strconv.FormatFloat(threshold, 'f', -1, 64),
-		"--threads", "1",
+		"--threads", strconv.Itoa(threads),
 	)
 
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	cmd.WaitDelay = defaultSileroVADWaitDelay
-	cmd.Env = append(os.Environ(),
-		"OMP_NUM_THREADS=1",
-		"OPENBLAS_NUM_THREADS=1",
-		"MKL_NUM_THREADS=1",
-		"NUMEXPR_NUM_THREADS=1",
-		"VECLIB_MAXIMUM_THREADS=1",
-		"ORT_INTRA_OP_NUM_THREADS=1",
-		"ORT_INTER_OP_NUM_THREADS=1",
-	)
+	cmd.Env = withONNXThreadEnv(os.Environ(), threads)
 
 	var (
 		stdout bytes.Buffer

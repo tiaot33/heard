@@ -4,10 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"io"
-	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -17,7 +13,6 @@ import (
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/pipeline"
-	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
 )
 
@@ -948,32 +943,26 @@ func TestVoiceprintSnapshotPreventsHotSwapTOCTOU(t *testing.T) {
 		t.Fatalf("seed sessions: %v", err)
 	}
 
-	nodeA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","voiceprint_model_id":"wespeaker-a","voiceprint_dim":256}`))
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	t.Cleanup(nodeA.Close)
-
-	makeMonitor := func() *provider.LocalInferMonitor {
-		mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
-			URL:        nodeA.URL,
-			Configured: true,
-			HTTPClient: nodeA.Client(),
-			Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		})
-		st := mon.ProbeOnce(ctx)
-		if !st.Online || st.VoiceprintModelID != "wespeaker-a" {
-			t.Fatalf("expected nodeA online with wespeaker-a, got %+v", st)
-		}
-		return mon
+	type dynamicState struct {
+		active  bool
+		url     string
+		modelID string
+	}
+	var stateMu sync.RWMutex
+	curState := dynamicState{active: true, url: "http://sidecar-a", modelID: "wespeaker-a"}
+	getState := func() dynamicState {
+		stateMu.RLock()
+		defer stateMu.RUnlock()
+		return curState
+	}
+	setState := func(st dynamicState) {
+		stateMu.Lock()
+		curState = st
+		stateMu.Unlock()
 	}
 
 	t.Run("reconfigure_during_enabled_check_never_runs_sql_with_empty_model_id", func(t *testing.T) {
-		mon := makeMonitor()
+		setState(dynamicState{active: true, url: "http://sidecar-a", modelID: "wespeaker-a"})
 		var swapOnce atomic.Bool
 		swapOnce.Store(true)
 		svc, err := New(store, nil, WithVoiceprint(VoiceprintConfig{
@@ -981,19 +970,19 @@ func TestVoiceprintSnapshotPreventsHotSwapTOCTOU(t *testing.T) {
 			Mode:    "http",
 			ModelID: "",
 			EnabledFunc: func() bool {
-				cur := mon.Status()
-				ok := cur.Active && cur.URL == nodeA.URL && strings.TrimSpace(cur.VoiceprintModelID) != ""
+				cur := getState()
+				ok := cur.active && cur.url == "http://sidecar-a" && strings.TrimSpace(cur.modelID) != ""
 				if ok && swapOnce.CompareAndSwap(true, false) {
-					mon.Reconfigure("http://127.0.0.1:19999", true)
+					setState(dynamicState{active: true, url: "http://127.0.0.1:19999", modelID: ""})
 				}
 				return ok
 			},
 			ModelIDFunc: func() string {
-				cur := mon.Status()
-				if cur.URL != nodeA.URL {
+				cur := getState()
+				if cur.url != "http://sidecar-a" {
 					return ""
 				}
-				return strings.TrimSpace(cur.VoiceprintModelID)
+				return strings.TrimSpace(cur.modelID)
 			},
 		}))
 		if err != nil {
@@ -1010,7 +999,7 @@ func TestVoiceprintSnapshotPreventsHotSwapTOCTOU(t *testing.T) {
 	})
 
 	t.Run("reconfigure_between_model_and_enabled_checks_returns_conflict", func(t *testing.T) {
-		mon := makeMonitor()
+		setState(dynamicState{active: true, url: "http://sidecar-a", modelID: "wespeaker-a"})
 		var swapOnce atomic.Bool
 		swapOnce.Store(true)
 		svc, err := New(store, nil, WithVoiceprint(VoiceprintConfig{
@@ -1018,17 +1007,17 @@ func TestVoiceprintSnapshotPreventsHotSwapTOCTOU(t *testing.T) {
 			Mode:    "http",
 			ModelID: "",
 			EnabledFunc: func() bool {
-				cur := mon.Status()
-				return cur.Active && cur.URL == nodeA.URL && strings.TrimSpace(cur.VoiceprintModelID) != ""
+				cur := getState()
+				return cur.active && cur.url == "http://sidecar-a" && strings.TrimSpace(cur.modelID) != ""
 			},
 			ModelIDFunc: func() string {
-				cur := mon.Status()
-				if cur.URL != nodeA.URL {
+				cur := getState()
+				if cur.url != "http://sidecar-a" {
 					return ""
 				}
-				id := strings.TrimSpace(cur.VoiceprintModelID)
+				id := strings.TrimSpace(cur.modelID)
 				if id != "" && swapOnce.CompareAndSwap(true, false) {
-					mon.Reconfigure("http://127.0.0.1:19999", true)
+					setState(dynamicState{active: true, url: "http://127.0.0.1:19999", modelID: ""})
 				}
 				return id
 			},
@@ -1049,27 +1038,27 @@ func TestVoiceprintSnapshotPreventsHotSwapTOCTOU(t *testing.T) {
 	})
 
 	t.Run("concurrent_hot_swap_race_never_backfills_empty_model_id", func(t *testing.T) {
-		mon := makeMonitor()
+		setState(dynamicState{active: true, url: "http://sidecar-a", modelID: "wespeaker-a"})
 		makeCfg := func(targetURL string) VoiceprintConfig {
 			return VoiceprintConfig{
 				Enabled: false,
 				Mode:    "http",
 				ModelID: "",
 				EnabledFunc: func() bool {
-					cur := mon.Status()
-					return cur.Active && cur.URL == targetURL && strings.TrimSpace(cur.VoiceprintModelID) != ""
+					cur := getState()
+					return cur.active && cur.url == targetURL && strings.TrimSpace(cur.modelID) != ""
 				},
 				ModelIDFunc: func() string {
-					cur := mon.Status()
-					if cur.URL != targetURL {
+					cur := getState()
+					if cur.url != targetURL {
 						return ""
 					}
-					return strings.TrimSpace(cur.VoiceprintModelID)
+					return strings.TrimSpace(cur.modelID)
 				},
 			}
 		}
 
-		svc, err := New(store, nil, WithVoiceprint(makeCfg(nodeA.URL)))
+		svc, err := New(store, nil, WithVoiceprint(makeCfg("http://sidecar-a")))
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -1084,11 +1073,10 @@ func TestVoiceprintSnapshotPreventsHotSwapTOCTOU(t *testing.T) {
 				case <-stopCh:
 					return
 				default:
-					mon.Reconfigure("http://127.0.0.1:19999", true)
+					setState(dynamicState{active: true, url: "http://127.0.0.1:19999", modelID: ""})
 					svc.UpdateVoiceprint(makeCfg("http://127.0.0.1:19999"))
-					mon.Reconfigure(nodeA.URL, true)
-					_ = mon.ProbeOnce(ctx)
-					svc.UpdateVoiceprint(makeCfg(nodeA.URL))
+					setState(dynamicState{active: true, url: "http://sidecar-a", modelID: "wespeaker-a"})
+					svc.UpdateVoiceprint(makeCfg("http://sidecar-a"))
 				}
 			}
 		}()
@@ -1142,28 +1130,7 @@ func TestVoiceprintSnapshotPreventsHotSwapTOCTOU(t *testing.T) {
 	})
 
 	t.Run("status_func_holds_vpMu_blocking_disable_until_snapshot_completes", func(t *testing.T) {
-		var currentModel atomic.Value
-		currentModel.Store("wespeaker-a")
-
-		swapNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/healthz" {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","voiceprint_model_id":"` + currentModel.Load().(string) + `","voiceprint_dim":256}`))
-				return
-			}
-			w.WriteHeader(http.StatusNotFound)
-		}))
-		t.Cleanup(swapNode.Close)
-
-		mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
-			URL:        swapNode.URL,
-			Configured: true,
-			HTTPClient: swapNode.Client(),
-			Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		})
-		if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "wespeaker-a" {
-			t.Fatalf("initial probe = %+v", st)
-		}
+		setState(dynamicState{active: true, url: "http://swap-node", modelID: "wespeaker-a"})
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
@@ -1177,11 +1144,11 @@ func TestVoiceprintSnapshotPreventsHotSwapTOCTOU(t *testing.T) {
 					close(entered)
 					<-release
 				}
-				st := mon.Status()
-				if !st.Active || st.URL != swapNode.URL {
+				st := getState()
+				if !st.active || st.url != "http://swap-node" {
 					return false, ""
 				}
-				id := strings.TrimSpace(st.VoiceprintModelID)
+				id := strings.TrimSpace(st.modelID)
 				return id != "", id
 			},
 		}))
@@ -1209,7 +1176,7 @@ func TestVoiceprintSnapshotPreventsHotSwapTOCTOU(t *testing.T) {
 		}()
 
 		// UpdateVoiceprint must wait for the in-flight snapshot under vpMu.RLock() so
-		// it cannot publish disabled and race with a subsequent model-b probe.
+		// it cannot publish disabled and race with a subsequent model-b swap.
 		select {
 		case <-updateDone:
 			close(release)
@@ -1232,13 +1199,10 @@ func TestVoiceprintSnapshotPreventsHotSwapTOCTOU(t *testing.T) {
 			t.Fatalf("expected exactly 1 StatusFunc call per TriggerVoiceprintBackfill, got %d", statusReads.Load())
 		}
 
-		// After disable completes, same URL probing a new model-b must NOT trigger backfill.
-		currentModel.Store("wespeaker-b")
-		if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "wespeaker-b" {
-			t.Fatalf("second probe = %+v", st)
-		}
+		// After disable completes, updating model-b must NOT trigger backfill.
+		setState(dynamicState{active: true, url: "http://swap-node", modelID: "wespeaker-b"})
 		if out, err := svc.TriggerVoiceprintBackfill(ctx, false); !errors.Is(err, ErrConflict) {
-			t.Fatalf("backfill after disable + model-b probe = (%+v, %v), want ErrConflict", out, err)
+			t.Fatalf("backfill after disable + model-b = (%+v, %v), want ErrConflict", out, err)
 		}
 		var jobCnt int
 		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE job_type = 'voiceprint'`).Scan(&jobCnt)

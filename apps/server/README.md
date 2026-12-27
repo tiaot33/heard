@@ -7,23 +7,23 @@
 ## 核心能力
 
 - **统一收件箱与硬件拉取（`ingest` / `pullsync`）**：支持 `POST /api/v1/ingest/upload`（Bearer Token 鉴权 + SHA-256 幂等去重 + `ingest-meta.schema.json` 严格校验）、本地 `inbox/` 目录监听（`inbox/plaud/` 与 `inbox/anker/` 自动归类为 `offline_bean` 并提取容器/文件名录制时间），以及内置 **安克录音豆（`anker_lark`）** 与 **Plaud V2（`plaud`）** 增量拉取适配器。
-- **长录音 VAD 切分与云端处理流水线（`pipeline` / `vad`）**：将超长单轨连续录音（默认 `>= 20m`）落盘至 `raw_recordings`，通过按需单线程 Silero VAD CLI（或自动回退 `ffmpeg`）切分为独立会话并零副本归档；支持电脑双轨拆声道（左声道 `[我]` / 右声道远端说话人分离）、个人热词表透传、可选 LLM 稀疏词级错字校对（仅写 `corrected_text`，不改原始逐字稿）、语义切块与 Embedding、短片段轻量化路径与 LLM 摘要/待审草稿生成。
+- **长录音 VAD 切分与云端处理流水线（`pipeline` / `vad`）**：将超长单轨连续录音（默认 `>= 20m`）落盘至 `raw_recordings`，通过按需本地 Silero VAD CLI（默认单线程、可通过 `onnx.threads` / `HEARD_ONNX_THREADS` 调整，或自动回退 `ffmpeg`）切分为独立会话并零副本归档；支持电脑双轨拆声道（左声道 `[我]` / 右声道远端说话人分离）、个人热词表透传、可选 LLM 稀疏词级错字校对（仅写 `corrected_text`，不改原始逐字稿）、语义切块与 Embedding、短片段轻量化路径与 LLM 摘要/待审草稿生成。
 - **转写后跨设备去重折叠（`dedup`）**：落库事务内对 ±5 分钟窗口内的非噪声会话执行文本锚点与时钟偏移（Δt）对齐；已被电脑双轨完整覆盖的外部录音自动标记 `duplicate_of_session_id` 无损折叠，保留原始音频与逐字稿，可随时查看或一键取消折叠。
-- **自闭环跨场声纹识别（`voiceprint`，默认关闭）**：Go 主进程保持 `CGO_ENABLED=0` 零 CGO，开启后通过异步 `voiceprint` 任务调用同机轻量零 PyTorch ONNX Helper（`cli` 短命子进程或 `http` 回环 Sidecar），结合已确认多原型底库、跨设备 `[我]` 冷启动、LLM 交叉印证与历史追认识别跨场说话人。
+- **自闭环跨场声纹识别（`voiceprint`，默认 `auto`）**：Go 主进程保持 `CGO_ENABLED=0` 零 CGO，统一容器镜像内置 `heard-onnx-helper` 与经 SHA256 校验的 Silero VAD / WeSpeaker 模型（默认 `wespeaker-cnceleb-resnet34-lm-v1`，256 维），通过异步 `voiceprint` 任务调用本地轻量零 PyTorch ONNX Helper（`cli` 短命子进程或可选外部 `http` Sidecar），结合已确认多原型底库、跨设备 `[我]` 冷启动、LLM 交叉印证与历史追认识别跨场说话人。
 - **单文件存储、混合检索与统一开放层（`db` / `search` / `mcp` / `web`）**：单文件 SQLite（纯 Go `modernc.org/sqlite`，WAL 模式 + FTS5 `trigram` 全文索引 + 进程内余弦语义检索）；通过 Streamable HTTP MCP 暴露 7 个工具，通过 `embed.FS` 内嵌纯离线 Web 管理台承接人工审阅与日常运维。
 
 ---
 
 ## 当前状态与限制
 
-- **已实现并验证**：本地与 Docker（Alpine / glibc ONNX）部署、`config.yaml` 四层配置、HTTP/目录收件箱、长录音 VAD 切分、OpenAI 兼容（含与 `apps/local-infer` 零代码联调）与 Deepgram ASR、LLM 稀疏校对与摘要、转写后文本锚点去重、跨场声纹引擎与 `heard-onnx-helper` 单元测试、混合检索、Streamable HTTP MCP 与 Web 管理台全流程。
+- **已实现并验证**：本地与 Docker 统一 Debian 镜像（内置 `ffmpeg`、`heard-onnx-helper` 与校验模型）部署、`config.yaml` 四层配置、HTTP/目录收件箱、长录音 VAD 切分、OpenAI 兼容（含与 `apps/local-infer` 零代码联调）与 Deepgram ASR、LLM 稀疏校对与摘要、转写后文本锚点去重、跨场声纹引擎与 `heard-onnx-helper` 单元测试、混合检索、Streamable HTTP MCP 与 Web 管理台全流程。
 - **尚未在真实外部环境端到端验证**：
   - 与 Windows 真机电脑端采集器/桌面壳的联合实测；
   - 已绑定录音设备的 Plaud 真账号端到端同步实测（已完成协议层单测与令牌安全托管）；
   - 跨场声纹识别的默认余弦阈值（`0.72` / `0.55` / `0.08`）需在生产启用前用个人真实音频经 `tools/onnx-helper/calibrate.py` 标定。
 - **已知约束**：
   - `heard` 是纯服务端启停进程，不提供查询/运维 CLI 或 `stdio` MCP；
-  - 默认 `Dockerfile`（Alpine）仅内置 `heard` 与 `ffmpeg`，不内置 `lark-cli`（安克同步建议宿主机直跑或挂载兼容二进制）和 ONNX Runtime（开启声纹请使用 `Dockerfile.onnx`）；
+  - 官方 `Dockerfile`（统一 `debian:bookworm-slim`）内置 `heard`、`ffmpeg`、`heard-onnx-helper` 与轻型 ONNX 模型，不内置 `lark-cli`（安克同步建议宿主机直跑或挂载兼容二进制）；
   - 归档音频静态加密暂未实现。
 
 ---
@@ -70,7 +70,7 @@ docker compose pull && docker compose up -d
 curl -fsS http://127.0.0.1:4327/healthz
 ```
 
-容器内需启用声纹识别时，请改用 `HEARD_IMAGE=ghcr.io/tiaot33/heard-server:onnx` 或基于 Debian glibc 的 [Dockerfile.onnx](Dockerfile.onnx)，详细步骤见 [使用与部署操作指南](docs/usage.md)。
+默认镜像 `ghcr.io/tiaot33/heard-server:latest` 已合入 `heard-onnx-helper` 与内置 Silero VAD / WeSpeaker 模型，开箱即支持本地 Silero VAD 与跨场声纹（历史 `:onnx` 标签保留为指向同一镜像的过渡别名）；详细步骤见 [使用与部署操作指南](docs/usage.md)。
 
 ---
 

@@ -433,37 +433,24 @@ func LocalInferNodeStatusFromStatus(li provider.LocalInferStatus) *LocalInferNod
 			AutoDownload:     li.Runtime.AutoDownload,
 		}
 	}
-	var pl *LocalInferPipelineStatus
-	if li.Pipeline != nil {
-		pl = &LocalInferPipelineStatus{
-			VADThreshold:    li.Pipeline.VADThreshold,
-			VADMinSpeechMs:  li.Pipeline.VADMinSpeechMs,
-			VADMinSilenceMs: li.Pipeline.VADMinSilenceMs,
-			VADSpeechPadMs:  li.Pipeline.VADSpeechPadMs,
-		}
-	}
 	return &LocalInferNodeStatus{
-		Configured:        li.Configured,
-		Discovered:        li.Discovered,
-		Active:            li.Active,
-		Online:            li.Online,
-		URL:               li.URL,
-		Device:            li.Device,
-		VADBackend:        li.VADBackend,
-		ASRBackend:        li.ASRBackend,
-		DiarizerBackend:   li.DiarizerBackend,
-		AlignerBackend:    li.AlignerBackend,
-		ModelsLoaded:      li.ModelsLoaded,
-		ActiveJobs:        li.ActiveJobs,
-		QueuedJobs:        li.QueuedJobs,
-		MaxQueueSize:      li.MaxQueueSize,
-		QueueDepth:        li.QueueDepth,
-		VoiceprintModelID: li.VoiceprintModelID,
-		VoiceprintDim:     li.VoiceprintDim,
-		Runtime:           rt,
-		Pipeline:          pl,
-		LastCheckedAt:     checkedAt,
-		LastError:         li.LastError,
+		Configured:      li.Configured,
+		Discovered:      li.Discovered,
+		Active:          li.Active,
+		Online:          li.Online,
+		URL:             li.URL,
+		Device:          li.Device,
+		ASRBackend:      li.ASRBackend,
+		DiarizerBackend: li.DiarizerBackend,
+		AlignerBackend:  li.AlignerBackend,
+		ModelsLoaded:    li.ModelsLoaded,
+		ActiveJobs:      li.ActiveJobs,
+		QueuedJobs:      li.QueuedJobs,
+		MaxQueueSize:    li.MaxQueueSize,
+		QueueDepth:      li.QueueDepth,
+		Runtime:         rt,
+		LastCheckedAt:   checkedAt,
+		LastError:       li.LastError,
 	}
 }
 
@@ -1229,14 +1216,11 @@ func (m *PipelineSettingsManager) testLocalInfer(
 	}
 	msg += "）"
 	details := map[string]any{
-		"url":                 rawURL,
-		"device":              health.Device,
-		"asr_backend":         health.ASRBackend,
-		"vad_backend":         health.VADBackend,
-		"diarizer_backend":    health.DiarizerBackend,
-		"models_loaded":       health.ModelsLoaded,
-		"voiceprint_model_id": health.VoiceprintModelID,
-		"voiceprint_dim":      health.VoiceprintDim,
+		"url":              rawURL,
+		"device":           health.Device,
+		"asr_backend":      health.ASRBackend,
+		"diarizer_backend": health.DiarizerBackend,
+		"models_loaded":    health.ModelsLoaded,
 	}
 	if health.AlignerBackend != "" {
 		details["aligner_backend"] = health.AlignerBackend

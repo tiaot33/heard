@@ -43,10 +43,8 @@ impl InferenceService for GoCompatMockEngine {
             device: "metal".to_owned(),
             asr_backend: "crispasr/vibevoice/vibevoice-asr-q4_k.gguf".to_owned(),
             diarizer_backend: "crispasr/native".to_owned(),
-            vad_backend: "onnx/silero_vad.onnx".to_owned(),
             aligner_backend: Some("crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf".to_owned()),
             models_loaded: true,
-            voiceprint_dim: Some(256),
         }
     }
 

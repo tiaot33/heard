@@ -82,7 +82,7 @@ curl -fsS http://127.0.0.1:4327/healthz
 > - 反代透传 `X-Forwarded-Proto: https`（服务端据此给 Web 原声播放 Cookie 加上 `Secure` 属性）；
 > - 将反代单请求体大小上限放宽至至少 `512m`（与 `server.max_upload_bytes` 一致），避免长录音上传被截断。
 
-若计划在容器内同时启用第 6 步的跨场声纹识别，请改用内置 `heard-onnx-helper` 的 glibc 镜像 `Dockerfile.onnx`（具体命令见 [`apps/server/docs/usage.md`](../apps/server/docs/usage.md#路径-b开启跨场声纹识别的-glibc-镜像dockerfileonnx)）。
+官方统一镜像 `ghcr.io/tiaot33/heard-server:latest`（基于 `debian:bookworm-slim`）已内置 `heard-onnx-helper` 与经 SHA256 校验的 Silero VAD / WeSpeaker 模型，开箱即支持本地 Silero VAD 与跨场声纹识别（历史 `:onnx` 标签作为过渡别名指向同一镜像；详细部署命令见 [`apps/server/docs/usage.md`](../apps/server/docs/usage.md#2-在低配-vps-上通过-docker-部署)）。
 
 ---
 
@@ -119,7 +119,7 @@ curl -fsS http://127.0.0.1:4327/healthz
   - 放入 `inbox/plaud/` 或 `inbox/anker/` 会自动归类为 `offline_bean`，并从容器元数据和文件名还原真实录制时间；
   - 放入 `inbox/` 根目录归类为 `manual_import`。
 - **网页手动上传**：打开 Web 管理台（`https://<你的域名>/`），进入「手动上传」拖拽音频文件。
-- **安克录音豆自动拉取（`anker_lark`）**：在 `apps/server` 所在宿主机完成 `lark-cli` 登录授权，在 `apps/server/config.yaml` 中开启 `pullsync.anker_lark.enabled: true`（注：标准 Alpine 容器不内置 `lark-cli`，使用安克同步建议宿主机直跑静态二进制）。
+- **安克录音豆自动拉取（`anker_lark`）**：在 `apps/server` 所在宿主机完成 `lark-cli` 登录授权，在 `apps/server/config.yaml` 中开启 `pullsync.anker_lark.enabled: true`（注：官方容器镜像不内置 `lark-cli`，使用安克同步建议宿主机直跑静态二进制）。
 - **Plaud V2 自动拉取（`plaud`）**：在个人电脑执行一次 `npx @plaud-ai/cli@latest login`，再通过 Web 管理台「任务与同步 → 导入 Plaud OAuth Token」上传 `~/.plaud/tokens-identity.json`，并在 `apps/server/config.yaml` 中开启 `pullsync.plaud.enabled: true`（真实硬件绑定账号同步尚待补测）。
 
 详细配置与排障步骤见 [`apps/server/docs/usage.md`](../apps/server/docs/usage.md#3-接入各类音频来源)。
@@ -169,7 +169,7 @@ local_infer:
 
 ## 6. 第五步（可选）：标定与跨场声纹微调
 
-即使不部署 `apps/local-infer`，`apps/server` 自身在探测到约定路径的 `heard-onnx-helper` 与声纹 `.onnx` 模型（例如使用 `Dockerfile.onnx` 并挂载 `/models`）时也会自动开启跨场声纹识别（`voiceprint.mode: "auto"`）：
+即使不部署 `apps/local-infer`，`apps/server` 在官方统一 Docker 镜像（已内置 `heard-onnx-helper` 与 `/models/*.onnx`）或宿主机约定路径下会自动开启跨场声纹识别（`voiceprint.mode: "auto"`）：
 
 1. **阶段 0 离线标定**：准备几段自己（覆盖电脑双轨与录音豆）和常联系人的真实音频，用 `apps/server/tools/onnx-helper/calibrate.py` 跑一次单核标定，取得适配你设备的 `high_threshold`、`low_threshold` 与 `margin`。
 2. **在 `apps/server/config.yaml` 开启 `voiceprint`**：1C1G/2C2G VPS 推荐 `mode: "cli"`（短命子进程，算完即退、空闲零内存）；内存充裕可选 `mode: "http"` 连回环 Sidecar。

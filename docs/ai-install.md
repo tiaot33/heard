@@ -121,14 +121,10 @@ chmod 600 data/config.yaml
   # 读入当前 shell 变量，后续写入 data/config.yaml 的 server.auth_token 与 curl 请求复用
   AUTH_TOKEN="$(tr -d '\r\n' < /tmp/.heard_tok)"
   ```
-- **如需在容器内直接启用跨场声纹识别与 Silero VAD**：使用 `ghcr.io/tiaot33/heard-server:onnx` 镜像并挂载模型目录 `/models`（含 `silero_vad.onnx` 与 `cnceleb_resnet34_LM.onnx`）：
+- **默认统一镜像即内置跨场声纹识别与 Silero VAD**：`ghcr.io/tiaot33/heard-server:latest`（基于 `debian:bookworm-slim`）已内置 `heard-onnx-helper` 与经 SHA256 校验的 `/models/silero_vad.onnx`（MIT）和 `/models/cnceleb_resnet34_LM.onnx`（Apache-2.0，默认 `wespeaker-cnceleb-resnet34-lm-v1`），开箱即用无需额外挂载模型（历史 `:onnx` 标签保留为指向同一镜像的过渡别名）：
   ```bash
-  # 标准 Alpine 镜像（无容器内声纹）：
   sudo chown -R 10001:10001 data 2>/dev/null || true
   docker compose pull && docker compose up -d
-
-  # 或开启容器内 Silero VAD + WeSpeaker 跨场声纹（glibc 镜像）：
-  # mkdir -p models && HEARD_IMAGE=ghcr.io/tiaot33/heard-server:onnx docker compose up -d
   ```
 
 **方式 B：本机二进制运行（无需 Docker，单机 Mac / Linux 优先）**
@@ -182,8 +178,8 @@ curl -fsS http://127.0.0.1:4327/api/v1/voiceprint/status \
   -H "Authorization: Bearer ${AUTH_TOKEN}"
 ```
 
-- 若返回 `enabled: true`（已挂载 `/models/silero_vad.onnx` + `cnceleb_resnet34_LM.onnx` 或连接了 `local-infer`），即跨场声纹就绪；
-- 若在纯云端 Alpine 镜像中暂未开启声纹，场内说话人分离仍由 Seed-ASR 2.0 原生完成，后续随时可切换 `ghcr.io/tiaot33/heard-server:onnx` 并点击「回填历史声纹」。
+- 官方 Docker 镜像已内置 `/models/silero_vad.onnx` 与 `/models/cnceleb_resnet34_LM.onnx`，启动即返回 `enabled: true`；
+- 若在宿主机裸跑 `heard` 二进制且尚未安装 `heard-onnx-helper`，场内说话人分离仍由 Seed-ASR 2.0 原生完成，后续随时可配置本地 `onnx.*` 或切到官方 Docker 镜像并点击「回填历史声纹」。
 
 ---
 
@@ -210,8 +206,8 @@ cargo build --manifest-path apps/local-infer/Cargo.toml --release
 | --- | --- | ---: | --- | --- |
 | **主 ASR + 原生说话人分离** | `cstr/vibevoice-asr-GGUF` → `vibevoice-asr-q4_k.gguf` | ~4.59 GB | **MIT** | 默认 `models.backend: vibevoice`，通过 **VibeVoice CLI 子进程** 原生 24 kHz 解码运行（主动规避 `v0.8.61 --server` 的 16k→24k 重采样 Bug）；追求极致精度可改为 `vibevoice-asr-q8_0.gguf`（~9.01 GB） |
 | **词级时间戳对齐** | `cstr/qwen3-forced-aligner-0.6b-GGUF` → `qwen3-forced-aligner-0.6b-q4_k.gguf` | ~504 MB | **Apache-2.0** | 仅对洁净非占位段调用 `crispasr --align-only`；遇到 `RC=10` 零时长坍缩时自动无损降级为段级时间戳 |
-| **前置 Silero VAD** | `onnx-community/silero-vad` → `silero_vad.onnx` | ~2.2 MB | **MIT** | 供 `/v1/audio/vad`、近场过滤与声纹提纯共用 |
-| **无状态跨场声纹（按需）** | `Wespeaker/wespeaker-cnceleb-resnet34-LM` → `cnceleb_resnet34_LM.onnx` | ~25.3 MB | **Apache-2.0** | 首次收到 `/v1/audio/speaker-embeddings` 时按需下载加载 |
+
+> Silero VAD 与 WeSpeaker 跨场声纹统一收口在 `apps/server` 侧（官方统一 Docker 镜像已内置），`heard-local-infer` 彻底零 ONNX、仅专注重型本地 ASR 与词级对齐。
 
 > **可选后处理分离器许可证说明**：默认 `backend: vibevoice` + `diarize_method: native` 仅使用上述 MIT / Apache-2.0 模型。仅当你主动切换为 16 kHz 通用后端（如 `qwen3`、`firered-asr`）并开启 `diarize_method: foxnose`（`wespeaker-resnet34-lm.gguf`，**CC-BY-4.0**）或 `diarize_method: sortformer`（`Nemotron-3-Diarization`，**OpenMDW-1.1**）时，才涉及对应非 MIT 权重许可。
 

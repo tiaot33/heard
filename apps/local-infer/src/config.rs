@@ -25,12 +25,6 @@ pub const DEFAULT_MODEL_REPO: &str = "cstr/vibevoice-asr-GGUF";
 pub const DEFAULT_MODEL_FILE: &str = "vibevoice-asr-q4_k.gguf";
 pub const DEFAULT_ALIGNER_REPO: &str = "cstr/qwen3-forced-aligner-0.6b-GGUF";
 pub const DEFAULT_ALIGNER_FILE: &str = "qwen3-forced-aligner-0.6b-q4_k.gguf";
-pub const DEFAULT_VAD_REPO: &str = "onnx-community/silero-vad";
-pub const DEFAULT_VAD_FILE: &str = "silero_vad.onnx";
-pub const DEFAULT_VAD_REMOTE_FILE: &str = "onnx/model.onnx";
-pub const DEFAULT_VOICEPRINT_MODEL_ID: &str = "wespeaker-cnceleb-resnet34-lm-v1";
-pub const DEFAULT_VOICEPRINT_REPO: &str = "Wespeaker/wespeaker-cnceleb-resnet34-LM";
-pub const DEFAULT_VOICEPRINT_FILE: &str = "cnceleb_resnet34_LM.onnx";
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -71,7 +65,7 @@ pub struct CliArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub preload: Option<bool>,
 
-    /// Unload/kill idle CrispASR server & cached ONNX models after N seconds (0 disables; default: 180)
+    /// Unload/kill idle CrispASR server after N seconds (0 disables; default: 180)
     #[arg(long = "idle-unload-sec")]
     pub idle_unload_sec: Option<u64>,
 
@@ -120,7 +114,6 @@ pub struct Config {
     pub server: ServerConfig,
     pub auth: AuthConfig,
     pub models: ModelsConfig,
-    pub pipeline: PipelineConfig,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,7 +137,6 @@ pub struct AuthConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelsConfig {
     pub cache_dir: PathBuf,
-    pub native_lib_dir: Option<PathBuf>,
     pub crispasr_bin: Option<PathBuf>,
     pub auto_download: bool,
     pub hf_endpoint: String,
@@ -157,13 +149,6 @@ pub struct ModelsConfig {
     pub aligner_file: String,
     pub aligner_model_path: Option<PathBuf>,
     pub diarize_method: DiarizeMethod,
-    pub vad_repo: String,
-    pub vad_file: String,
-    pub vad_path: Option<PathBuf>,
-    pub voiceprint_model_id: String,
-    pub voiceprint_repo: String,
-    pub voiceprint_file: String,
-    pub voiceprint_path: Option<PathBuf>,
 }
 
 impl ModelsConfig {
@@ -203,85 +188,6 @@ impl ModelsConfig {
             Some(format!("crispasr/{f}"))
         }
     }
-
-    pub fn vad_label(&self) -> String {
-        let name = self
-            .vad_path
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(self.vad_file.as_str());
-        format!("onnx/{name}")
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum NearfieldFilterMode {
-    #[default]
-    Request,
-    Always,
-    Off,
-}
-
-impl NearfieldFilterMode {
-    pub fn parse_str(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "request" => Ok(Self::Request),
-            "always" => Ok(Self::Always),
-            "off" => Ok(Self::Off),
-            other => Err(format!(
-                "unsupported pipeline.nearfield_filter_mode {other:?}; expected one of: request, always, off"
-            )),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Request => "request",
-            Self::Always => "always",
-            Self::Off => "off",
-        }
-    }
-
-    pub fn resolve(self, requested: Option<bool>) -> bool {
-        match self {
-            Self::Off => false,
-            Self::Always => true,
-            Self::Request => requested.unwrap_or(false),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PipelineConfig {
-    pub vad_threshold: f64,
-    pub vad_min_speech_ms: i32,
-    pub vad_min_silence_ms: i32,
-    pub vad_speech_pad_ms: i32,
-    #[serde(default)]
-    pub nearfield_filter_mode: NearfieldFilterMode,
-    pub nearfield_anchor_db: f64,
-    pub nearfield_anchor_min_ms: i32,
-    pub nearfield_keep_db: f64,
-    pub nearfield_window_sec: f64,
-}
-
-impl Default for PipelineConfig {
-    fn default() -> Self {
-        Self {
-            vad_threshold: 0.5,
-            vad_min_speech_ms: 150,
-            vad_min_silence_ms: 800,
-            vad_speech_pad_ms: 200,
-            nearfield_filter_mode: NearfieldFilterMode::Request,
-            nearfield_anchor_db: -24.0,
-            nearfield_anchor_min_ms: 400,
-            nearfield_keep_db: -34.0,
-            nearfield_window_sec: 45.0,
-        }
-    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -293,8 +199,6 @@ struct RawYamlConfig {
     auth: RawAuthConfig,
     #[serde(default)]
     models: RawModelsConfig,
-    #[serde(default)]
-    pipeline: RawPipelineConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -321,7 +225,6 @@ struct RawAuthConfig {
 #[serde(deny_unknown_fields)]
 struct RawModelsConfig {
     cache_dir: Option<PathBuf>,
-    native_lib_dir: Option<PathBuf>,
     crispasr_bin: Option<PathBuf>,
     auto_download: Option<bool>,
     backend: Option<String>,
@@ -333,27 +236,6 @@ struct RawModelsConfig {
     aligner_file: Option<String>,
     aligner_model_path: Option<PathBuf>,
     diarize_method: Option<String>,
-    vad_repo: Option<String>,
-    vad_file: Option<String>,
-    vad_path: Option<PathBuf>,
-    voiceprint_model_id: Option<String>,
-    voiceprint_repo: Option<String>,
-    voiceprint_file: Option<String>,
-    voiceprint_path: Option<PathBuf>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawPipelineConfig {
-    vad_threshold: Option<f64>,
-    vad_min_speech_ms: Option<i32>,
-    vad_min_silence_ms: Option<i32>,
-    vad_speech_pad_ms: Option<i32>,
-    nearfield_filter_mode: Option<String>,
-    nearfield_anchor_db: Option<f64>,
-    nearfield_anchor_min_ms: Option<i32>,
-    nearfield_keep_db: Option<f64>,
-    nearfield_window_sec: Option<f64>,
 }
 
 pub fn default_base_cache_dir() -> PathBuf {
@@ -585,9 +467,6 @@ impl Config {
             .or(raw.auth.api_key)
             .unwrap_or_default();
 
-        let native_lib_dir =
-            parse_env_path(env_map, "LOCAL_INFER_NATIVE_LIB_DIR").or(raw.models.native_lib_dir);
-
         let crispasr_bin =
             parse_env_path(env_map, "LOCAL_INFER_CRISPASR_BIN").or(raw.models.crispasr_bin);
 
@@ -643,70 +522,6 @@ impl Config {
                 DiarizeMethod::Native
             };
 
-        let vad_repo = raw
-            .models
-            .vad_repo
-            .unwrap_or_else(|| DEFAULT_VAD_REPO.to_owned());
-        let vad_file = raw
-            .models
-            .vad_file
-            .unwrap_or_else(|| DEFAULT_VAD_FILE.to_owned());
-        let vad_path = parse_env_path(env_map, "LOCAL_INFER_VAD_PATH").or(raw.models.vad_path);
-
-        let voiceprint_model_id = non_empty_env(env_map, "LOCAL_INFER_VOICEPRINT_MODEL_ID")
-            .or(raw.models.voiceprint_model_id)
-            .unwrap_or_else(|| DEFAULT_VOICEPRINT_MODEL_ID.to_owned());
-        let voiceprint_repo = raw
-            .models
-            .voiceprint_repo
-            .unwrap_or_else(|| DEFAULT_VOICEPRINT_REPO.to_owned());
-        let voiceprint_file = raw
-            .models
-            .voiceprint_file
-            .unwrap_or_else(|| DEFAULT_VOICEPRINT_FILE.to_owned());
-        let voiceprint_path =
-            parse_env_path(env_map, "LOCAL_INFER_VOICEPRINT_PATH").or(raw.models.voiceprint_path);
-
-        let defaults = PipelineConfig::default();
-        let nearfield_filter_mode = match raw.pipeline.nearfield_filter_mode {
-            Some(raw_mode) => {
-                NearfieldFilterMode::parse_str(&raw_mode).map_err(ConfigError::Validation)?
-            }
-            None => defaults.nearfield_filter_mode,
-        };
-        let pipeline = PipelineConfig {
-            vad_threshold: raw.pipeline.vad_threshold.unwrap_or(defaults.vad_threshold),
-            vad_min_speech_ms: raw
-                .pipeline
-                .vad_min_speech_ms
-                .unwrap_or(defaults.vad_min_speech_ms),
-            vad_min_silence_ms: raw
-                .pipeline
-                .vad_min_silence_ms
-                .unwrap_or(defaults.vad_min_silence_ms),
-            vad_speech_pad_ms: raw
-                .pipeline
-                .vad_speech_pad_ms
-                .unwrap_or(defaults.vad_speech_pad_ms),
-            nearfield_filter_mode,
-            nearfield_anchor_db: raw
-                .pipeline
-                .nearfield_anchor_db
-                .unwrap_or(defaults.nearfield_anchor_db),
-            nearfield_anchor_min_ms: raw
-                .pipeline
-                .nearfield_anchor_min_ms
-                .unwrap_or(defaults.nearfield_anchor_min_ms),
-            nearfield_keep_db: raw
-                .pipeline
-                .nearfield_keep_db
-                .unwrap_or(defaults.nearfield_keep_db),
-            nearfield_window_sec: raw
-                .pipeline
-                .nearfield_window_sec
-                .unwrap_or(defaults.nearfield_window_sec),
-        };
-
         let cfg = Self {
             server: ServerConfig {
                 listen_addr: listen_addr.trim().to_owned(),
@@ -724,7 +539,6 @@ impl Config {
             },
             models: ModelsConfig {
                 cache_dir,
-                native_lib_dir,
                 crispasr_bin,
                 auto_download,
                 hf_endpoint: hf_endpoint.trim().trim_end_matches('/').to_owned(),
@@ -737,15 +551,7 @@ impl Config {
                 aligner_file: aligner_file.trim().to_owned(),
                 aligner_model_path,
                 diarize_method,
-                vad_repo: vad_repo.trim().to_owned(),
-                vad_file: vad_file.trim().to_owned(),
-                vad_path,
-                voiceprint_model_id: voiceprint_model_id.trim().to_owned(),
-                voiceprint_repo: voiceprint_repo.trim().to_owned(),
-                voiceprint_file: voiceprint_file.trim().to_owned(),
-                voiceprint_path,
             },
-            pipeline,
         };
 
         cfg.validate()?;
@@ -811,59 +617,8 @@ impl Config {
             )));
         }
 
-        let p = &self.pipeline;
-        check_finite_range("pipeline.vad_threshold", p.vad_threshold, 0.01, 0.99)?;
-        if p.vad_min_speech_ms < 0 || p.vad_min_silence_ms < 0 || p.vad_speech_pad_ms < 0 {
-            return Err(ConfigError::Validation(
-                "pipeline VAD durations (vad_min_speech_ms, vad_min_silence_ms, vad_speech_pad_ms) must be >= 0".to_owned(),
-            ));
-        }
-        check_finite_range(
-            "pipeline.nearfield_anchor_db",
-            p.nearfield_anchor_db,
-            -80.0,
-            0.0,
-        )?;
-        if p.nearfield_anchor_min_ms < 0 {
-            return Err(ConfigError::Validation(
-                "pipeline.nearfield_anchor_min_ms must be >= 0".to_owned(),
-            ));
-        }
-        check_finite_range(
-            "pipeline.nearfield_keep_db",
-            p.nearfield_keep_db,
-            -90.0,
-            0.0,
-        )?;
-        if p.nearfield_keep_db > p.nearfield_anchor_db {
-            return Err(ConfigError::Validation(format!(
-                "pipeline.nearfield_keep_db ({}) must be <= pipeline.nearfield_anchor_db ({})",
-                p.nearfield_keep_db, p.nearfield_anchor_db
-            )));
-        }
-        check_finite_range(
-            "pipeline.nearfield_window_sec",
-            p.nearfield_window_sec,
-            0.0,
-            600.0,
-        )?;
-
         Ok(())
     }
-}
-
-fn check_finite_range(name: &str, val: f64, min: f64, max: f64) -> Result<(), ConfigError> {
-    if !val.is_finite() {
-        return Err(ConfigError::Validation(format!(
-            "{name} must be finite, got {val}"
-        )));
-    }
-    if val < min || val > max {
-        return Err(ConfigError::Validation(format!(
-            "{name} must be within [{min}, {max}], got {val}"
-        )));
-    }
-    Ok(())
 }
 
 fn non_empty_env(env_map: &HashMap<String, String>, key: &str) -> Option<String> {
@@ -970,6 +725,11 @@ mod tests {
             "server:\n  host: 127.0.0.1\n",
             "server:\n  port: 8090\n",
             "models:\n  diar_repo: \"foo/bar\"\n",
+            "models:\n  native_lib_dir: \"/tmp/ort\"\n",
+            "models:\n  vad_path: \"/tmp/silero_vad.onnx\"\n",
+            "models:\n  voiceprint_path: \"/tmp/cnceleb_resnet34_LM.onnx\"\n",
+            "pipeline:\n  vad_threshold: 0.5\n",
+            "pipeline:\n  nearfield_filter_mode: \"request\"\n",
         ] {
             assert!(
                 Config::from_sources(&cli, Some(legacy), &env_map).is_err(),
@@ -979,13 +739,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_finite_and_invalid_numeric_configs() {
+    fn rejects_invalid_configs() {
         let cli = CliArgs::default();
         let mut env_map = HashMap::new();
         env_map.insert("LOCAL_INFER_API_KEY".into(), "secret".into());
 
         for bad_yaml in [
-            "pipeline:\n  vad_threshold: .nan\n",
+            "models:\n  threads: -1\n",
             "models:\n  diarize_method: \"bogus\"\n",
             "models:\n  backend: \"bad backend!\"\n",
             "server:\n  listen_addr: \"127.0.0.1\"\n",
@@ -1087,13 +847,6 @@ models:
         assert_eq!(cfg_def.models.model_file, DEFAULT_MODEL_FILE);
         assert_eq!(cfg_def.models.aligner_file, DEFAULT_ALIGNER_FILE);
         assert_eq!(cfg_def.models.diarize_method, DiarizeMethod::Native);
-        assert_eq!(cfg_def.models.vad_file, DEFAULT_VAD_FILE);
-        assert_eq!(
-            cfg_def.models.voiceprint_model_id,
-            DEFAULT_VOICEPRINT_MODEL_ID
-        );
-        assert_eq!(cfg_def.models.voiceprint_repo, DEFAULT_VOICEPRINT_REPO);
-        assert_eq!(cfg_def.models.voiceprint_file, DEFAULT_VOICEPRINT_FILE);
     }
 
     #[test]
@@ -1110,78 +863,5 @@ models:
         assert_eq!(cfg.models.model_file, DEFAULT_MODEL_FILE);
         assert_eq!(cfg.models.aligner_file, DEFAULT_ALIGNER_FILE);
         assert_eq!(cfg.models.diarize_method, DiarizeMethod::Native);
-        assert_eq!(cfg.models.vad_file, DEFAULT_VAD_FILE);
-        assert_eq!(cfg.models.voiceprint_file, DEFAULT_VOICEPRINT_FILE);
-        assert_eq!(
-            cfg.pipeline.nearfield_filter_mode,
-            NearfieldFilterMode::Request
-        );
-    }
-
-    #[test]
-    fn nearfield_filter_config_defaults_parsing_mode_resolution_and_validation() {
-        let cli = CliArgs::default();
-        let env_map = HashMap::new();
-
-        let def = Config::from_sources(&cli, None, &env_map).unwrap();
-        assert_eq!(
-            def.pipeline.nearfield_filter_mode,
-            NearfieldFilterMode::Request
-        );
-        assert_eq!(def.pipeline.nearfield_anchor_db, -24.0);
-        assert_eq!(def.pipeline.nearfield_anchor_min_ms, 400);
-        assert_eq!(def.pipeline.nearfield_keep_db, -34.0);
-        assert_eq!(def.pipeline.nearfield_window_sec, 45.0);
-
-        assert!(!NearfieldFilterMode::Request.resolve(None));
-        assert!(!NearfieldFilterMode::Request.resolve(Some(false)));
-        assert!(NearfieldFilterMode::Request.resolve(Some(true)));
-        assert!(NearfieldFilterMode::Always.resolve(None));
-        assert!(NearfieldFilterMode::Always.resolve(Some(false)));
-        assert!(NearfieldFilterMode::Always.resolve(Some(true)));
-        assert!(!NearfieldFilterMode::Off.resolve(None));
-        assert!(!NearfieldFilterMode::Off.resolve(Some(false)));
-        assert!(!NearfieldFilterMode::Off.resolve(Some(true)));
-
-        for (raw_mode, expected_mode) in [
-            ("REQUEST", NearfieldFilterMode::Request),
-            ("Always", NearfieldFilterMode::Always),
-            ("  oFf ", NearfieldFilterMode::Off),
-        ] {
-            let yaml = format!(
-                r#"
-pipeline:
-  nearfield_filter_mode: "{raw_mode}"
-  nearfield_anchor_db: -22.5
-  nearfield_anchor_min_ms: 0
-  nearfield_keep_db: -22.5
-  nearfield_window_sec: 120.0
-"#
-            );
-            let parsed = Config::from_sources(&cli, Some(&yaml), &env_map).unwrap();
-            assert_eq!(parsed.pipeline.nearfield_filter_mode, expected_mode);
-        }
-
-        for bad_yaml in [
-            "pipeline:\n  nearfield_filter_mode: \"auto\"\n",
-            "pipeline:\n  nearfield_anchor_db: .nan\n",
-            "pipeline:\n  nearfield_anchor_db: 0.1\n",
-            "pipeline:\n  nearfield_anchor_db: -80.1\n",
-            "pipeline:\n  nearfield_anchor_min_ms: -1\n",
-            "pipeline:\n  nearfield_keep_db: -.inf\n",
-            "pipeline:\n  nearfield_keep_db: 0.5\n",
-            "pipeline:\n  nearfield_keep_db: -90.1\n",
-            "pipeline:\n  nearfield_anchor_db: -25.0\n  nearfield_keep_db: -24.9\n",
-            "pipeline:\n  nearfield_window_sec: -0.01\n",
-            "pipeline:\n  nearfield_window_sec: 600.1\n",
-            "pipeline:\n  nearfield_window_sec: .inf\n",
-        ] {
-            let err = Config::from_sources(&cli, Some(bad_yaml), &env_map)
-                .expect_err(&format!("expected validation failure for:\n{bad_yaml}"));
-            assert!(
-                matches!(err, ConfigError::Validation(_)),
-                "expected ConfigError::Validation for:\n{bad_yaml}\ngot: {err:?}"
-            );
-        }
     }
 }

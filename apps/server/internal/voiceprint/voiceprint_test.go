@@ -1630,3 +1630,59 @@ func TestSelectCleanSpansOverlappingSameSpeakerAndNegativeStart(t *testing.T) {
 		}
 	})
 }
+
+func TestCLIExtractorPassesONNXThreadsAndEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell stub test")
+	}
+	dir := t.TempDir()
+	capturePath := filepath.Join(dir, "captured.txt")
+	stubBin := filepath.Join(dir, "fake-onnx-helper")
+	vecB64 := base64.StdEncoding.EncodeToString(EncodeVectorBlob([]float32{1, 0, 0, 0}))
+	script := "#!/bin/sh\n" +
+		"printf 'ARGS=%s\\nOMP=%s\\nORT_INTRA=%s\\nORT_INTER=%s\\nHEARD_ONNX_THREADS=%s\\n' \"$*\" \"$OMP_NUM_THREADS\" \"$ORT_INTRA_OP_NUM_THREADS\" \"$ORT_INTER_OP_NUM_THREADS\" \"$HEARD_ONNX_THREADS\" > " + capturePath + "\n" +
+		"echo '{\"model_id\":\"wespeaker-cnceleb-resnet34-lm-v1\",\"dim\":4,\"results\":[{\"speaker_label\":\"spk_0\",\"status\":\"ok\",\"vector_f32_b64\":\"" + vecB64 + "\",\"speech_ms\":5000,\"window_count\":1,\"quality_score\":0.9}]}'\n"
+	if err := os.WriteFile(stubBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write stub: %v", err)
+	}
+	modelPath := filepath.Join(dir, "cnceleb_resnet34_LM.onnx")
+	vadPath := filepath.Join(dir, "silero_vad.onnx")
+	wavPath := filepath.Join(dir, "spk0.wav")
+	for _, p := range []string{modelPath, vadPath, wavPath} {
+		if err := os.WriteFile(p, []byte("stub"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	t.Setenv("OMP_NUM_THREADS", "1")
+	t.Setenv("ORT_INTRA_OP_NUM_THREADS", "1")
+	t.Setenv("ORT_INTER_OP_NUM_THREADS", "4")
+
+	ext, err := NewCLIExtractor(CLIExtractorConfig{
+		Bin:          stubBin,
+		ModelID:      "wespeaker-cnceleb-resnet34-lm-v1",
+		ModelPath:    modelPath,
+		VADModelPath: vadPath,
+		Threads:      2,
+	})
+	if err != nil {
+		t.Fatalf("NewCLIExtractor: %v", err)
+	}
+	res, err := ext.Extract(t.Context(), []SliceInput{{SpeakerLabel: "spk_0", AudioPath: wavPath}})
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	if res.ModelID != "wespeaker-cnceleb-resnet34-lm-v1" || len(res.Results) != 1 || res.Results[0].Status != StatusOK {
+		t.Fatalf("unexpected Extract result: %+v", res)
+	}
+	raw, err := os.ReadFile(capturePath)
+	if err != nil {
+		t.Fatalf("read capture: %v", err)
+	}
+	captured := string(raw)
+	for _, want := range []string{"--threads 2", "OMP=2", "ORT_INTRA=2", "ORT_INTER=1", "HEARD_ONNX_THREADS=2"} {
+		if !strings.Contains(captured, want) {
+			t.Fatalf("captured helper invocation missing %q:\n%s", want, captured)
+		}
+	}
+}

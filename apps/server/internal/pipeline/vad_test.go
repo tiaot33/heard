@@ -783,71 +783,57 @@ func TestSliceOnlyWorkerRunsWithoutASR(t *testing.T) {
 	}
 }
 
-func TestLocalInferVADNearfieldFilterMultipartPassthrough(t *testing.T) {
-	var (
-		hasNearfield atomic.Bool
-		nearfieldVal atomic.Value
-		thresholdVal atomic.Value
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/audio/vad" {
-			http.NotFound(w, r)
-			return
-		}
-		if err := r.ParseMultipartForm(2 << 20); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		thresholdVal.Store(r.FormValue("threshold"))
-		vals, ok := r.MultipartForm.Value["nearfield_filter"]
-		hasNearfield.Store(ok)
-		if ok && len(vals) > 0 {
-			nearfieldVal.Store(vals[0])
-		} else {
-			nearfieldVal.Store("")
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"segments":[{"start_ms":1000,"end_ms":4000}]}`))
-	}))
-	defer srv.Close()
+type vadFunc func(ctx context.Context, audioPath string, totalDurationMs int64) ([]SpeechSegment, error)
 
-	wavPath := filepath.Join(t.TempDir(), "bean.wav")
-	synthesizeMonoPatternWAV(t, wavPath, 16000, []struct {
-		durSec float64
-		freqHz float64
-	}{{2.0, 440}})
+func (f vadFunc) DetectSpeech(ctx context.Context, audioPath string, totalDurationMs int64) ([]SpeechSegment, error) {
+	return f(ctx, audioPath, totalDurationMs)
+}
 
-	det := &LocalInferVAD{
-		BaseURL:   srv.URL,
-		Threshold: 0.55,
+func TestSileroCLIVADPassesONNXThreadsAndEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell stub test")
+	}
+	dir := t.TempDir()
+	capturePath := filepath.Join(dir, "captured.txt")
+	stubBin := filepath.Join(dir, "fake-onnx-helper")
+	script := "#!/bin/sh\n" +
+		"printf 'ARGS=%s\\nOMP=%s\\nORT_INTRA=%s\\nORT_INTER=%s\\nHEARD_ONNX_THREADS=%s\\n' \"$*\" \"$OMP_NUM_THREADS\" \"$ORT_INTRA_OP_NUM_THREADS\" \"$ORT_INTER_OP_NUM_THREADS\" \"$HEARD_ONNX_THREADS\" > " + capturePath + "\n" +
+		"echo '{\"segments\":[{\"start_ms\":1000,\"end_ms\":4000}]}'\n"
+	if err := os.WriteFile(stubBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write stub: %v", err)
+	}
+	wavPath := filepath.Join(dir, "clip.wav")
+	if err := os.WriteFile(wavPath, []byte("RIFF"), 0o600); err != nil {
+		t.Fatalf("write wav: %v", err)
 	}
 
-	// 1. Default context -> nearfield_filter omitted.
+	t.Setenv("OMP_NUM_THREADS", "1")
+	t.Setenv("ORT_INTRA_OP_NUM_THREADS", "1")
+	t.Setenv("ORT_INTER_OP_NUM_THREADS", "4")
+
+	det, err := NewVADDetector(VADConfig{
+		Mode:            "silero",
+		SileroBin:       stubBin,
+		SileroModel:     "/models/silero_vad.onnx",
+		SileroThreshold: 0.55,
+		ONNXThreads:     2,
+	}, "ffmpeg")
+	if err != nil {
+		t.Fatalf("NewVADDetector: %v", err)
+	}
 	segs, err := det.DetectSpeech(t.Context(), wavPath, 5000)
-	if err != nil || len(segs) != 1 {
-		t.Fatalf("DetectSpeech default = (%+v, %v)", segs, err)
+	if err != nil || len(segs) != 1 || segs[0].StartMs != 1000 || segs[0].EndMs != 4000 {
+		t.Fatalf("DetectSpeech = (%+v, %v)", segs, err)
 	}
-	if hasNearfield.Load() {
-		t.Fatalf("expected nearfield_filter omitted on default ctx, got %v", nearfieldVal.Load())
+	raw, err := os.ReadFile(capturePath)
+	if err != nil {
+		t.Fatalf("read capture: %v", err)
 	}
-	if thresholdVal.Load() != "0.55" {
-		t.Fatalf("threshold = %v, want 0.55", thresholdVal.Load())
-	}
-
-	// 2. WithVADNearfieldFilter(ctx, false) -> nearfield_filter omitted.
-	if _, err := det.DetectSpeech(WithVADNearfieldFilter(t.Context(), false), wavPath, 5000); err != nil {
-		t.Fatalf("DetectSpeech false: %v", err)
-	}
-	if hasNearfield.Load() {
-		t.Fatalf("expected nearfield_filter omitted when disabled, got %v", nearfieldVal.Load())
-	}
-
-	// 3. WithVADNearfieldFilter(ctx, true) -> sends nearfield_filter=true.
-	if _, err := det.DetectSpeech(WithVADNearfieldFilter(t.Context(), true), wavPath, 5000); err != nil {
-		t.Fatalf("DetectSpeech true: %v", err)
-	}
-	if !hasNearfield.Load() || nearfieldVal.Load() != "true" {
-		t.Fatalf("expected nearfield_filter=true, got present=%v val=%v", hasNearfield.Load(), nearfieldVal.Load())
+	captured := string(raw)
+	for _, want := range []string{"--threads 2", "OMP=2", "ORT_INTRA=2", "ORT_INTER=1", "HEARD_ONNX_THREADS=2"} {
+		if !strings.Contains(captured, want) {
+			t.Fatalf("captured helper invocation missing %q:\n%s", want, captured)
+		}
 	}
 }
 
@@ -879,14 +865,6 @@ func TestWorkerNearfieldFilterRoutingForOfflineBeanVsDesktopDualTrack(t *testing
 	liSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/v1/audio/vad":
-			if err := r.ParseMultipartForm(4 << 20); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			_, present := r.MultipartForm.Value["nearfield_filter"]
-			vadNearfieldFlags = append(vadNearfieldFlags, present && r.FormValue("nearfield_filter") == "true")
-			_, _ = w.Write([]byte(`{"segments":[{"start_ms":1000,"end_ms":5000}]}`))
 		case "/v1/audio/transcriptions":
 			if err := r.ParseMultipartForm(4 << 20); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -905,6 +883,11 @@ func TestWorkerNearfieldFilterRoutingForOfflineBeanVsDesktopDualTrack(t *testing
 	}))
 	defer liSrv.Close()
 
+	capturingVAD := vadFunc(func(ctx context.Context, _ string, _ int64) ([]SpeechSegment, error) {
+		vadNearfieldFlags = append(vadNearfieldFlags, VADNearfieldFilterFromContext(ctx))
+		return []SpeechSegment{{StartMs: 1000, EndMs: 5000}}, nil
+	})
+
 	asr, err := provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
 		BaseURL:                 liSrv.URL + "/v1",
 		AllowEmptyAPIKey:        true,
@@ -921,9 +904,9 @@ func TestWorkerNearfieldFilterRoutingForOfflineBeanVsDesktopDualTrack(t *testing
 		DataDir:            dataDir,
 		ASR:                asr,
 		SerializeDualTrack: true,
+		VADDetector:        capturingVAD,
 		VAD: VADConfig{
 			Mode:                   "auto",
-			LocalInferURL:          liSrv.URL,
 			MinGap:                 3 * time.Second,
 			MinSpeechDuration:      1 * time.Second,
 			NearfieldFilterSources: []string{" Offline_Bean "},
@@ -1014,9 +997,9 @@ func TestWorkerNearfieldFilterRoutingForOfflineBeanVsDesktopDualTrack(t *testing
 		DataDir:            dataDir,
 		ASR:                asr,
 		SerializeDualTrack: true,
+		VADDetector:        capturingVAD,
 		VAD: VADConfig{
 			Mode:                   "auto",
-			LocalInferURL:          liSrv.URL,
 			NearfieldFilterSources: []string{"offline_bean", "desktop_macos"},
 		},
 		Logger: logger,

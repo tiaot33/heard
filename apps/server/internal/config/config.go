@@ -54,8 +54,10 @@ const (
 	DefaultAnkerLarkFilterMode       = "anker"
 	DefaultAnkerLarkPollInterval     = 5 * time.Minute
 	DefaultAnkerLarkCommandTimeout   = 30 * time.Second
-	DefaultVoiceprintMode            = "auto"
-	DefaultVoiceprintHighThreshold   = 0.72
+	DefaultONNXThreads                = 1
+	DefaultVoiceprintMode             = "auto"
+	DefaultVoiceprintModelID          = "wespeaker-cnceleb-resnet34-lm-v1"
+	DefaultVoiceprintHighThreshold    = 0.72
 	DefaultVoiceprintLowThreshold    = 0.55
 	DefaultVoiceprintMargin          = 0.08
 	DefaultVoiceprintAutoBindSelf     = true
@@ -81,6 +83,7 @@ type ResolvedONNX struct {
 	Bin          string
 	VADModel     string
 	SpeakerModel string
+	Threads      int
 }
 
 // OptionalFloat represents an optional floating-point LLM parameter with three states:
@@ -176,6 +179,7 @@ type Config struct {
 	ONNXBin          string
 	ONNXVADModel     string
 	ONNXSpeakerModel string
+	ONNXThreads      int
 
 	VADMode                   string
 	VADMinDuration            time.Duration
@@ -590,7 +594,7 @@ func (c Config) EffectiveCorrectionAudioMode() string {
 }
 
 // ResolveONNX resolves explicit onnx.* settings or probes conventional installation paths
-// (such as Dockerfile.onnx's /opt/heard-onnx-helper and /models or <data-dir>/models).
+// (such as the unified Dockerfile's /opt/heard-onnx-helper and /models or <data-dir>/models).
 func (c Config) ResolveONNX() ResolvedONNX {
 	return resolveONNXWithProbes(c, defaultONNXBinCandidates, []string{"/models", filepath.Join(c.DataDir, "models")}, exec.LookPath)
 }
@@ -601,10 +605,15 @@ func resolveONNXWithProbes(
 	modelDirs []string,
 	lookPath func(string) (string, error),
 ) ResolvedONNX {
+	threads := c.ONNXThreads
+	if threads <= 0 {
+		threads = DefaultONNXThreads
+	}
 	out := ResolvedONNX{
 		Bin:          strings.TrimSpace(c.ONNXBin),
 		VADModel:     strings.TrimSpace(c.ONNXVADModel),
 		SpeakerModel: strings.TrimSpace(c.ONNXSpeakerModel),
+		Threads:      threads,
 	}
 
 	if out.Bin == "" {
@@ -731,6 +740,9 @@ func DeriveVoiceprintModelID(explicitModelID, remoteModelID, speakerModelPath st
 		return ""
 	}
 	base := filepath.Base(p)
+	if strings.EqualFold(base, "cnceleb_resnet34_LM.onnx") {
+		return DefaultVoiceprintModelID
+	}
 	stem := strings.TrimSuffix(base, filepath.Ext(base))
 	return strings.TrimSpace(stem)
 }
@@ -1230,6 +1242,10 @@ func (c Config) Validate() error {
 		errs = append(errs, errors.New("HEARD_SHORT_EPISODE_MAX_DURATION must be >= 0"))
 	}
 
+	if c.ONNXThreads <= 0 {
+		errs = append(errs, errors.New("HEARD_ONNX_THREADS must be positive"))
+	}
+
 	resolvedONNX := c.ResolveONNX()
 	vadMode := strings.ToLower(strings.TrimSpace(c.VADMode))
 	switch vadMode {
@@ -1521,6 +1537,7 @@ func defaultConfig() Config {
 		PipelinePollInterval:           DefaultPipelinePollInterval,
 		FFmpegBin:                      DefaultFFmpegBin,
 		ShortEpisodeMaxDuration:        DefaultShortEpisodeMaxDuration,
+		ONNXThreads:                    DefaultONNXThreads,
 		VADMode:                        DefaultVADMode,
 		VADMinDuration:                 DefaultVADMinDuration,
 		VADSileroThreshold:             DefaultVADSileroThreshold,
@@ -1917,6 +1934,9 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	applyEnvString("HEARD_ONNX_BIN", &cfg.ONNXBin)
 	applyEnvString("HEARD_ONNX_VAD_MODEL", &cfg.ONNXVADModel)
 	applyEnvString("HEARD_ONNX_SPEAKER_MODEL", &cfg.ONNXSpeakerModel)
+	if err := applyEnvInt("HEARD_ONNX_THREADS", &cfg.ONNXThreads); err != nil {
+		return err
+	}
 
 	applyEnvString("HEARD_VAD_MODE", &cfg.VADMode)
 	if err := applyEnvDuration("HEARD_VAD_MIN_DURATION", &cfg.VADMinDuration); err != nil {
@@ -2165,6 +2185,8 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, ov flagOverrides, visited ma
 			cfg.ONNXVADModel = flagCfg.ONNXVADModel
 		case "onnx-speaker-model":
 			cfg.ONNXSpeakerModel = flagCfg.ONNXSpeakerModel
+		case "onnx-threads":
+			cfg.ONNXThreads = flagCfg.ONNXThreads
 		case "vad-mode":
 			cfg.VADMode = flagCfg.VADMode
 		case "vad-min-duration":
@@ -2389,6 +2411,7 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, ov *flagOverrides) {
 	fs.StringVar(&cfg.ONNXBin, "onnx-bin", cfg.ONNXBin, "Optional path to local heard-onnx-helper binary (auto-probed when omitted)")
 	fs.StringVar(&cfg.ONNXVADModel, "onnx-vad-model", cfg.ONNXVADModel, "Optional path to Silero VAD ONNX model file (auto-probed when omitted)")
 	fs.StringVar(&cfg.ONNXSpeakerModel, "onnx-speaker-model", cfg.ONNXSpeakerModel, "Optional path to speaker embedding ONNX model file (auto-probed when omitted)")
+	fs.IntVar(&cfg.ONNXThreads, "onnx-threads", cfg.ONNXThreads, "CPU intra-op threads passed to local heard-onnx-helper (default 1)")
 	fs.StringVar(&cfg.VADMode, "vad-mode", cfg.VADMode, "Continuous audio VAD backend (auto, silero, ffmpeg, disabled)")
 	fs.DurationVar(&cfg.VADMinDuration, "vad-min-duration", cfg.VADMinDuration, "Minimum mono recording duration to route through VAD slicing")
 	fs.Float64Var(&cfg.VADSileroThreshold, "vad-silero-threshold", cfg.VADSileroThreshold, "Silero VAD speech probability threshold (0..1)")

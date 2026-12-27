@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::fs;
 use std::future::Future;
 use std::io::ErrorKind;
@@ -25,23 +25,13 @@ use tokio::task::JoinSet;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use crate::audio::{
-    self, AudioError, DecodedAudio, MAX_VOICEPRINT_SLICE_SAMPLES, MediaFormat, TARGET_SAMPLE_RATE,
-    VAD_CHUNK_OVERLAP_SAMPLES, VAD_CHUNK_SAMPLES,
-};
-use crate::config::{Config, PipelineConfig, SERVICE_IDENTITY};
-use crate::engine::{
-    InferenceService, SpeakerEmbeddingsJob, SpeakerSlicePcm, TranscribeJob, VadChunkJob,
-    VadResponse, stitch_vad_segments,
-};
+use crate::audio::{self, AudioError, DecodedAudio, MediaFormat};
+use crate::config::{Config, SERVICE_IDENTITY};
+use crate::engine::{InferenceService, TranscribeJob};
 use crate::hotwords::parse_hotwords;
-use crate::pipeline::{
-    EngineError, ResponseFormat, compute_span_loudness, filter_nearfield_spans_ms,
-};
-use crate::voiceprint::{MAX_SPEAKER_SLICES, SpeakerSlicesMeta, resolve_voiceprint_model_id};
+use crate::pipeline::{EngineError, ResponseFormat};
 
 const MAX_TEXT_FIELD_BYTES: usize = 64 * 1024;
-const MAX_META_FIELD_BYTES: usize = 256 * 1024;
 const DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const RETRY_AFTER_SECONDS: &str = "5";
 
@@ -560,12 +550,7 @@ impl Drop for InstanceTempRoot {
 pub struct AppState {
     pub api_key: String,
     pub allow_unauthenticated_loopback: bool,
-    pub voiceprint_model_id: Option<String>,
     pub runtime_snapshot: HealthRuntimeSnapshot,
-    pub pipeline_snapshot: HealthPipelineSnapshot,
-    pub pipeline_cfg: PipelineConfig,
-    pub default_vad_threshold: f64,
-    pub vad_min_silence_ms: i32,
     pub temp_dir: PathBuf,
     pub instance_temp: InstanceTempRoot,
     pub max_upload_bytes: u64,
@@ -590,20 +575,10 @@ impl AppState {
         engine: Arc<dyn InferenceService>,
         instance_temp: InstanceTempRoot,
     ) -> Arc<Self> {
-        let voiceprint_model_id = resolve_voiceprint_model_id(
-            &cfg.models.voiceprint_model_id,
-            cfg.models.voiceprint_path.as_deref(),
-            &cfg.models.voiceprint_file,
-        );
         Arc::new(Self {
             api_key: cfg.auth.api_key.clone(),
             allow_unauthenticated_loopback: cfg.is_loopback_no_key(),
-            voiceprint_model_id,
             runtime_snapshot: HealthRuntimeSnapshot::from_config(cfg),
-            pipeline_snapshot: HealthPipelineSnapshot::from_config(&cfg.pipeline),
-            pipeline_cfg: cfg.pipeline.clone(),
-            default_vad_threshold: cfg.pipeline.vad_threshold,
-            vad_min_silence_ms: cfg.pipeline.vad_min_silence_ms,
             temp_dir: cfg.server.temp_dir.clone(),
             instance_temp,
             max_upload_bytes: cfg.server.max_upload_bytes,
@@ -621,11 +596,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/v1/audio/transcriptions", post(handle_transcriptions))
-        .route("/v1/audio/vad", post(handle_vad))
-        .route(
-            "/v1/audio/speaker-embeddings",
-            post(handle_speaker_embeddings),
-        )
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
@@ -729,25 +699,6 @@ impl HealthRuntimeSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HealthPipelineSnapshot {
-    pub vad_threshold: f64,
-    pub vad_min_speech_ms: i32,
-    pub vad_min_silence_ms: i32,
-    pub vad_speech_pad_ms: i32,
-}
-
-impl HealthPipelineSnapshot {
-    pub fn from_config(p: &crate::config::PipelineConfig) -> Self {
-        Self {
-            vad_threshold: p.vad_threshold,
-            vad_min_speech_ms: p.vad_min_speech_ms,
-            vad_min_silence_ms: p.vad_min_silence_ms,
-            vad_speech_pad_ms: p.vad_speech_pad_ms,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub service: String,
@@ -755,44 +706,31 @@ pub struct HealthResponse {
     pub device: String,
     pub asr_backend: String,
     pub diarizer_backend: String,
-    pub vad_backend: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aligner_backend: Option<String>,
     pub models_loaded: bool,
     pub active_jobs: usize,
     pub queued_jobs: usize,
     pub max_queue_size: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub voiceprint_model_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub voiceprint_dim: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<HealthRuntimeSnapshot>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pipeline: Option<HealthPipelineSnapshot>,
 }
 
 async fn handle_healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let snap = state.engine.health_snapshot();
     let (active_jobs, queued_jobs) = state.limiter.counts();
-    let voiceprint_model_id = state.voiceprint_model_id.clone();
-    let voiceprint_dim = voiceprint_model_id.as_ref().and(snap.voiceprint_dim);
     let body = HealthResponse {
         service: SERVICE_IDENTITY.to_owned(),
         status: "ok".to_owned(),
         device: snap.device,
         asr_backend: snap.asr_backend,
         diarizer_backend: snap.diarizer_backend,
-        vad_backend: snap.vad_backend,
         aligner_backend: snap.aligner_backend,
         models_loaded: snap.models_loaded,
         active_jobs,
         queued_jobs,
         max_queue_size: state.limiter.max_queue_size(),
-        voiceprint_model_id,
-        voiceprint_dim,
         runtime: Some(state.runtime_snapshot.clone()),
-        pipeline: Some(state.pipeline_snapshot.clone()),
     };
     (StatusCode::OK, axum::Json(body))
 }
@@ -1055,34 +993,6 @@ fn audio_error_response(err: AudioError, shutdown: &AtomicBool) -> Response {
     }
 }
 
-fn embeddings_audio_error_response(err: AudioError, shutdown: &AtomicBool) -> Response {
-    match err {
-        AudioError::Cancelled => {
-            if shutdown.load(Ordering::Acquire) {
-                shutting_down_503_response()
-            } else {
-                client_closed_499_response()
-            }
-        }
-        AudioError::UnsupportedMediaType(msg) => error_response(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "invalid_request_error",
-            msg,
-        ),
-        AudioError::InvalidAudio(msg) | AudioError::PayloadTooLarge(msg) => error_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "unprocessable_audio",
-            msg,
-        ),
-        AudioError::DecodeTimeout(msg)
-        | AudioError::DecoderUnavailable(msg)
-        | AudioError::StorageIo(msg) => {
-            tracing::error!("{msg}");
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg)
-        }
-    }
-}
-
 async fn next_multipart_field_interruptible<'a>(
     multipart: &'a mut Multipart,
     max_upload_bytes: u64,
@@ -1125,7 +1035,6 @@ struct ParsedUpload {
     response_format: ResponseFormat,
     language: Option<String>,
     prompt: Option<String>,
-    nearfield_filter: Option<bool>,
 }
 
 async fn handle_transcriptions(
@@ -1238,10 +1147,6 @@ async fn handle_transcriptions(
     }
 
     let hotwords = parse_hotwords(parsed.prompt.as_deref());
-    let nearfield_filter = state
-        .pipeline_cfg
-        .nearfield_filter_mode
-        .resolve(parsed.nearfield_filter);
     let audio_dur = decoded_file.duration_sec;
     let resp_fmt = parsed.response_format;
     let pcm_file_opt = (!decoded_file.is_silent).then_some(decoded_file.path);
@@ -1262,7 +1167,6 @@ async fn handle_transcriptions(
         format: resp_fmt,
         language: parsed.language,
         hotwords,
-        nearfield_filter,
         cancel: Arc::clone(&cancel_flag),
         permit: Some(permit),
         temp_guard: Some(Box::new(req_temp_dir)),
@@ -1321,7 +1225,6 @@ async fn handle_transcriptions(
                 audio_sec = format!("{audio_dur:.2}"),
                 total_sec = format!("{total_sec:.3}"),
                 rtf = format!("{rtf:.4}"),
-                vad_ms = format!("{:.1}", metrics.vad_ms),
                 asr_ms = format!("{:.1}", metrics.asr_ms),
                 diar_ms = format!("{:.1}", metrics.diar_ms),
                 align_ms = format!("{:.1}", metrics.align_ms),
@@ -1331,416 +1234,6 @@ async fn handle_transcriptions(
                 "completed transcription"
             );
             (StatusCode::OK, axum::Json(transcript)).into_response()
-        }
-    }
-}
-
-struct ParsedVadUpload {
-    file_path: PathBuf,
-    media_format: MediaFormat,
-    threshold: Option<f64>,
-    nearfield_filter: Option<bool>,
-}
-
-async fn handle_vad(
-    State(state): State<Arc<AppState>>,
-    req: Request<axum::body::Body>,
-) -> Response {
-    let t_req = Instant::now();
-    let PreflightContext {
-        probe,
-        peer,
-        admission,
-        mut req_temp_dir,
-        multipart,
-    } = match preflight_multipart_request(&state, req).await {
-        Ok(ctx) => ctx,
-        Err(resp) => return resp,
-    };
-
-    let upload_outcome = tokio::time::timeout(
-        state.upload_timeout,
-        stream_vad_multipart_to_disk(
-            multipart,
-            req_temp_dir.path(),
-            state.max_upload_bytes,
-            &probe,
-            &state.shutdown_flag,
-        ),
-    )
-    .await;
-
-    let parsed = match upload_outcome {
-        Err(_) => {
-            tracing::warn!(?peer, "VAD multipart upload timed out");
-            return error_response(
-                StatusCode::REQUEST_TIMEOUT,
-                "request_timeout",
-                format!(
-                    "upload exceeded upload_timeout_sec ({}s)",
-                    state.upload_timeout.as_secs()
-                ),
-            );
-        }
-        Ok(Err(resp)) => return resp,
-        Ok(Ok(p)) => p,
-    };
-
-    if let Some(reason) = check_interrupt_now(&probe, &state.shutdown_flag) {
-        return interrupt_response(reason);
-    }
-
-    let _permit = match state
-        .limiter
-        .acquire_active(admission, &probe, &state.shutdown_flag)
-        .await
-    {
-        Ok(permit) => permit,
-        Err(err) => return acquire_error_response(err),
-    };
-
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel_flag));
-
-    let chunk_pcm_path = req_temp_dir.path().join("vad_chunk.f32");
-    type NearfieldSpanEntry = (i64, i64, f64, i64);
-    let raw_spans_ms: Arc<Mutex<Vec<NearfieldSpanEntry>>> = Arc::new(Mutex::new(Vec::new()));
-    let threshold = parsed.threshold;
-    let nearfield_filter = state
-        .pipeline_cfg
-        .nearfield_filter_mode
-        .resolve(parsed.nearfield_filter);
-    let nearfield_anchor_db = state.pipeline_cfg.nearfield_anchor_db;
-    let engine = Arc::clone(&state.engine);
-    let probe_ref = &probe;
-    let shutdown_ref = &state.shutdown_flag;
-    let cancel_ref = &cancel_flag;
-
-    let stream_res = {
-        let spans_sink = Arc::clone(&raw_spans_ms);
-        let vad_fut = audio::stream_audio_16k_chunks_async(
-            &parsed.file_path,
-            parsed.media_format,
-            &state.ffmpeg_bin,
-            VAD_CHUNK_SAMPLES,
-            VAD_CHUNK_OVERLAP_SAMPLES,
-            cancel_ref,
-            state.upload_timeout,
-            move |chunk_start_sample, chunk_samples, is_silent| {
-                let engine = Arc::clone(&engine);
-                let spans_sink = Arc::clone(&spans_sink);
-                let chunk_pcm_path = chunk_pcm_path.clone();
-                let cancel_clone = Arc::clone(cancel_ref);
-                let sample_count = chunk_samples.len();
-                let write_res = if is_silent {
-                    Ok(())
-                } else {
-                    audio::write_pcm_f32_file(&chunk_pcm_path, chunk_samples).map_err(|e| {
-                        AudioError::StorageIo(format!("failed writing VAD chunk PCM: {e}"))
-                    })
-                };
-                async move {
-                    if is_silent {
-                        return Ok(());
-                    }
-                    write_res?;
-                    let mut rx = engine.run_vad_chunk(VadChunkJob {
-                        pcm_file: chunk_pcm_path.clone(),
-                        sample_count,
-                        threshold,
-                        cancel: Arc::clone(&cancel_clone),
-                    });
-                    let chunk_res = tokio::select! {
-                        biased;
-                        _ = wait_for_disconnect_or_shutdown(probe_ref, shutdown_ref) => {
-                            cancel_clone.store(true, Ordering::Release);
-                            let _ = (&mut rx).await;
-                            return Err(AudioError::Cancelled);
-                        }
-                        r = &mut rx => r,
-                    };
-                    let spans = match chunk_res {
-                        Ok(Ok(spans)) => spans,
-                        Ok(Err(EngineError::Cancelled)) => return Err(AudioError::Cancelled),
-                        Ok(Err(EngineError::Internal(msg))) => {
-                            return Err(AudioError::DecoderUnavailable(msg));
-                        }
-                        Ok(Err(EngineError::UnsupportedLanguage(l))) => {
-                            return Err(AudioError::InvalidAudio(l));
-                        }
-                        Err(_) => {
-                            return Err(if shutdown_ref.load(Ordering::Acquire) {
-                                AudioError::Cancelled
-                            } else {
-                                AudioError::DecoderUnavailable(
-                                    "inference worker dropped VAD response channel".to_owned(),
-                                )
-                            });
-                        }
-                    };
-                    let mut chunk_entries = Vec::with_capacity(spans.len());
-                    for sp in spans {
-                        let s_local = sp.start_sample.min(sample_count);
-                        let e_local = sp.end_sample.min(sample_count);
-                        if e_local <= s_local {
-                            continue;
-                        }
-                        let s_global = chunk_start_sample.saturating_add(s_local as u64);
-                        let e_global = chunk_start_sample.saturating_add(e_local as u64);
-                        let start_ms =
-                            ((s_global * 1000) / u64::from(TARGET_SAMPLE_RATE)) as i64;
-                        let end_ms = ((e_global * 1000).div_ceil(u64::from(TARGET_SAMPLE_RATE)))
-                            as i64;
-                        if end_ms > start_ms {
-                            let (p90_db, loud_ms) = if nearfield_filter {
-                                let span_pcm =
-                                    audio::read_pcm_f32_range(&chunk_pcm_path, s_local, e_local)
-                                        .map_err(|e| {
-                                            AudioError::StorageIo(format!(
-                                                "failed reading VAD span PCM: {e}"
-                                            ))
-                                        })?;
-                                compute_span_loudness(&span_pcm, nearfield_anchor_db)
-                            } else {
-                                (0.0, 0)
-                            };
-                            chunk_entries.push((start_ms, end_ms, p90_db, loud_ms));
-                        }
-                    }
-                    if !chunk_entries.is_empty()
-                        && let Ok(mut sink) = spans_sink.lock()
-                    {
-                        sink.extend(chunk_entries);
-                    }
-                    Ok(())
-                }
-            },
-        );
-        tokio::pin!(vad_fut);
-        tokio::select! {
-            biased;
-            reason = wait_for_disconnect_or_shutdown(&probe, &state.shutdown_flag) => {
-                cancel_flag.store(true, Ordering::Release);
-                let _ = (&mut vad_fut).await;
-                req_temp_dir.cleanup_now();
-                cancel_guard.disarm();
-                tracing::info!(?peer, ?reason, "aborted in-flight VAD");
-                return interrupt_response(reason);
-            }
-            r = &mut vad_fut => r,
-        }
-    };
-
-    req_temp_dir.cleanup_now();
-    cancel_guard.disarm();
-
-    let total_samples = match stream_res {
-        Ok(n) => n,
-        Err(err) => return audio_error_response(err, &state.shutdown_flag),
-    };
-
-    let collected = raw_spans_ms
-        .lock()
-        .map(|mut g| std::mem::take(&mut *g))
-        .unwrap_or_default();
-    let spans_for_stitch = if nearfield_filter {
-        filter_nearfield_spans_ms(&collected, &state.pipeline_cfg)
-    } else {
-        collected.into_iter().map(|(s, e, _, _)| (s, e)).collect()
-    };
-    let segments = stitch_vad_segments(spans_for_stitch, i64::from(state.vad_min_silence_ms));
-
-    tracing::info!(
-        audio_sec = format!("{:.2}", total_samples as f64 / f64::from(TARGET_SAMPLE_RATE)),
-        total_sec = format!("{:.3}", t_req.elapsed().as_secs_f64()),
-        segments = segments.len(),
-        "completed chunked VAD"
-    );
-
-    (StatusCode::OK, axum::Json(VadResponse { segments })).into_response()
-}
-
-struct ParsedEmbeddingsUpload {
-    slices: Vec<(String, PathBuf, MediaFormat)>,
-    vad_threshold: f64,
-}
-
-async fn handle_speaker_embeddings(
-    State(state): State<Arc<AppState>>,
-    req: Request<axum::body::Body>,
-) -> Response {
-    let t_req = Instant::now();
-    let PreflightContext {
-        probe,
-        peer,
-        admission,
-        mut req_temp_dir,
-        multipart,
-    } = match preflight_multipart_request(&state, req).await {
-        Ok(ctx) => ctx,
-        Err(resp) => return resp,
-    };
-
-    let upload_outcome = tokio::time::timeout(
-        state.upload_timeout,
-        stream_embeddings_multipart_to_disk(
-            multipart,
-            req_temp_dir.path(),
-            state.max_upload_bytes,
-            state.default_vad_threshold,
-            &probe,
-            &state.shutdown_flag,
-        ),
-    )
-    .await;
-
-    let parsed = match upload_outcome {
-        Err(_) => {
-            tracing::warn!(?peer, "speaker-embeddings multipart upload timed out");
-            return error_response(
-                StatusCode::REQUEST_TIMEOUT,
-                "request_timeout",
-                format!(
-                    "upload exceeded upload_timeout_sec ({}s)",
-                    state.upload_timeout.as_secs()
-                ),
-            );
-        }
-        Ok(Err(resp)) => return resp,
-        Ok(Ok(p)) => p,
-    };
-
-    if let Some(reason) = check_interrupt_now(&probe, &state.shutdown_flag) {
-        return interrupt_response(reason);
-    }
-
-    let permit = match state
-        .limiter
-        .acquire_active(admission, &probe, &state.shutdown_flag)
-        .await
-    {
-        Ok(permit) => permit,
-        Err(err) => return acquire_error_response(err),
-    };
-
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel_flag));
-
-    // Decode each audio slice sequentially into its own private `.f32` PCM file and immediately
-    // delete the compressed upload part to keep disk and RAM footprint bounded.
-    let mut decoded_slices = Vec::with_capacity(parsed.slices.len());
-    for (idx, (speaker_label, part_path, media_format)) in parsed.slices.into_iter().enumerate() {
-        if let Some(reason) = check_interrupt_now(&probe, &state.shutdown_flag) {
-            req_temp_dir.cleanup_now();
-            cancel_guard.disarm();
-            return interrupt_response(reason);
-        }
-        let pcm_path = req_temp_dir.path().join(format!("slice_{idx}.f32"));
-        let decode_res = {
-            let decode_fut = audio::decode_audio_16k_mono_to_file_bounded_async(
-                &part_path,
-                media_format,
-                &pcm_path,
-                &state.ffmpeg_bin,
-                MAX_VOICEPRINT_SLICE_SAMPLES,
-                &cancel_flag,
-                state.upload_timeout,
-            );
-            tokio::pin!(decode_fut);
-            tokio::select! {
-                biased;
-                reason = wait_for_disconnect_or_shutdown(&probe, &state.shutdown_flag) => {
-                    cancel_flag.store(true, Ordering::Release);
-                    let _ = (&mut decode_fut).await;
-                    req_temp_dir.cleanup_now();
-                    cancel_guard.disarm();
-                    return interrupt_response(reason);
-                }
-                r = &mut decode_fut => r,
-            }
-        };
-        let _ = fs::remove_file(&part_path);
-        let decoded = match decode_res {
-            Ok(d) => d,
-            Err(err) => {
-                req_temp_dir.cleanup_now();
-                cancel_guard.disarm();
-                return embeddings_audio_error_response(err, &state.shutdown_flag);
-            }
-        };
-        decoded_slices.push(SpeakerSlicePcm {
-            speaker_label,
-            pcm_file: decoded.path,
-            sample_count: decoded.sample_count,
-            is_silent: decoded.is_silent,
-        });
-    }
-
-    if let Some(reason) = check_interrupt_now(&probe, &state.shutdown_flag) {
-        req_temp_dir.cleanup_now();
-        cancel_guard.disarm();
-        return interrupt_response(reason);
-    }
-
-    let slice_count = decoded_slices.len();
-    let mut gpu_rx = state
-        .engine
-        .extract_speaker_embeddings(SpeakerEmbeddingsJob {
-            slices: decoded_slices,
-            vad_threshold: parsed.vad_threshold,
-            cancel: Arc::clone(&cancel_flag),
-            permit: Some(permit),
-            temp_guard: Some(Box::new(req_temp_dir)),
-        });
-
-    let infer_result = tokio::select! {
-        biased;
-        reason = wait_for_disconnect_or_shutdown(&probe, &state.shutdown_flag) => {
-            cancel_flag.store(true, Ordering::Release);
-            let _ = (&mut gpu_rx).await;
-            cancel_guard.disarm();
-            tracing::info!(?peer, ?reason, "aborted in-flight speaker-embeddings extraction");
-            return interrupt_response(reason);
-        }
-        res = &mut gpu_rx => res,
-    };
-    cancel_guard.disarm();
-
-    match infer_result {
-        Err(_) => {
-            if state.shutdown_flag.load(Ordering::Acquire) {
-                shutting_down_503_response()
-            } else {
-                error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "server_error",
-                    "inference worker dropped speaker-embeddings response channel",
-                )
-            }
-        }
-        Ok(Err(EngineError::Cancelled)) => {
-            if state.shutdown_flag.load(Ordering::Acquire) {
-                shutting_down_503_response()
-            } else {
-                client_closed_499_response()
-            }
-        }
-        Ok(Err(EngineError::UnsupportedLanguage(msg))) => {
-            error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
-        }
-        Ok(Err(EngineError::Internal(msg))) => {
-            tracing::error!("speaker-embeddings extraction failed: {msg}");
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg)
-        }
-        Ok(Ok(resp)) => {
-            tracing::info!(
-                model_id = %resp.model_id,
-                dim = resp.dim,
-                slices = slice_count,
-                total_sec = format!("{:.3}", t_req.elapsed().as_secs_f64()),
-                "completed speaker-embeddings extraction"
-            );
-            (StatusCode::OK, axum::Json(resp)).into_response()
         }
     }
 }
@@ -1880,23 +1373,6 @@ async fn read_text_field(
     Ok(String::from_utf8_lossy(&field_buf).into_owned())
 }
 
-fn parse_optional_bool_field(field_name: &str, raw: Option<&str>) -> Result<Option<bool>, Response> {
-    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    match text.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Ok(Some(true)),
-        "false" | "0" | "no" | "off" => Ok(Some(false)),
-        _ => Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            format!(
-                "invalid {field_name} {text:?}: expected boolean (true/false/1/0/yes/no/on/off)"
-            ),
-        )),
-    }
-}
-
 async fn stream_multipart_to_disk(
     mut multipart: Multipart,
     temp_dir: &Path,
@@ -1910,7 +1386,6 @@ async fn stream_multipart_to_disk(
     let mut response_format_raw: Option<String> = None;
     let mut language: Option<String> = None;
     let mut prompt: Option<String> = None;
-    let mut nearfield_filter: Option<bool> = None;
 
     loop {
         let Some(mut field) = next_multipart_field_interruptible(
@@ -1990,11 +1465,6 @@ async fn stream_multipart_to_disk(
                 "response_format" => response_format_raw = Some(val),
                 "language" => language = Some(val),
                 "prompt" => prompt = Some(val),
-                "nearfield_filter" => {
-                    if let Some(b) = parse_optional_bool_field("nearfield_filter", Some(&val))? {
-                        nearfield_filter = Some(b);
-                    }
-                }
                 _ => {}
             }
         }
@@ -2034,389 +1504,6 @@ async fn stream_multipart_to_disk(
         response_format,
         language,
         prompt,
-        nearfield_filter,
-    })
-}
-
-fn parse_optional_threshold(raw: Option<&str>) -> Result<Option<f64>, Response> {
-    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    let val = text.parse::<f64>().map_err(|_| {
-        error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            format!("invalid threshold {text:?}: expected float in (0, 1)"),
-        )
-    })?;
-    if !val.is_finite() || val <= 0.0 || val >= 1.0 {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            format!("threshold {val} out of range: must be strictly within (0, 1)"),
-        ));
-    }
-    Ok(Some(val))
-}
-
-async fn stream_vad_multipart_to_disk(
-    mut multipart: Multipart,
-    temp_dir: &Path,
-    max_upload_bytes: u64,
-    probe: &DisconnectProbe,
-    shutdown: &AtomicBool,
-) -> Result<ParsedVadUpload, Response> {
-    let mut total_streamed_bytes = 0u64;
-    let mut saved_file: Option<(PathBuf, MediaFormat)> = None;
-    let mut threshold_raw: Option<String> = None;
-    let mut nearfield_filter: Option<bool> = None;
-
-    loop {
-        let Some(mut field) = next_multipart_field_interruptible(
-            &mut multipart,
-            max_upload_bytes,
-            probe,
-            shutdown,
-        )
-        .await?
-        else {
-            break;
-        };
-
-        let field_name = field.name().unwrap_or("").to_owned();
-        if field_name == "file" {
-            if saved_file.is_some() {
-                return Err(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    "duplicate 'file' field in multipart form",
-                ));
-            }
-
-            let file_name = field.file_name().map(ToOwned::to_owned);
-            let content_type = field.content_type().map(ToOwned::to_owned);
-            let media_fmt =
-                match audio::validate_media_type(file_name.as_deref(), content_type.as_deref()) {
-                    Ok(fmt) => fmt,
-                    Err(AudioError::UnsupportedMediaType(msg)) => {
-                        return Err(error_response(
-                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                            "invalid_request_error",
-                            msg,
-                        ));
-                    }
-                    Err(other) => {
-                        return Err(error_response(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request_error",
-                            other.to_string(),
-                        ));
-                    }
-                };
-
-            let dest_path = temp_dir.join(format!("vad_upload.{}", media_fmt.extension()));
-            let file_bytes = stream_file_field_to_disk(
-                &mut field,
-                &dest_path,
-                max_upload_bytes,
-                &mut total_streamed_bytes,
-                probe,
-                shutdown,
-            )
-            .await?;
-
-            if file_bytes == 0 {
-                return Err(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    "uploaded audio file is empty (0 bytes)",
-                ));
-            }
-            saved_file = Some((dest_path, media_fmt));
-        } else {
-            let val = read_text_field(
-                &mut field,
-                &field_name,
-                MAX_TEXT_FIELD_BYTES,
-                max_upload_bytes,
-                &mut total_streamed_bytes,
-                probe,
-                shutdown,
-            )
-            .await?;
-            match field_name.as_str() {
-                "threshold" => threshold_raw = Some(val),
-                "nearfield_filter" => {
-                    if let Some(b) = parse_optional_bool_field("nearfield_filter", Some(&val))? {
-                        nearfield_filter = Some(b);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let Some((file_path, media_format)) = saved_file else {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "missing required 'file' field in multipart form",
-        ));
-    };
-
-    let threshold = parse_optional_threshold(threshold_raw.as_deref())?;
-
-    Ok(ParsedVadUpload {
-        file_path,
-        media_format,
-        threshold,
-        nearfield_filter,
-    })
-}
-
-fn is_valid_slice_part_name(name: &str) -> bool {
-    name.strip_prefix("file_")
-        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-}
-
-async fn stream_embeddings_multipart_to_disk(
-    mut multipart: Multipart,
-    temp_dir: &Path,
-    max_upload_bytes: u64,
-    default_vad_threshold: f64,
-    probe: &DisconnectProbe,
-    shutdown: &AtomicBool,
-) -> Result<ParsedEmbeddingsUpload, Response> {
-    let mut total_streamed_bytes = 0u64;
-    let mut meta_raw: Option<String> = None;
-    let mut threshold_raw: Option<String> = None;
-    let mut parts: HashMap<String, (PathBuf, MediaFormat)> = HashMap::new();
-    let mut part_idx = 0usize;
-
-    loop {
-        let Some(mut field) = next_multipart_field_interruptible(
-            &mut multipart,
-            max_upload_bytes,
-            probe,
-            shutdown,
-        )
-        .await?
-        else {
-            break;
-        };
-
-        let field_name = field.name().unwrap_or("").to_owned();
-        if field_name == "meta" {
-            if meta_raw.is_some() {
-                return Err(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    "duplicate 'meta' field in multipart form",
-                ));
-            }
-            meta_raw = Some(
-                read_text_field(
-                    &mut field,
-                    "meta",
-                    MAX_META_FIELD_BYTES,
-                    max_upload_bytes,
-                    &mut total_streamed_bytes,
-                    probe,
-                    shutdown,
-                )
-                .await?,
-            );
-        } else if field_name == "threshold" || field_name == "vad_threshold" {
-            threshold_raw = Some(
-                read_text_field(
-                    &mut field,
-                    &field_name,
-                    MAX_TEXT_FIELD_BYTES,
-                    max_upload_bytes,
-                    &mut total_streamed_bytes,
-                    probe,
-                    shutdown,
-                )
-                .await?,
-            );
-        } else {
-            if !is_valid_slice_part_name(&field_name) {
-                return Err(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    format!(
-                        "unexpected multipart field {field_name:?}; expected 'meta', 'threshold', or 'file_<index>'"
-                    ),
-                ));
-            }
-            if parts.len() >= MAX_SPEAKER_SLICES {
-                return Err(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    format!("too many audio slice parts: maximum is {MAX_SPEAKER_SLICES}"),
-                ));
-            }
-            if parts.contains_key(&field_name) {
-                return Err(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    format!("duplicate slice part field {field_name:?}"),
-                ));
-            }
-
-            let file_name = field.file_name().map(ToOwned::to_owned);
-            let content_type = field.content_type().map(ToOwned::to_owned);
-            let media_fmt =
-                match audio::validate_media_type(file_name.as_deref(), content_type.as_deref()) {
-                    Ok(fmt) => fmt,
-                    Err(AudioError::UnsupportedMediaType(msg)) => {
-                        return Err(error_response(
-                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                            "invalid_request_error",
-                            msg,
-                        ));
-                    }
-                    Err(other) => {
-                        return Err(error_response(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request_error",
-                            other.to_string(),
-                        ));
-                    }
-                };
-
-            let dest_path = temp_dir.join(format!("part_{part_idx}.{}", media_fmt.extension()));
-            part_idx += 1;
-            let file_bytes = stream_file_field_to_disk(
-                &mut field,
-                &dest_path,
-                max_upload_bytes,
-                &mut total_streamed_bytes,
-                probe,
-                shutdown,
-            )
-            .await?;
-
-            if file_bytes == 0 {
-                return Err(error_response(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "unprocessable_audio",
-                    format!("uploaded audio slice {field_name:?} is empty (0 bytes)"),
-                ));
-            }
-            parts.insert(field_name, (dest_path, media_fmt));
-        }
-    }
-
-    let Some(meta_text) = meta_raw else {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "missing required 'meta' JSON field in multipart form",
-        ));
-    };
-
-    let meta: SpeakerSlicesMeta = serde_json::from_str(&meta_text).map_err(|e| {
-        error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            format!("invalid 'meta' JSON: {e}"),
-        )
-    })?;
-
-    if meta.slices.is_empty() {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "'meta.slices' must not be empty",
-        ));
-    }
-    if meta.slices.len() > MAX_SPEAKER_SLICES {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            format!(
-                "'meta.slices' count {} exceeds maximum of {MAX_SPEAKER_SLICES}",
-                meta.slices.len()
-            ),
-        ));
-    }
-
-    let vad_threshold = if let Some(t) = parse_optional_threshold(threshold_raw.as_deref())? {
-        t
-    } else if let Some(t) = meta.vad_threshold {
-        if !t.is_finite() || t <= 0.0 || t >= 1.0 {
-            return Err(error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                format!("meta.vad_threshold {t} out of range: must be strictly within (0, 1)"),
-            ));
-        }
-        t
-    } else {
-        default_vad_threshold
-    };
-
-    let mut ordered_slices = Vec::with_capacity(meta.slices.len());
-    let mut seen_labels: HashSet<String> = HashSet::with_capacity(meta.slices.len());
-    let mut seen_fields: HashSet<String> = HashSet::with_capacity(meta.slices.len());
-    for item in meta.slices {
-        let label = item.speaker_label.trim().to_owned();
-        let field = item.field.trim().to_owned();
-        if label.is_empty() || field.is_empty() {
-            return Err(error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "each slice in 'meta.slices' requires non-empty 'speaker_label' and 'field'",
-            ));
-        }
-        if !is_valid_slice_part_name(&field) {
-            return Err(error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                format!("slice field {field:?} must match 'file_<index>'"),
-            ));
-        }
-        if !seen_labels.insert(label.clone()) {
-            return Err(error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                format!("duplicate speaker_label {label:?} in 'meta.slices'"),
-            ));
-        }
-        if !seen_fields.insert(field.clone()) {
-            return Err(error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                format!("duplicate slice field {field:?} in 'meta.slices'"),
-            ));
-        }
-        let Some((path, fmt)) = parts.remove(&field) else {
-            return Err(error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                format!("referenced slice part {field:?} not found in multipart form"),
-            ));
-        };
-        ordered_slices.push((label, path, fmt));
-    }
-
-    if !parts.is_empty() {
-        let mut extra: Vec<String> = parts.into_keys().collect();
-        extra.sort();
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            format!(
-                "unreferenced audio slice part(s) in multipart form: {}",
-                extra.join(", ")
-            ),
-        ));
-    }
-
-    Ok(ParsedEmbeddingsUpload {
-        slices: ordered_slices,
-        vad_threshold,
     })
 }
 
@@ -2555,10 +1642,8 @@ mod tests {
                 device: "metal".to_owned(),
                 asr_backend: "crispasr/vibevoice/vibevoice-asr-q4_k.gguf".to_owned(),
                 diarizer_backend: "crispasr/native".to_owned(),
-                vad_backend: "onnx/silero_vad.onnx".to_owned(),
                 aligner_backend: Some("crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf".to_owned()),
                 models_loaded: false,
-                voiceprint_dim: Some(256),
             }
         }
 
@@ -2575,7 +1660,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn healthz_exposes_readonly_runtime_and_pipeline_snapshots_without_secrets_or_paths() {
+    async fn healthz_exposes_readonly_runtime_snapshot_without_secrets_paths_or_onnx_fields() {
         let secret_api_key = "sk-top-secret-local-infer-9912";
         let secret_hf_token = "hf_SuperSecretTokenValue12345";
         let temp_base = std::env::temp_dir().join(format!(
@@ -2596,27 +1681,18 @@ auth:
   api_key: "{}"
 models:
   cache_dir: "/Users/secret_user/.cache/private_models"
-  native_lib_dir: "/Users/secret_user/opt/private_libs"
   crispasr_bin: "/Users/secret_user/bin/crispasr"
   auto_download: false
   backend: "vibevoice"
   threads: 4
-  vad_path: "/Users/secret_user/models/silero_vad.onnx"
   model_path: "/Users/secret_user/models/vibevoice-asr-q4_k.gguf"
   aligner_model_path: "/Users/secret_user/models/qwen3-forced-aligner-0.6b-q4_k.gguf"
   diarize_method: "native"
-  voiceprint_model_id: ""
-  voiceprint_path: "/Users/secret_user/models/cnceleb_resnet34_LM.onnx"
-pipeline:
-  vad_threshold: 0.55
-  vad_min_speech_ms: 180
-  vad_min_silence_ms: 750
-  vad_speech_pad_ms: 220
 "#,
             temp_base.display(),
             secret_api_key
         );
-        let mut env_map = HashMap::new();
+        let mut env_map = std::collections::HashMap::new();
         env_map.insert("HF_TOKEN".to_owned(), secret_hf_token.to_owned());
 
         let cfg = Config::from_sources(&crate::config::CliArgs::default(), Some(&yaml), &env_map)
@@ -2641,18 +1717,21 @@ pipeline:
             .expect("healthz body");
         let raw_json = String::from_utf8(bytes.to_vec()).expect("utf8 json");
 
-        // Strictly zero secrets or local directory paths in /healthz output.
+        // Strictly zero secrets, local directory paths, or removed ONNX/VAD/voiceprint keys in /healthz.
         for forbidden in [
             secret_api_key,
             secret_hf_token,
             "secret_user",
             "private_models",
-            "private_libs",
             &temp_base.to_string_lossy(),
+            "vad_backend",
+            "voiceprint_model_id",
+            "voiceprint_dim",
+            "\"pipeline\"",
         ] {
             assert!(
                 !raw_json.contains(forbidden),
-                "healthz leaked sensitive substring {forbidden:?} in {raw_json}"
+                "healthz leaked forbidden substring {forbidden:?} in {raw_json}"
             );
         }
 
@@ -2661,10 +1740,6 @@ pipeline:
         assert_eq!(parsed.status, "ok");
         assert_eq!(parsed.device, "metal");
         assert_eq!(parsed.max_queue_size, 2);
-        assert_eq!(
-            parsed.voiceprint_model_id.as_deref(),
-            Some("cnceleb_resnet34_LM")
-        );
         assert_eq!(
             parsed.runtime,
             Some(HealthRuntimeSnapshot {
@@ -2675,15 +1750,6 @@ pipeline:
                 max_upload_bytes: 268_435_456,
                 upload_timeout_sec: 90,
                 auto_download: false,
-            })
-        );
-        assert_eq!(
-            parsed.pipeline,
-            Some(HealthPipelineSnapshot {
-                vad_threshold: 0.55,
-                vad_min_speech_ms: 180,
-                vad_min_silence_ms: 750,
-                vad_speech_pad_ms: 220,
             })
         );
 

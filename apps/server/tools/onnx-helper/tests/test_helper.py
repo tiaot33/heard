@@ -36,9 +36,10 @@ from heard_onnx_helper.audio import (
     iter_audio_16k_mono_chunks,
     load_audio_16k_mono,
 )
-from heard_onnx_helper.cli import _write_segments_json_stream, main as cli_main
+from heard_onnx_helper.cli import _write_segments_json_stream, main as cli_main, resolve_threads
 from heard_onnx_helper.embed import (
     DEFAULT_SPEAKER_MODEL_FAMILY,
+    DEFAULT_SPEAKER_MODEL_ID,
     OnnxSpeakerEmbedder,
     aggregate_subwindow_embeddings,
     build_vad_runner,
@@ -53,7 +54,16 @@ from heard_onnx_helper.server import (
     create_sidecar_server,
     stream_parse_multipart_form_data,
 )
-from heard_onnx_helper.vad import EnergyVAD, SileroOnnxVAD, SpeechSegment
+from heard_onnx_helper.vad import (
+    DEFAULT_VAD_MIN_SILENCE_MS,
+    DEFAULT_VAD_MIN_SPEECH_MS,
+    DEFAULT_VAD_PAD_MS,
+    SILERO_FRAME_MS,
+    EnergyVAD,
+    SileroOnnxVAD,
+    SpeechSegment,
+    segments_from_frame_probs,
+)
 
 
 def _wav_bytes(samples: np.ndarray, sr: int = TARGET_SAMPLE_RATE) -> bytes:
@@ -806,10 +816,14 @@ def test_zero_lgpl_dependencies_clean() -> None:
     root = Path(__file__).resolve().parents[1]
     pyproject_text = (root / "pyproject.toml").read_text(encoding="utf-8")
     audio_text = (root / "heard_onnx_helper" / "audio.py").read_text(encoding="utf-8")
-    dockerfile_text = (root.parents[1] / "Dockerfile.onnx").read_text(encoding="utf-8")
+    dockerfile_text = (root.parents[1] / "Dockerfile").read_text(encoding="utf-8")
+    assert not (root.parents[1] / "Dockerfile.onnx").exists()
     assert "soundfile" not in pyproject_text.lower()
     assert "soundfile" not in audio_text.lower()
     assert "libsndfile" not in dockerfile_text.lower()
+    assert "/models/silero_vad.onnx" in dockerfile_text
+    assert "/models/cnceleb_resnet34_LM.onnx" in dockerfile_text
+    assert "sha256sum -c" in dockerfile_text
 
 
 def test_oversized_compressed_audio_aborts_early_without_full_pcm(tmp_path: Path) -> None:
@@ -1392,3 +1406,132 @@ def test_truncated_wav_422_and_signal_killed_ffmpeg_500(tmp_path: Path) -> None:
             srv_sig.shutdown()
             srv_sig.server_close()
             t_sig.join(timeout=2)
+
+
+def test_silero_vad_aligned_defaults_and_hysteresis_parity() -> None:
+    assert DEFAULT_VAD_MIN_SPEECH_MS == 150
+    assert DEFAULT_VAD_MIN_SILENCE_MS == 800
+    assert DEFAULT_VAD_PAD_MS == 200
+    assert DEFAULT_SPEAKER_MODEL_ID == "wespeaker-cnceleb-resnet34-lm-v1"
+
+    # 1. Short noise blip (32 ms) MUST be filtered BEFORE 200 ms padding is applied.
+    blip_probs = np.array([0.05] * 20 + [0.90] + [0.05] * 40, dtype=np.float32)
+    blip_total_ms = int(round(blip_probs.size * SILERO_FRAME_MS))
+    assert segments_from_frame_probs(blip_probs, SILERO_FRAME_MS, blip_total_ms) == []
+
+    # 4 frames (128 ms <= 150 ms) is also rejected before padding; 5 frames (160 ms > 150 ms) survives.
+    short_probs = np.array([0.05] * 10 + [0.90] * 4 + [0.05] * 40, dtype=np.float32)
+    assert segments_from_frame_probs(short_probs, SILERO_FRAME_MS, int(round(short_probs.size * SILERO_FRAME_MS))) == []
+    valid_probs = np.array([0.05] * 10 + [0.90] * 5 + [0.05] * 40, dtype=np.float32)
+    valid_segs = segments_from_frame_probs(valid_probs, SILERO_FRAME_MS, int(round(valid_probs.size * SILERO_FRAME_MS)))
+    assert valid_segs == [SpeechSegment(120, 680)]
+
+    # 2. Midband grey-zone probabilities in [neg_threshold, threshold) must NOT reset silence timer
+    # (matches upstream Silero VAD / transcribe.cpp v0.6.0 exact bounds [120, 1160] ms).
+    grey = [0.05] * 10 + [0.90] * 20 + [0.40 if (i % 3 == 2) else 0.05 for i in range(80)]
+    grey_probs = np.array(grey, dtype=np.float32)
+    grey_segs = segments_from_frame_probs(grey_probs, SILERO_FRAME_MS, int(round(grey_probs.size * SILERO_FRAME_MS)))
+    assert grey_segs == [SpeechSegment(120, 1160)]
+
+    # 3. neg_threshold floor is max(0.01, th - 0.15): at th=0.10, neg_threshold=0.01 (not 0.05).
+    # Probabilities at 0.03 stay in the grey zone (>= 0.01) so silence never triggers.
+    low_th_probs = np.array([0.0] * 5 + [0.20] * 6 + [0.03] * 40, dtype=np.float32)
+    low_total_ms = int(round(low_th_probs.size * SILERO_FRAME_MS))
+    low_segs = segments_from_frame_probs(low_th_probs, SILERO_FRAME_MS, low_total_ms, threshold=0.10)
+    assert low_segs == [SpeechSegment(0, low_total_ms)]
+
+    # 4. Symmetric gap-splitting padding when silence < 2 * pad_ms.
+    # Speech1: 10..20 (320..640 ms), silence: 20..28 (256 ms >= 200 ms), speech2: 28..38 (896..1216 ms).
+    # With pad_ms=200 (2*pad=400 > 256), half=128 -> [120, 768] and [768, 1416].
+    split_probs = np.array([0.05] * 10 + [0.90] * 10 + [0.05] * 8 + [0.90] * 10 + [0.05] * 20, dtype=np.float32)
+    split_segs = segments_from_frame_probs(
+        split_probs,
+        SILERO_FRAME_MS,
+        int(round(split_probs.size * SILERO_FRAME_MS)),
+        min_speech_ms=150,
+        min_silence_ms=200,
+        pad_ms=200,
+    )
+    assert split_segs == [SpeechSegment(120, 768), SpeechSegment(768, 1416)]
+
+
+def test_threads_propagation_via_flag_and_env_for_vad_embed_serve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wav_path = tmp_path / "speech.wav"
+    t = np.linspace(0.0, 2.5, int(TARGET_SAMPLE_RATE * 2.5), dtype=np.float32)
+    _write_wav(wav_path, 0.25 * np.sin(2.0 * np.pi * 440.0 * t))
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps({"slices": [{"speaker_label": "spk_0", "audio_path": str(wav_path)}]}),
+        encoding="utf-8",
+    )
+
+    # 1. Default and env resolution
+    monkeypatch.delenv("HEARD_ONNX_THREADS", raising=False)
+    assert resolve_threads(None) == 1
+    monkeypatch.setenv("HEARD_ONNX_THREADS", "2")
+    assert resolve_threads(None) == 2
+    assert resolve_threads(4) == 4
+    with pytest.raises(ValueError):
+        resolve_threads(0)
+
+    # 2. vad respects HEARD_ONNX_THREADS=2 and explicit --threads 3
+    vad_seen: list[tuple[int, str | None, str | None]] = []
+
+    def _fake_vad_builder(_path: str | None, threads: int = 1):
+        vad_seen.append((threads, os.environ.get("OMP_NUM_THREADS"), os.environ.get("ORT_INTRA_OP_NUM_THREADS")))
+        return EnergyVAD()
+
+    monkeypatch.setattr("heard_onnx_helper.embed.build_vad_runner", _fake_vad_builder)
+    assert cli_main(["vad", "--input", str(wav_path), "--model", "mock.onnx"]) == 0
+    _ = capsys.readouterr()
+    assert cli_main(["vad", "--input", str(wav_path), "--model", "mock.onnx", "--threads", "3"]) == 0
+    _ = capsys.readouterr()
+    assert vad_seen == [(2, "2", "2"), (3, "3", "3")]
+    assert os.environ.get("ORT_INTER_OP_NUM_THREADS") == "1"
+
+    # 3. embed propagates threads=2 to both OnnxSpeakerEmbedder and build_vad_runner
+    embed_seen: list[int] = []
+    vad_embed_seen: list[int] = []
+
+    def _fake_embedder_ctor(*_args, **kwargs):
+        embed_seen.append(int(kwargs["threads"]))
+        return _FakeEmbedder(DEFAULT_SPEAKER_MODEL_ID, 4)
+
+    def _fake_vad_for_embed(_path: str | None, threads: int = 1):
+        vad_embed_seen.append(int(threads))
+        return EnergyVAD()
+
+    monkeypatch.setattr("heard_onnx_helper.embed.OnnxSpeakerEmbedder", _fake_embedder_ctor)
+    monkeypatch.setattr("heard_onnx_helper.embed.build_vad_runner", _fake_vad_for_embed)
+    assert cli_main(["embed", "--manifest", str(manifest_path), "--model", "m.onnx", "--vad-model", "v.onnx"]) == 0
+    embed_out = json.loads(capsys.readouterr().out)
+    assert embed_out["model_id"] == "wespeaker-cnceleb-resnet34-lm-v1"
+    assert embed_seen == [2]
+    assert vad_embed_seen == [2]
+
+    # 4. serve propagates threads=2 via HEARD_ONNX_THREADS to both models and sidecar startup
+    serve_embed_seen: list[int] = []
+    serve_vad_seen: list[int] = []
+
+    class _NoopServer:
+        def serve_forever(self) -> None:
+            return
+
+        def server_close(self) -> None:
+            return
+
+    monkeypatch.setattr(
+        "heard_onnx_helper.embed.OnnxSpeakerEmbedder",
+        lambda *_a, **kw: (serve_embed_seen.append(int(kw["threads"])) or _FakeEmbedder(DEFAULT_SPEAKER_MODEL_ID, 4)),
+    )
+    monkeypatch.setattr(
+        "heard_onnx_helper.embed.build_vad_runner",
+        lambda _p, threads=1: (serve_vad_seen.append(int(threads)) or EnergyVAD()),
+    )
+    monkeypatch.setattr("heard_onnx_helper.server.create_sidecar_server", lambda **_kw: _NoopServer())
+    assert cli_main(["serve", "--model", "m.onnx", "--vad-model", "v.onnx"]) == 0
+    assert serve_embed_seen == [2]
+    assert serve_vad_seen == [2]

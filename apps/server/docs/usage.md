@@ -61,11 +61,11 @@ go run ./cmd/heard --version
 
 ## 2. 在低配 VPS 上通过 Docker 部署
 
-`apps/server` 提供两套多架构镜像（均由 `.github/workflows/server-release.yml` 自动构建并推送到 GHCR `ghcr.io/tiaot33/heard-server`，支持 `linux/amd64` 与 `linux/arm64`），以非 root 用户 `heard`（UID/GID `10001`）运行，并预设 `GOMEMLIMIT=400MiB`、`HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:4327` 与 `HEARD_DEFAULT_DATA_DIR=/data`。
+`apps/server` 提供**统一的多架构 Debian 镜像**（由 `.github/workflows/server-release.yml` 自动构建并推送到 GHCR `ghcr.io/tiaot33/heard-server:latest`，支持 `linux/amd64` 与 `linux/arm64`；历史 `:onnx` 标签保留为指向同一镜像的过渡别名）。镜像基于 `debian:bookworm-slim`，以非 root 用户 `heard`（UID/GID `10001`）运行，已内置静态 `heard`、`ffmpeg`、零 PyTorch `/usr/local/bin/heard-onnx-helper` 与经 SHA256 校验的 `/models/silero_vad.onnx`（MIT）和 `/models/cnceleb_resnet34_LM.onnx`（Apache-2.0，默认 `wespeaker-cnceleb-resnet34-lm-v1`），并预设 `GOMEMLIMIT=400MiB`、`HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:4327` 与 `HEARD_DEFAULT_DATA_DIR=/data`。
 
-### 路径 A：标准 Alpine 镜像（默认，不启用容器内声纹）
+### 开箱即用部署（内置本地 Silero VAD + 跨场声纹）
 
-适合 1C1G / 2C2G VPS 常规部署，镜像仅含静态编译 `heard` 与 `ffmpeg`。
+适合 1C1G / 2C2G VPS 及家用服务器常驻部署：
 
 ```bash
 cd apps/server
@@ -83,33 +83,11 @@ docker compose pull && docker compose up -d
 # docker compose up -d --build
 ```
 
-`docker-compose.yml` 默认拉取 `ghcr.io/tiaot33/heard-server:latest`，将容器 `4327` 端口映射到宿主机 `127.0.0.1:4327`，内存上限设为 `512m`。验证健康状态：
+`docker-compose.yml` 默认拉取 `ghcr.io/tiaot33/heard-server:latest`，将容器 `4327` 端口映射到宿主机 `127.0.0.1:4327`，内存上限设为 `512m`。启动后会自动探测内置 `/usr/local/bin/heard-onnx-helper` 与 `/models/*.onnx`，**零配置即开启本地 Silero VAD 与跨场声纹**（多核宿主机可在 `config.yaml` 中设 `onnx.threads: 2` 或环境变量 `HEARD_ONNX_THREADS=2`；如需替换为自定义模型，只需挂载 `-v ./models:/models:ro`）。验证健康状态：
 
 ```bash
 curl -fsS http://127.0.0.1:4327/healthz
 ```
-
-### 路径 B：开启跨场声纹识别的 glibc 镜像（`Dockerfile.onnx`）
-
-`onnxruntime` 需要 glibc 环境。需在容器内运行 `heard-onnx-helper`（`cli` 短命子进程或 `http` Sidecar）时，直接使用 GHCR 预构建的 `ghcr.io/tiaot33/heard-server:onnx`（或在本地通过 [Dockerfile.onnx](../Dockerfile.onnx) 构建），镜像内已安装 `ffmpeg` 与 `/usr/local/bin/heard-onnx-helper`（零 PyTorch），并锁定单线程环境变量：
-
-```bash
-cd apps/server
-mkdir -p data models
-# 将下载好的 .onnx 声纹模型（及可选 silero_vad.onnx）放入 ./models
-sudo chown -R 10001:10001 data models
-
-docker run -d \
-  --name heard \
-  --restart unless-stopped \
-  --memory 512m \
-  -p 127.0.0.1:4327:4327 \
-  -v "$(pwd)/data:/data" \
-  -v "$(pwd)/models:/models:ro" \
-  ghcr.io/tiaot33/heard-server:onnx
-```
-
-`Dockerfile.onnx` 内已预装 `/usr/local/bin/heard-onnx-helper`；只需把声纹 `.onnx` 模型（及可选 `silero_vad.onnx`）挂载到 `/models`（或 `/data/models`），启动时会自动探测并开启跨场声纹与 Silero VAD，无需手填 `onnx.*` / `voiceprint.*`（详见第 5 节）。
 
 ### 配置 HTTPS 反向代理（推荐）
 
@@ -191,7 +169,7 @@ pullsync:
 
 **Docker 部署注意事项**：
 
-- 标准 Alpine 镜像**不内置 `lark-cli`**。若宿主机 `lark-cli` 依赖 glibc 或 Node 运行时，**优先采用宿主机直跑 `heard` 静态二进制**（如通过 systemd 管理），避免容器兼容问题。
+- 官方镜像**不内置 `lark-cli`**。若宿主机 `lark-cli` 依赖特定运行时环境，**优先采用宿主机直跑 `heard` 静态二进制**（如通过 systemd 管理），避免容器兼容问题。
 - 若宿主机 `lark-cli` 为静态编译或与容器兼容，可将二进制与凭证目录挂载进容器（凭证目录必须放在 `apps/server/` 构建上下文之外，且对 UID `10001` 可读/可写）：
   - 挂载 `/usr/local/bin/lark-cli:/usr/local/bin/lark-cli:ro` 与 `/srv/heard-lark-home:/lark-home`；
   - 设置环境变量 `HOME=/lark-home` 与 `HEARD_ANKER_LARK_BIN=/usr/local/bin/lark-cli`。
@@ -360,13 +338,14 @@ uv run python calibrate.py \
 
 **方式 A：约定路径自动探测 / `cli` 短命子进程模式（推荐 1C1G/2C2G VPS）**
 
-若将 `heard-onnx-helper` 放在 `/usr/local/bin/`（`Dockerfile.onnx` 已内置）且将声纹 `.onnx` 与 `silero_vad.onnx` 放在 `/models` 或 `<data-dir>/models`，**零配置即自动启用**。如需自定义路径或阈值，配置统一的 `onnx:` 与 `voiceprint:` 段：
+若使用官方统一 Docker 镜像（已内置 `/usr/local/bin/heard-onnx-helper` 及 `/models/silero_vad.onnx`、`/models/cnceleb_resnet34_LM.onnx`），或宿主机将 `heard-onnx-helper` 与模型放在约定路径，**零配置即自动启用**。如需自定义路径、线程数或阈值，配置统一的 `onnx:` 与 `voiceprint:` 段：
 
 ```yaml
 onnx:
   bin: "/usr/local/bin/heard-onnx-helper"
-  vad_model: "/models/silero_vad.onnx"      # 可选；Silero VAD 与声纹净化共用
+  vad_model: "/models/silero_vad.onnx"      # Silero VAD 与声纹净化共用
   speaker_model: "/models/cnceleb_resnet34_LM.onnx"
+  threads: 1                                # 默认 1；多核宿主机可调为 2（或用 HEARD_ONNX_THREADS=2）
 
 voiceprint:
   mode: "auto"                              # auto | cli | http | disabled
@@ -377,7 +356,7 @@ voiceprint:
 
 **方式 B：本地回环 Sidecar 模式（`http`，免去子进程冷启动）**
 
-先启动回环 Sidecar（建议配合 `--allowed-dir` 限制读取范围，注意声纹切片临时文件由 `apps/server` 写入系统临时目录 `os.TempDir()`，若设置 `--allowed-dir` 须覆盖 `TMPDIR` 所在目录）：
+先启动回环 Sidecar：
 
 ```bash
 heard-onnx-helper serve \
@@ -394,9 +373,8 @@ heard-onnx-helper serve \
 ```yaml
 voiceprint:
   mode: "http"
-  mode: "http"
   endpoint: "http://127.0.0.1:8091"
-  model_id: "campplus-v1"
+  model_id: "wespeaker-cnceleb-resnet34-lm-v1"
   high_threshold: 0.72
   low_threshold: 0.55
   margin: 0.08
@@ -471,7 +449,7 @@ curl -fsS -X POST "http://127.0.0.1:4327/api/v1/voiceprint/backfill" \
 | 启动日志出现 `config file contains secrets with overly permissive permissions` | 在 Linux/macOS 上执行 `chmod 600 <config.yaml路径>`；若通过环境变量注入密钥且 YAML 不含密钥字段，则不会触发该告警。 |
 | 长录音没有自动按静音切分 | 确认音频为单轨/非 `dual_me_remote`、未携带 `session_client_id`、`source_type` 属于 `offline_bean`/`phone_memo`/`manual_import`、时长 `>= vad.min_duration`（默认 `20m`），且 `vad.mode != "disabled"`。 |
 | `vad.mode: "silero"` 报错或 `auto` 回退到 `ffmpeg` | 检查 `onnx.bin`（或默认路径 `/usr/local/bin/heard-onnx-helper`）是否可执行；测试单独执行 `<onnx.bin> --input <音频> --threshold 0.5 --threads 1` 是否输出合法 JSON。 |
-| `anker_lark` 状态显示二进制不可用 | 确认宿主机已安装 `lark-cli` 且 `pullsync.anker_lark.bin` 指向可执行文件；Alpine 容器内若出现无法运行 glibc 二进制，请改为宿主机直跑 `heard`。 |
+| `anker_lark` 状态显示二进制不可用 | 确认宿主机已安装 `lark-cli` 且 `pullsync.anker_lark.bin` 指向可执行文件；容器内若未挂载兼容二进制，请改为宿主机直跑 `heard`。 |
 | Plaud 令牌过期无法自动刷新 | 检查 `GET /api/v1/pullsync/status` 中 `token.has_refresh_token` 与 `token.has_client_id`；若缺少 `client_id`，在 `config.yaml` 填写 `pullsync.plaud.client_id`（取自 `~/.plaud/oauth-client-cli.json`）后重启。 |
 | Web 管理台无法播放 Ogg Opus 音频 | 部分旧版 Safari 对 Ogg Opus 原生解码支持受限，请改用 Chrome / Firefox / Edge 或新版 Safari 播放；也可通过 `GET /api/v1/sessions/{id}/audio` 下载原件。 |
 | 编辑会话 `kind`、`summary` 或 `key_conclusions` 返回 `409 Conflict` | 该会话仍有处于 `queued` 或 `processing` 的非声纹处理任务，等待任务完成后再编辑。 |

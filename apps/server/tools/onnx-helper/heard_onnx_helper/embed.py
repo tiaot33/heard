@@ -21,7 +21,7 @@ from .vad import SileroOnnxVAD, VADRunner, collect_speech_waveform
 
 DEFAULT_SPEAKER_MODEL_FAMILY = "WeSpeaker"
 DEFAULT_SPEAKER_MODEL_FILENAME = "cnceleb_resnet34_LM.onnx"
-DEFAULT_SPEAKER_MODEL_ID = "wespeaker-cnceleb-resnet34-lm"
+DEFAULT_SPEAKER_MODEL_ID = "wespeaker-cnceleb-resnet34-lm-v1"
 
 MIN_USABLE_SPEECH_MS = 1500
 SUBWINDOW_TRIGGER_MS = 12000
@@ -397,7 +397,12 @@ class OnnxSpeakerEmbedder:
         path = Path(model_path)
         if not path.is_file() or path.stat().st_size == 0:
             raise FileNotFoundError(f"speaker ONNX model file not found or empty: {path}")
-        self.model_id = model_id.strip() or path.stem
+        default_id = (
+            DEFAULT_SPEAKER_MODEL_ID
+            if path.name.lower() == DEFAULT_SPEAKER_MODEL_FILENAME.lower()
+            else path.stem
+        )
+        self.model_id = model_id.strip() or default_id
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = max(1, int(threads))
         opts.inter_op_num_threads = 1

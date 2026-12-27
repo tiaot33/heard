@@ -13,9 +13,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 pub const SILENCE_PEAK_THRESHOLD: f32 = 1e-6;
 pub const MAX_AUDIO_SAMPLES: usize = 16_000 * 3600 * 6; // 6 hours @ 16 kHz ceiling
-pub const MAX_VOICEPRINT_SLICE_SAMPLES: usize = 16_000 * 120; // 120 seconds @ 16 kHz per-slice cap
-pub const VAD_CHUNK_SAMPLES: usize = 16_000 * 300; // 5 minutes @ 16 kHz (~18.3 MiB)
-pub const VAD_CHUNK_OVERLAP_SAMPLES: usize = 16_000 * 2; // 2 seconds overlap (~125 KiB)
 const MAX_FFMPEG_STDERR_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

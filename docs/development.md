@@ -17,7 +17,7 @@
 | **Go** | `1.27.3+` | `apps/server` | 代码依赖 Go 1.27 标准库特性（`encoding/json/v2`、`uuid`、`errors.AsType`、`os.OpenRoot` 等）；默认 `CGO_ENABLED=0` |
 | **`ffmpeg` / `ffprobe`** | 任意现行稳定版 | `apps/server`、`apps/local-infer`、`tools/onnx-helper` | 用于双轨拆声道、压缩音频解码、容器时间探测与静音回退 |
 | **Python 3 + `uv`** | Python `3.11+` | `apps/desktop/scripts/check-licenses.py`、`apps/server/tools/onnx-helper` | 许可证红线审计、ONNX Helper 单测与阶段 0 声纹标定脚本 |
-| **Docker（可选）** | 支持多阶段构建与 Compose v2 | `apps/server`、`apps/local-infer` | 构建低配 VPS 镜像（Alpine / `Dockerfile.onnx`）与 Linux CPU/Vulkan/CUDA 推理镜像 |
+| **Docker（可选）** | 支持多阶段构建与 Compose v2 | `apps/server`、`apps/local-infer` | 构建低配 VPS 统一 Debian 镜像（`apps/server/Dockerfile`）与 Linux CPU/CUDA 推理镜像（`apps/local-infer/Dockerfile`） |
 
 > **Windows 目标编译栈大小**：无论是 Windows 本机编译还是 macOS/Linux 交叉检查 `apps/desktop`，都必须设置 `RUST_MIN_STACK=268435456`（256 MiB），否则 `nsh-platform-windows` / `windows` crate 类型检查会栈溢出。
 
@@ -142,5 +142,5 @@ cargo run --manifest-path apps/desktop/Cargo.toml -- \
 | --- | --- | --- | --- |
 | **`apps/desktop`** | `Heard-<ver>-macos-arm64.dmg`、`Heard-<ver>-windows-x64-setup.exe`、`Heard-<ver>-windows-x64-portable.zip`、`SHA256SUMS.txt` | 更新 `apps/desktop/Cargo.toml` 版本并推送 `v<ver>` Tag 触发 `.github/workflows/desktop-release.yml`（支持 `workflow_dispatch` 试跑） | [`apps/desktop/docs/development.md`](../apps/desktop/docs/development.md#6-github-actions-ci-与发版流程) |
 | **`apps/recorder`** | 无头二进制 `heard-recorder` / macOS `HeardRecorder.app` | `cargo build --release` 或 `./apps/recorder/scripts/bundle-macos-app.sh` | [`apps/recorder/docs/development.md`](../apps/recorder/docs/development.md) |
-| **`apps/server`** | 多架构 `CGO_ENABLED=0` 静态二进制、GHCR 多架构镜像（`ghcr.io/tiaot33/heard-server:latest` / `:onnx`） | 推送 `v*` Tag 或手动触发 `.github/workflows/server-release.yml` 自动推 GHCR；本地可用 `apps/server/Makefile` 与 `docker compose up -d --build` | [`apps/server/docs/development.md`](../apps/server/docs/development.md) |
-| **`apps/local-infer`** | 单二进制 `heard-local-infer`、macOS LaunchAgent、Linux CPU/Vulkan/CUDA Docker 镜像 | `cargo build --release` 与 `apps/local-infer/Dockerfile`（`NATIVE_LANE=cpu-vulkan\|cuda`） | [`apps/local-infer/docs/development.md`](../apps/local-infer/docs/development.md) |
+| **`apps/server`** | 多架构 `CGO_ENABLED=0` 静态二进制、GHCR 多架构统一镜像（`ghcr.io/tiaot33/heard-server:latest`，`:onnx` 为过渡别名） | 推送 `v*` Tag 或手动触发 `.github/workflows/server-release.yml` 自动推 GHCR；本地可用 `apps/server/Makefile` 与 `docker compose up -d --build` | [`apps/server/docs/development.md`](../apps/server/docs/development.md) |
+| **`apps/local-infer`** | 单二进制 `heard-local-infer`、macOS LaunchAgent、Linux CPU/CUDA Docker 镜像（零 ONNX） | `cargo build --release` 与 `apps/local-infer/Dockerfile`（`CRISPASR_LANE=cpu\|cuda`） | [`apps/local-infer/docs/development.md`](../apps/local-infer/docs/development.md) |

@@ -210,6 +210,7 @@ type onnxFileConfig struct {
 	Bin          *string `yaml:"bin"`
 	VADModel     *string `yaml:"vad_model"`
 	SpeakerModel *string `yaml:"speaker_model"`
+	Threads      *int    `yaml:"threads"`
 }
 
 type vadFileConfig struct {
@@ -458,6 +459,7 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyString(&cfg.ONNXBin, o.Bin)
 		applyString(&cfg.ONNXVADModel, o.VADModel)
 		applyString(&cfg.ONNXSpeakerModel, o.SpeakerModel)
+		applyValue(&cfg.ONNXThreads, o.Threads)
 	}
 	if v := f.VAD; v != nil {
 		applyString(&cfg.VADMode, v.Mode)

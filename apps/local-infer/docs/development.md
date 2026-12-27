@@ -19,22 +19,20 @@
 apps/local-infer/
 ├── Cargo.toml / Cargo.lock
 ├── config.example.yaml          # 全量注释配置模板（单测校验零未知字段）
-├── Dockerfile                   # Linux 多架构（cpu / cuda）构建镜像，内嵌官方预编译 CrispASR + ORT
+├── Dockerfile                   # Linux 多架构（cpu / cuda）构建镜像，内嵌官方预编译 CrispASR（零 ONNX）
 ├── deploy/macos/                # macOS LaunchAgent 模板
 ├── src/
 │   ├── main.rs                  # 入口：配置加载校验（失败退 2）、先绑端口再启引擎、信号优雅停机
 │   ├── config.rs                # CLI / ENV / YAML 合并、DiarizeMethod 与 Fail-Fast 校验
 │   ├── server.rs                # Axum/Hyper HTTP 服务、FifoLimiter、断连探针、临时目录锁
-│   ├── audio.rs                 # 格式校验、纯 Rust WAV 直读、流式 PCM 落盘与 5 分钟分块 VAD 解码
+│   ├── audio.rs                 # 格式校验、纯 Rust WAV 直读与流式 PCM 落盘
 │   ├── hotwords.rs              # 多语种/多行/引号转义热词解析与 256 词 / 4096 字预算截断
 │   ├── crispasr.rs              # CrispASR 子进程管理（VibeVoice CLI、16kHz --server、--align-only 与 RC=10 降级）
-│   ├── vad.rs                   # 纯 Rust ort Silero VAD ONNX（兼容 v4/v5 状态张量与迟滞状态机）
-│   ├── voiceprint.rs            # Rust Kaldi 80 维 Fbank + ort(load-dynamic) WeSpeaker 声纹提取
-│   ├── engine.rs                # CrispAsrEngine 协调层、单槽串行、空闲卸载看门狗与懒加载 ONNX 会话
-│   ├── pipeline.rs              # 占位符过滤、说话人标签规范化、单调词级校验、<=110s 对齐分窗与双门限近场过滤
-│   └── download.rs              # 启动 .part.* 清扫、本地 HF 缓存探测、CrispASR/GGUF/ONNX/ORT 原子下载
+│   ├── engine.rs                # CrispAsrEngine 协调层、单槽串行、空闲卸载看门狗
+│   ├── pipeline.rs              # 占位符过滤、说话人标签规范化、单调词级校验与 <=110s 对齐分窗
+│   └── download.rs              # 启动 .part.* 清扫、本地 HF 缓存探测、CrispASR/GGUF 原子下载
 └── tests/
-    ├── http_integration.rs      # HTTP 边界、队列、503/499 断连、近场过滤、Mock CrispASR CLI/--align-only/--server 集成测试
+    ├── http_integration.rs      # HTTP 边界、队列、503/499 断连、已删端点 404、Mock CrispASR CLI/--align-only/--server 集成测试
     └── go_compat.rs             # 调用未修改的 apps/server Go 客户端做端到端兼容验证（含实机 Metal 验证）
 ```
 
@@ -90,13 +88,13 @@ LOCAL_INFER_AUTO_DOWNLOAD="false" \
 
 ## 测试套件与验证命令
 
-当前套件共 **64 项有效测试**（不含 1 个供集成测试自调用的纯 Rust `#[ignore]` Mock 二进制入口），全部可在无真实模型/无 GPU 环境下零 Python 跑通：
+当前套件共 **47 项常规测试**（另有 2 个 `#[ignore]` 项：1 个供集成测试自调用的纯 Rust Mock 二进制入口与 1 个本机实机 Metal 校验），全部可在无真实模型/无 GPU 环境下零 Python、零 ONNX 跑通：
 
 | 测试模块 | 数量 | 覆盖范围 |
 |---|---:|---|
-| 单元测试（`src/*.rs`） | 43 | 配置优先级与 `DiarizeMethod` 校验、`config.example.yaml` 零未知键、7 格式校验与原生 WAV 解码、热词清洗、纯 HTTP 下载 / `.part.*` 锁清扫 / 归档符号链接逃逸拦截、CrispASR JSON 解析 / `Speaker N` 与 `A/B` 归一化 / 占位符过滤 / 单调词级校验 / `<=110s` 与超 `110s` 跨窗偏移 / `RC=10` 及超时/启动失败无损降级 / 进程组强杀与有界管道排空 / 本地代理绕过、Silero ONNX VAD 上游等价滞回状态机、双门限近场过滤、`FifoLimiter` 防泄漏 |
-| `tests/http_integration.rs` | 19 | 退出码 `2`、鉴权（401）、格式（415）、空/损坏文件（400）、限额（413）、慢速上传超时（408）、FIFO 排队与 `503 + Retry-After: 5`、`/healthz` 非阻塞、全阶段断连 `499` 与零残留、多实例临时目录锁隔离、双门限近场过滤（含 Silero ONNX VAD padding 实测）、Mock `crispasr` VibeVoice CLI + `--align-only`（含占位符过滤与 `RC=10` 降级）、托管 `crispasr --server` 按需拉起 / 转发 / `idle_unload_sec` 强杀回收 / 环境变量 `HTTP_PROXY` 零流量绕过、真实二进制 VAD 闲置卸载重载 + `SIGTERM` 退出码 `0` 验证 |
-| `tests/go_compat.rs` | 2 | 在临时目录运行未修改的 `apps/server/internal/provider/*.go`，验证双轨并发（`verbose_json` + `diarized_json`）、`.webm` Opus 上传、热词透传、静音、401/415/400/503 `IsRetryable()`；以及缓存模型存在时的实机 Metal CrispASR 端到端兼容测试 |
+| 单元测试（`src/*.rs`） | 33 | 配置优先级与 `DiarizeMethod` / 历史已删键拒收校验、`config.example.yaml` 零未知键、7 格式校验与原生 WAV 解码、热词清洗、纯 HTTP 下载 / `.part.*` 锁清扫 / 归档符号链接逃逸拦截、CrispASR JSON 解析 / `Speaker N` 与 `A/B` 归一化 / 占位符过滤 / 单调词级校验 / `<=110s` 与超 `110s` 跨窗偏移 / `RC=10` 及超时/启动失败无损降级 / 进程组强杀与有界管道排空 / 本地代理绕过、`FifoLimiter` 防泄漏、`/healthz` 无 ONNX 字段 |
+| `tests/http_integration.rs` | 13 | 退出码 `2`、鉴权（401）、格式（415）、空/损坏文件（400）、限额（413）、慢速上传超时（408）、已删 `/v1/audio/vad` 与 `/v1/audio/speaker-embeddings` 404、FIFO 排队与 `503 + Retry-After: 5`、`/healthz` 非阻塞、全阶段断连 `499` 与零残留、多实例临时目录锁隔离、Mock `crispasr` VibeVoice CLI + `--align-only`（含占位符过滤与 `RC=10` 降级）、托管 `crispasr --server` 按需拉起 / 转发 / `idle_unload_sec` 强杀回收 / 环境变量 `HTTP_PROXY` 零流量绕过 |
+| `tests/go_compat.rs` | 1 (+1 ignored) | 在临时目录运行未修改的 `apps/server/internal/provider/*.go`，验证双轨并发（`verbose_json` + `diarized_json`）、`.webm` Opus 上传、热词透传、静音、401/415/400/503 `IsRetryable()`；以及缓存模型存在时的实机 Metal CrispASR 端到端兼容测试 |
 
 > **关于实机 Metal 测试**：`go_compat::go_openai_asr_against_live_crispasr_metal_binary_when_models_cached` 会探测 `/tmp/crispasr-gate/` 或本地缓存中的 `crispasr` 与 `vibevoice-asr-q4_k.gguf`，未找到时自动跳过，不影响 CI 与常规开发机测试通过。
 
@@ -104,20 +102,16 @@ LOCAL_INFER_AUTO_DOWNLOAD="false" \
 
 ```bash
 # Clippy 静态检查（零告警）
-cargo clippy --manifest-path apps/local-infer/Cargo.toml --all-targets -- -D warnings
+cargo clippy --manifest-path apps/local-infer/Cargo.toml --locked --all-targets -- -D warnings
 
-# 运行全部 64 项单元、HTTP 集成与 Go 兼容测试
-cargo test --manifest-path apps/local-infer/Cargo.toml
+# 运行全部单元、HTTP 集成与 Go 兼容测试
+cargo test --manifest-path apps/local-infer/Cargo.toml --locked
 
 # 仅运行 HTTP 集成测试
-cargo test --manifest-path apps/local-infer/Cargo.toml --test http_integration
+cargo test --manifest-path apps/local-infer/Cargo.toml --locked --test http_integration
 
 # 仅运行 Go openai_asr.go 端到端兼容测试
-cargo test --manifest-path apps/local-infer/Cargo.toml --test go_compat
-
-# 检查格式漂移与 apps/server 零改动约束
-git diff --check
-git status --short apps/server/
+cargo test --manifest-path apps/local-infer/Cargo.toml --locked --test go_compat
 ```
 
 ---
@@ -125,7 +119,7 @@ git status --short apps/server/
 ## 容器镜像构建
 
 ```bash
-# 默认 CPU（支持 linux/amd64 与 linux/arm64，自动打包 CrispASR v0.8.61 + ONNX Runtime v1.22.0）
+# 默认 CPU（支持 linux/amd64 与 linux/arm64，仅内嵌官方预编译 CrispASR v0.8.61，零 ONNX）
 docker build -t heard-local-infer:latest apps/local-infer
 
 # NVIDIA CUDA（仅支持 linux/amd64，非 x86_64 会在构建期明确报错）
@@ -137,6 +131,6 @@ docker build --build-arg CRISPASR_LANE=cuda -t heard-local-infer:cuda apps/local
 ## 许可证红线
 
 默认全栈坚持商用友好的宽松许可证（`MIT` / `Apache-2.0` / `BSD` / `ISC` / `Zlib` / `Unicode-3.0`）：
-- 默认运行栈：`CrispASR`（MIT）、`VibeVoice-ASR`（MIT）、`Qwen3-ForcedAligner`（Apache-2.0）、`Silero VAD ONNX`（MIT）、`ONNX Runtime`（MIT）、`WeSpeaker CN-Celeb ResNet34-LM`（Apache-2.0）；
+- 默认运行栈：`CrispASR`（MIT）、`VibeVoice-ASR`（MIT）、`Qwen3-ForcedAligner`（Apache-2.0）；
 - 可选分离器特别说明：`diarize_method: foxnose` 依赖 `wespeaker-resnet34-lm.gguf`（**CC-BY-4.0**），`diarize_method: sortformer` 依赖 `Nemotron-3-Diarization`（**OpenMDW-1.1**），默认均不启用；
 - 新增任何 Rust Crate 依赖或外部二进制前，必须确认不含 `GPL`、`LGPL`、`AGPL` 或 `MPL` 传染性许可证；音频解码继续通过运行期进程调用系统 `ffmpeg`，严禁静态链接 `libavcodec`。

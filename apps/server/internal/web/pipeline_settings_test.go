@@ -153,7 +153,6 @@ let nextLocalInferTestDetails = {
   device: "Metal",
   asr_backend: "crispasr/vibevoice/vibevoice-asr-q4_k.gguf",
   aligner_backend: "crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf",
-  voiceprint_model_id: "wespeaker-cnceleb-resnet34-lm-v1",
 };
 
 let settingsSnapshot = {
