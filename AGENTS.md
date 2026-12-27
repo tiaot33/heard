@@ -74,6 +74,12 @@
 - `apps/server/`：Go 纯服务进程（统一收件箱、云端转写/校对/纪要流水线、Pull 同步底座、SQLite 记忆与统计库、Streamable HTTP MCP 与极薄 Web 管理台；内置 `docs/{usage,configuration,development,architecture}.md`）。
 - `apps/local-infer/`：Rust 薄守护进程 + 托管官方预编译 `CrispASR` 子进程可选本地重算力推理端（本地 ASR、场内说话人分离与词级时间戳对齐，被动监听端口暴露 OpenAI 兼容 `diarized_json` 接口；内置 `docs/{usage,configuration,development,architecture}.md`）。
 - `packages/skill/`：供外部 AI Agent 加载的 `SKILL.md`。
+- `.agents/skills/`：仓库内项目级验收与不变量验证 Skill。
+
+### 仓库内验证 Skill
+
+- **端到端黑盒验收**（[.agents/skills/verify-heard/SKILL.md](.agents/skills/verify-heard/SKILL.md)）：改动 Web 管理台、HTTP API、热切换、Ogg Opus 音频精校或完整音频处理流水线后，用隔离端口和临时目录冷启动验证真实用户路径并留存截图证据。
+- **形式化与属性不变量验证**（[.agents/skills/verify-heard-invariants/SKILL.md](.agents/skills/verify-heard-invariants/SKILL.md)）：改动运行时热切换、`LocalInferMonitor`、`Service` 声纹快照、`SeedASR` 重试幂等、`SelectCleanSpans`、词级时间戳移位、稀疏校对护栏或密钥脱敏时，运行 TLA+ 模型（经 `/statechart`）与 Go 属性测试套件。
 
 ---
 
