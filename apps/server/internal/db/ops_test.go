@@ -698,4 +698,26 @@ func TestReslicePreservesSoleVerifiedEmbeddingAndMigratesLegacySchema(t *testing
 	if err != nil || counts.VerifiedEmbeddings != 1 || counts.UnmatchedEmbeddings != 0 {
 		t.Fatalf("CountVoiceprintStats = (%+v, %v), want verified=1 unmatched=0", counts, err)
 	}
+
+	// Verify InitSchema + migrateLegacyWeSpeakerModelID safely handles detached (session_id IS NULL)
+	// verified rows with a legacy WeSpeaker 256-dim model_id across server restarts.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO speaker_embeddings (id, speaker_id, session_id, speaker_label, source_type, model_id, dim, vector_blob, speech_ms, quality_score, verified, sample_start_ms, sample_end_ms, created_at)
+		VALUES ('emb-carol-legacy-detached', 'spk-carol', NULL, 'spk_0', 'offline_bean', ?, ?, X'0000803F', 8000, 0.91, 1, 0, 0, ?)
+	`, legacyWeSpeakerModelIDFilename, canonicalWeSpeakerDim, ts); err != nil {
+		t.Fatalf("seed detached legacy model embedding: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store before restart reopen: %v", err)
+	}
+	reopened, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen db with detached legacy WeSpeaker embedding: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+
+	canonList, err := reopened.ListVerifiedEmbeddings(ctx, canonicalWeSpeakerModelID)
+	if err != nil || len(canonList) != 1 || canonList[0].ID != "emb-carol-legacy-detached" || canonList[0].SessionID != "" {
+		t.Fatalf("canonical detached embedding after restart InitSchema = (%+v, %v), want [emb-carol-legacy-detached]", canonList, err)
+	}
 }

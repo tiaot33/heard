@@ -1097,7 +1097,7 @@ func migrateLegacyWeSpeakerModelID(ctx context.Context, conn *sql.Conn) error {
 		hasSpeaker   bool
 	}
 	rows, err := conn.QueryContext(ctx, `
-		SELECT id, session_id, speaker_label, verified, speaker_id IS NOT NULL
+		SELECT id, COALESCE(session_id, ''), speaker_label, verified, speaker_id IS NOT NULL
 		FROM speaker_embeddings
 		WHERE model_id IN (?, ?) AND dim = ?
 		ORDER BY verified DESC,
@@ -1133,6 +1133,16 @@ func migrateLegacyWeSpeakerModelID(ctx context.Context, conn *sql.Conn) error {
 	}
 
 	for _, r := range legacyRows {
+		// Detached verified samples (session_id IS NULL) cannot conflict on SQLite's
+		// UNIQUE(session_id, speaker_label, model_id), so normalize their model_id directly.
+		if r.sessionID == "" {
+			if _, err := conn.ExecContext(ctx, `
+				UPDATE speaker_embeddings SET model_id = ? WHERE id = ?
+			`, canonicalWeSpeakerModelID, r.id); err != nil {
+				return fmt.Errorf("normalize detached legacy WeSpeaker embedding %s: %w", r.id, err)
+			}
+			continue
+		}
 		var (
 			canonID         string
 			canonVerified   int
