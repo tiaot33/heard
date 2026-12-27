@@ -2254,11 +2254,24 @@ func (rt *workerRuntime) isBackendOnlineForJob(jobType string) bool {
 }
 
 func isDialOrDNSError(err error) bool {
-	if opErr, ok := errors.AsType[*net.OpError](err); ok && opErr.Op == "dial" {
-		return true
-	}
-	if _, ok := errors.AsType[*net.DNSError](err); ok {
-		return true
+	for cur := err; cur != nil; {
+		if opErr, ok := cur.(*net.OpError); ok {
+			if opErr.Op == "dial" || opErr.Op == "proxyconnect" {
+				return true
+			}
+		}
+		if _, ok := cur.(*net.DNSError); ok {
+			return true
+		}
+		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
+			for _, sub := range multi.Unwrap() {
+				if isDialOrDNSError(sub) {
+					return true
+				}
+			}
+			return false
+		}
+		cur = errors.Unwrap(cur)
 	}
 	return false
 }

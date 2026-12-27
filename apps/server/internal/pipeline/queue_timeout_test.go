@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -305,11 +306,16 @@ func TestWorkerPoisonTimeoutsDoNotStarveShortJobsAndConvergeToFailed(t *testing.
 	}
 
 	// Exact bounded count: 3 short jobs (1 each) + 2 poison jobs (3 attempts each) = 9.
+	mu.Lock()
+	gotOrder := slices.Clone(processingOrder)
+	gotPoisonTimeouts := poisonTimeouts
+	mu.Unlock()
+
 	if processedCount != 9 {
-		t.Fatalf("processedCount = %d, want 9 (possible infinite loop or wrong retry count); order=%v", processedCount, processingOrder)
+		t.Fatalf("processedCount = %d, want 9 (possible infinite loop or wrong retry count); order=%v", processedCount, gotOrder)
 	}
-	if poisonTimeouts != 6 {
-		t.Fatalf("poisonTimeouts = %d, want 6 (2 poison jobs x 3 attempts)", poisonTimeouts)
+	if gotPoisonTimeouts != 6 {
+		t.Fatalf("poisonTimeouts = %d, want 6 (2 poison jobs x 3 attempts)", gotPoisonTimeouts)
 	}
 
 	// Verify anti-starvation: after p1 and p2 each fail attempt 1, all 3 fresh short jobs
@@ -320,8 +326,8 @@ func TestWorkerPoisonTimeoutsDoNotStarveShortJobsAndConvergeToFailed(t *testing.
 		p1.JobID, p2.JobID,
 		p1.JobID, p2.JobID,
 	}
-	if !slices.Equal(processingOrder, wantOrder) {
-		t.Fatalf("processingOrder = %v, want %v", processingOrder, wantOrder)
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("processingOrder = %v, want %v", gotOrder, wantOrder)
 	}
 
 	for _, res := range []ingest.Result{s1, s2, s3} {
@@ -489,5 +495,124 @@ func TestWorkerDeadlineExceededWhileNodeOfflineDefersWithoutBurningAttempts(t *t
 	jbDone, err := store.GetJob(ctx, ing.JobID)
 	if err != nil || jbDone.Status != "done" || jbDone.Attempts != 1 {
 		t.Fatalf("expected done with attempts=1 after recovery, got (%+v, %v)", jbDone, err)
+	}
+}
+
+func TestWorkerProxyConnectDialTimeoutDefersWithoutBurningAttempts(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ing := ingestMonoJobAt(t, store, dataDir, "proxy-dial-timeout", "2026-12-18T17:00:00Z", "", 440)
+
+	// Real http.Transport configured with an HTTP proxy whose TCP dial times out with
+	// context.DeadlineExceeded; Go's net/http wraps the dial OpError inside an outer
+	// *net.OpError{Op: "proxyconnect"}.
+	proxyURL, err := url.Parse("http://127.0.0.1:7890")
+	if err != nil {
+		t.Fatalf("parse proxy url: %v", err)
+	}
+	var dialFail atomic.Bool
+	dialFail.Store(true)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"代理恢复后成功转写","segments":[{"start":0.0,"end":0.9,"speaker":"spk_0","text":"代理恢复后成功转写"}]}`))
+	}))
+	defer upstream.Close()
+	upstreamAddr := strings.TrimPrefix(upstream.URL, "http://")
+
+	tr := &http.Transport{
+		Proxy: func(req *http.Request) (*url.URL, error) {
+			if dialFail.Load() {
+				return proxyURL, nil
+			}
+			return nil, nil
+		},
+		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			if dialFail.Load() {
+				return nil, &net.OpError{
+					Op:  "dial",
+					Net: network,
+					Err: context.DeadlineExceeded,
+				}
+			}
+			var d net.Dialer
+			return d.DialContext(dialCtx, network, upstreamAddr)
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	asr, err := provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
+		BaseURL:    upstream.URL + "/v1",
+		APIKey:     "test-cloud-key",
+		Model:      "whisper-1",
+		HTTPClient: &http.Client{Transport: tr, Timeout: 5 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatASR: %v", err)
+	}
+
+	now := time.Date(2026, 12, 18, 18, 0, 0, 0, time.UTC)
+	worker, err := NewWorker(WorkerConfig{
+		Store:              store,
+		DataDir:            dataDir,
+		ASR:                asr,
+		ASRReady:           nil, // cloud ASR has no readiness monitor -> backendOnline is true
+		ComputeBaseBackoff: 10 * time.Second,
+		ComputeMaxBackoff:  5 * time.Minute,
+		Now:                func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	// Run 4 consecutive proxy dial timeouts (exceeding max_attempts=3): must defer without burning attempts.
+	for round := 1; round <= 4; round++ {
+		processed, procErr := worker.ProcessNext(ctx)
+		if !processed || procErr == nil {
+			t.Fatalf("round %d ProcessNext = (%v, %v), want (true, error)", round, processed, procErr)
+		}
+		if round == 1 {
+			opErr, ok := errors.AsType[*net.OpError](procErr)
+			if !ok || opErr.Op != "proxyconnect" {
+				t.Fatalf("expected outer *net.OpError{Op: proxyconnect}, got %T: %v", procErr, procErr)
+			}
+			if !errors.Is(procErr, context.DeadlineExceeded) {
+				t.Fatalf("expected wrapped context.DeadlineExceeded, got %v", procErr)
+			}
+		}
+
+		jb, err := store.GetJob(ctx, ing.JobID)
+		if err != nil {
+			t.Fatalf("round %d GetJob: %v", round, err)
+		}
+		if jb.Status != "queued" || jb.Attempts != 0 {
+			t.Fatalf("round %d: expected queued with 0 burned attempts, got %+v", round, jb)
+		}
+		var deferCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT defer_count FROM jobs WHERE id = ?`, ing.JobID).Scan(&deferCount); err != nil {
+			t.Fatalf("round %d query defer_count: %v", round, err)
+		}
+		if deferCount != round {
+			t.Fatalf("round %d defer_count = %d, want %d", round, deferCount, round)
+		}
+		now = now.Add(6 * time.Minute)
+	}
+
+	// Once proxy recovers, the deferred job finishes automatically.
+	dialFail.Store(false)
+	processed, err := worker.ProcessNext(ctx)
+	if err != nil || !processed {
+		t.Fatalf("recovery ProcessNext = (%v, %v), want (true, nil)", processed, err)
+	}
+	jbDone, err := store.GetJob(ctx, ing.JobID)
+	if err != nil || jbDone.Status != "done" || jbDone.Attempts != 1 {
+		t.Fatalf("expected done with attempts=1 after proxy recovery, got (%+v, %v)", jbDone, err)
 	}
 }
