@@ -2001,7 +2001,7 @@ func TestNonPassthroughNonDualAssetsTranscodeToMonoOpus(t *testing.T) {
 	}
 
 	oggBytes := genFixture("mono.ogg", "-ac", "1", "-c:a", "libopus", "-b:a", "24k", "-compression_level", "0")
-	mp3Bytes := genFixture("mono.mp3", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k")
+	flacBytes := genFixture("mono.flac", "-ac", "1", "-c:a", "flac")
 	m4aBytes := genFixture("mono.m4a", "-ac", "1", "-c:a", "aac", "-b:a", "64k")
 
 	cases := []struct {
@@ -2028,10 +2028,10 @@ func TestNonPassthroughNonDualAssetsTranscodeToMonoOpus(t *testing.T) {
 			durationMs: 20 * 60 * 1000,
 		},
 		{
-			name:       "mp3_under_20m",
-			codec:      "mp3",
-			filename:   "note.mp3",
-			payload:    mp3Bytes,
+			name:       "flac_under_20m",
+			codec:      "flac",
+			filename:   "note.flac",
+			payload:    flacBytes,
 			durationMs: 5 * 60 * 1000,
 		},
 		{
@@ -3062,9 +3062,10 @@ func TestWorkerAudioGroundedCorrectionEndToEndGuardrailsAndImmutability(t *testi
 	ing := ingestMonoTestWAV(t, store, dataDir, 3.0)
 
 	var (
-		mu              sync.Mutex
-		receivedMP3Size int
-		receivedFormat  string
+		mu                sync.Mutex
+		receivedAudioSize int
+		receivedMagic     string
+		receivedFormat    string
 	)
 	// Adversarial multimodal OpenAI-compatible HTTP server.
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -3082,7 +3083,10 @@ func TestWorkerAudioGroundedCorrectionEndToEndGuardrailsAndImmutability(t *testi
 						if decoded, decErr := base64.StdEncoding.DecodeString(b64Str); decErr == nil {
 							mu.Lock()
 							receivedFormat = fmtStr
-							receivedMP3Size = len(decoded)
+							receivedAudioSize = len(decoded)
+							if len(decoded) >= 4 {
+								receivedMagic = string(decoded[:4])
+							}
 							mu.Unlock()
 						}
 					}
@@ -3175,10 +3179,10 @@ func TestWorkerAudioGroundedCorrectionEndToEndGuardrailsAndImmutability(t *testi
 	}
 
 	mu.Lock()
-	gotFmt, gotSize := receivedFormat, receivedMP3Size
+	gotFmt, gotSize, gotMagic := receivedFormat, receivedAudioSize, receivedMagic
 	mu.Unlock()
-	if gotFmt != "mp3" || gotSize < 1000 {
-		t.Fatalf("expected valid MP3 input_audio payload, got format=%q size=%d", gotFmt, gotSize)
+	if gotFmt != "ogg" || gotSize < 1000 || gotMagic != "OggS" {
+		t.Fatalf("expected valid Ogg Opus input_audio payload, got format=%q size=%d magic=%q", gotFmt, gotSize, gotMagic)
 	}
 
 	segs, err := store.ListTranscriptSegmentsWithWords(ctx, ing.SessionID)
@@ -3244,7 +3248,7 @@ func TestWorkerAudioGroundedAutoVsManualModeGatingAndEmptyWindowSkip(t *testing.
 	}}
 
 	// Mode = manual: auto pipeline must NOT attach AudioData (runs pure-text only),
-	// whereas explicit Web rerun_correct MUST attach MP3 AudioData!
+	// whereas explicit Web rerun_correct MUST attach Ogg Opus AudioData!
 	wManual, err := NewWorker(WorkerConfig{
 		Store:                   store,
 		DataDir:                 dataDir,
@@ -3282,7 +3286,7 @@ func TestWorkerAudioGroundedAutoVsManualModeGatingAndEmptyWindowSkip(t *testing.
 		t.Fatalf("unexpected segments after pure-text auto pass: %+v", segsAfterAuto)
 	}
 
-	// Now trigger explicit Web rerun_correct -> MUST attach MP3 AudioData!
+	// Now trigger explicit Web rerun_correct -> MUST attach Ogg Opus AudioData!
 	if _, err := store.EnqueueSessionStageRerun(ctx, ing.SessionID, "correct", time.Now().UTC()); err != nil {
 		t.Fatalf("EnqueueSessionStageRerun(correct): %v", err)
 	}
@@ -3290,9 +3294,9 @@ func TestWorkerAudioGroundedAutoVsManualModeGatingAndEmptyWindowSkip(t *testing.
 		t.Fatalf("ProcessNext(rerun_correct under manual mode) = (%v, %v)", ok, err)
 	}
 	mu.Lock()
-	if len(requests) != 2 || len(requests[1].AudioData) == 0 || requests[1].AudioFormat != "mp3" {
+	if len(requests) != 2 || len(requests[1].AudioData) == 0 || requests[1].AudioFormat != "ogg" || !bytes.HasPrefix(requests[1].AudioData, []byte("OggS")) {
 		mu.Unlock()
-		t.Fatalf("manual mode rerun_correct must attach MP3 AudioData, got %d requests", len(requests))
+		t.Fatalf("manual mode rerun_correct must attach Ogg Opus AudioData, got %d requests", len(requests))
 	}
 	mu.Unlock()
 
@@ -3400,8 +3404,9 @@ func TestWorkerAudioGroundedSkipsEmptyWindowAndPropagatesRollingContextAndGlossa
 	if len(calls) != 2 {
 		t.Fatalf("corrector calls = %d, want 2 (empty 4m..8m bucket must be skipped)", len(calls))
 	}
-	if len(calls[0].AudioData) == 0 || calls[0].AudioFormat != "mp3" || len(calls[1].AudioData) == 0 || calls[1].AudioFormat != "mp3" {
-		t.Fatalf("expected MP3 audio on both non-empty buckets")
+	if len(calls[0].AudioData) == 0 || calls[0].AudioFormat != "ogg" || !bytes.HasPrefix(calls[0].AudioData, []byte("OggS")) ||
+		len(calls[1].AudioData) == 0 || calls[1].AudioFormat != "ogg" || !bytes.HasPrefix(calls[1].AudioData, []byte("OggS")) {
+		t.Fatalf("expected Ogg Opus audio on both non-empty buckets")
 	}
 	if !slices.Contains(calls[0].Hotwords, "飞书妙记") {
 		t.Fatalf("expected personal hotword injected into window 0: %v", calls[0].Hotwords)
@@ -3484,8 +3489,8 @@ func TestWorkerAudioGroundedLosslessFallbackOnErrorsAndTimeout(t *testing.T) {
 					}, nil
 				}},
 				Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
-					if len(req.AudioData) == 0 || req.AudioFormat != "mp3" {
-						t.Errorf("expected MP3 AudioData on audio-grounded call")
+					if len(req.AudioData) == 0 || req.AudioFormat != "ogg" || !bytes.HasPrefix(req.AudioData, []byte("OggS")) {
+						t.Errorf("expected Ogg Opus AudioData on audio-grounded call")
 					}
 					return provider.CorrectTranscriptResult{}, tc.err
 				}},

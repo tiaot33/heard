@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1776,7 +1777,7 @@ func TestOpenAICompatASRSegmentWordsPassthrough(t *testing.T) {
 func TestOpenAICompatLLMCorrectTranscriptAudioGroundedInputAudio(t *testing.T) {
 	ctx := t.Context()
 
-	sampleMP3 := []byte("ID3\x03\x00\x00\x00\x00\x00\x00\xff\xf3\x48\xc4sample-mp3-frame-payload")
+	sampleOgg := SilentProbeOggOpusBytes()
 	var (
 		gotRawBody []byte
 		gotReq     openAIChatRequest
@@ -1836,8 +1837,8 @@ func TestOpenAICompatLLMCorrectTranscriptAudioGroundedInputAudio(t *testing.T) {
 			{Seq: 3, Speaker: "spk_0", Text: "[Hard Speech]"},
 			{Seq: 4, Speaker: "spk_0", Text: "前面说挂了。"},
 		},
-		AudioData:   sampleMP3,
-		AudioFormat: "", // should default to "mp3"
+		AudioData:   sampleOgg,
+		AudioFormat: "", // should default to "ogg"
 	})
 	if err != nil {
 		t.Fatalf("CorrectTranscript(audio): %v", err)
@@ -1866,15 +1867,15 @@ func TestOpenAICompatLLMCorrectTranscriptAudioGroundedInputAudio(t *testing.T) {
 	if userMsg.Parts[1].Type != "input_audio" || userMsg.Parts[1].InputAudio == nil {
 		t.Fatalf("expected input_audio content part, got %+v", userMsg.Parts[1])
 	}
-	if userMsg.Parts[1].InputAudio.Format != "mp3" {
-		t.Fatalf("input_audio.format = %q, want mp3", userMsg.Parts[1].InputAudio.Format)
+	if userMsg.Parts[1].InputAudio.Format != "ogg" {
+		t.Fatalf("input_audio.format = %q, want ogg", userMsg.Parts[1].InputAudio.Format)
 	}
 	decoded, err := base64.StdEncoding.DecodeString(userMsg.Parts[1].InputAudio.Data)
 	if err != nil {
 		t.Fatalf("decode input_audio.data base64: %v", err)
 	}
-	if !bytes.Equal(decoded, sampleMP3) {
-		t.Fatalf("decoded MP3 bytes mismatch: got %x, want %x", decoded, sampleMP3)
+	if !bytes.Equal(decoded, sampleOgg) || !bytes.HasPrefix(decoded, []byte("OggS")) {
+		t.Fatalf("decoded Ogg Opus bytes mismatch: got %x, want %x", decoded, sampleOgg)
 	}
 
 	// Verify wire JSON strictly matches OpenAI input_audio schema.
@@ -1893,7 +1894,7 @@ func TestOpenAICompatLLMCorrectTranscriptAudioGroundedInputAudio(t *testing.T) {
 		t.Fatalf("wire part[1].type = %#v, want input_audio", audioPart["type"])
 	}
 	ia, _ := audioPart["input_audio"].(map[string]any)
-	if ia["format"] != "mp3" || ia["data"] != base64.StdEncoding.EncodeToString(sampleMP3) {
+	if ia["format"] != "ogg" || ia["data"] != base64.StdEncoding.EncodeToString(sampleOgg) {
 		t.Fatalf("wire input_audio = %#v", ia)
 	}
 
@@ -1902,6 +1903,99 @@ func TestOpenAICompatLLMCorrectTranscriptAudioGroundedInputAudio(t *testing.T) {
 		res.Edits[0] != (CorrectionEdit{Seq: 3, From: "[Hard Speech]", To: "已经布好了"}) ||
 		res.Edits[1] != (CorrectionEdit{Seq: 4, From: "挂了", To: "不喊了"}) {
 		t.Fatalf("unexpected edits: %+v", res.Edits)
+	}
+}
+
+func TestOpenAICompatLLMProbeAudioGroundedOggOpus(t *testing.T) {
+	ctx := t.Context()
+
+	probeBytes := SilentProbeOggOpusBytes()
+	if !bytes.HasPrefix(probeBytes, []byte("OggS")) {
+		t.Fatalf("SilentProbeOggOpusBytes missing OggS header: %x", probeBytes[:min(4, len(probeBytes))])
+	}
+	if !bytes.Contains(probeBytes, []byte("OpusHead")) || !bytes.Contains(probeBytes, []byte("OpusTags")) {
+		t.Fatalf("SilentProbeOggOpusBytes missing OpusHead/OpusTags headers (len=%d)", len(probeBytes))
+	}
+	// Mutating the returned slice must not corrupt subsequent calls.
+	mutated := SilentProbeOggOpusBytes()
+	mutated[0] = 'X'
+	if !bytes.Equal(SilentProbeOggOpusBytes(), probeBytes) {
+		t.Fatal("SilentProbeOggOpusBytes returned aliased mutable backing array")
+	}
+
+	// If ffmpeg is available locally, verify the embedded clip decodes cleanly.
+	if _, err := exec.LookPath("ffmpeg"); err == nil {
+		cmd := exec.CommandContext(ctx, "ffmpeg",
+			"-hide_banner", "-loglevel", "error", "-nostdin",
+			"-f", "ogg", "-i", "pipe:0", "-f", "null", "-",
+		)
+		cmd.Stdin = bytes.NewReader(probeBytes)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg failed to decode embedded silent Ogg Opus probe: %v (%s)", err, bytes.TrimSpace(out))
+		}
+	}
+
+	var (
+		lastReq    openAIChatRequest
+		failStatus int
+		failBody   string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		lastReq = openAIChatRequest{}
+		_ = json.Unmarshal(raw, &lastReq)
+		if failStatus != 0 {
+			w.WriteHeader(failStatus)
+			_, _ = w.Write([]byte(failBody))
+			return
+		}
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": `{"ok":true}`}}},
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	llm, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "sk-probe-secret-key",
+		Model:   "gemini-2.5-flash",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM: %v", err)
+	}
+
+	// 1. Plain connectivity probe sends text "ping" without input_audio.
+	if err := llm.Probe(ctx, nil, ""); err != nil {
+		t.Fatalf("Probe(text): %v", err)
+	}
+	if len(lastReq.Messages) != 2 || lastReq.Messages[1].Content != "ping" || len(lastReq.Messages[1].Parts) != 0 {
+		t.Fatalf("unexpected text probe message: %+v", lastReq.Messages)
+	}
+
+	// 2. Multimodal probe with empty format defaults to "ogg" and attaches valid Ogg Opus bytes.
+	if err := llm.Probe(ctx, probeBytes, ""); err != nil {
+		t.Fatalf("Probe(ogg): %v", err)
+	}
+	if len(lastReq.Messages) != 2 || len(lastReq.Messages[1].Parts) != 2 {
+		t.Fatalf("unexpected multimodal probe message: %+v", lastReq.Messages)
+	}
+	audioPart := lastReq.Messages[1].Parts[1]
+	if audioPart.Type != "input_audio" || audioPart.InputAudio == nil || audioPart.InputAudio.Format != "ogg" {
+		t.Fatalf("unexpected probe input_audio part: %+v", audioPart)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(audioPart.InputAudio.Data)
+	if err != nil || !bytes.Equal(decoded, probeBytes) {
+		t.Fatalf("probe input_audio data mismatch (err=%v, len=%d)", err, len(decoded))
+	}
+
+	// 3. API error body redacts the configured API key.
+	failStatus = http.StatusUnauthorized
+	failBody = `{"error":"invalid api key sk-probe-secret-key"}`
+	err = llm.Probe(ctx, probeBytes, DefaultAudioGroundedFormat)
+	if err == nil || strings.Contains(err.Error(), "sk-probe-secret-key") || !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("expected redacted APIError from Probe, got: %v", err)
 	}
 }
 
@@ -1946,8 +2040,8 @@ func TestOpenAICompatLLMCorrectTranscriptAudioUnsupportedTemperatureRetry(t *tes
 	}
 	if _, err := llm.CorrectTranscript(ctx, CorrectTranscriptRequest{
 		Window:      []CorrectionLine{{Seq: 0, Speaker: "spk_0", Text: "测试"}},
-		AudioData:   []byte("ID3\x03\x00\x00\x00\x00\x00\x00\xff\xf3\x48\xc4payload"),
-		AudioFormat: "mp3",
+		AudioData:   SilentProbeOggOpusBytes(),
+		AudioFormat: DefaultAudioGroundedFormat,
 	}); err != nil {
 		t.Fatalf("CorrectTranscript retry: %v", err)
 	}

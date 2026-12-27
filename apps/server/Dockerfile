@@ -15,6 +15,10 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 
 FROM alpine:3.21
 
+# License boundary: heard invokes system ffmpeg solely as an external OS subprocess
+# (encoding exclusively with BSD-3-Clause libopus, zero libmp3lame usage) rather than
+# statically linking FFmpeg. The Go binary stays permissively licensed, while this full
+# container image includes Alpine's distro ffmpeg package (GPL-2.0-or-later AND LGPL-2.1-or-later).
 RUN apk add --no-cache ffmpeg ca-certificates tzdata \
     && addgroup -g 10001 -S heard \
     && adduser -u 10001 -S -G heard -H -s /sbin/nologin heard \
