@@ -789,7 +789,7 @@ func (s *Service) ListSpeakerEmbeddings(ctx context.Context, speakerID string) (
 	}
 
 	rows, err := s.store.Reader().QueryContext(ctx, `
-		SELECT e.id, COALESCE(e.speaker_id, ''), e.session_id, COALESCE(s.title, ''),
+		SELECT e.id, COALESCE(e.speaker_id, ''), COALESCE(e.session_id, ''), COALESCE(s.title, ''),
 		       e.speaker_label, e.source_type, e.model_id, e.speech_ms, e.quality_score,
 		       e.verified, e.sample_start_ms, e.sample_end_ms, e.created_at
 		FROM speaker_embeddings e
@@ -835,7 +835,7 @@ func (s *Service) DeleteVoiceprintEmbedding(ctx context.Context, embeddingID str
 			modelID      string
 		)
 		err := tx.QueryRowContext(ctx, `
-			SELECT session_id, speaker_label, model_id
+			SELECT COALESCE(session_id, ''), speaker_label, model_id
 			FROM speaker_embeddings
 			WHERE id = ?
 		`, embeddingID).Scan(&sessionID, &speakerLabel, &modelID)
@@ -847,6 +847,9 @@ func (s *Service) DeleteVoiceprintEmbedding(ctx context.Context, embeddingID str
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM speaker_embeddings WHERE id = ?`, embeddingID); err != nil {
 			return fmt.Errorf("delete voiceprint embedding %s: %w", embeddingID, err)
+		}
+		if strings.TrimSpace(sessionID) == "" {
+			return nil
 		}
 		return db.RecordVoiceprintRevocationTx(ctx, tx, sessionID, speakerLabel, modelID, nowStr)
 	}); err != nil {

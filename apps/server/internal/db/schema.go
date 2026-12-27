@@ -242,7 +242,7 @@ CREATE TABLE IF NOT EXISTS session_speakers (
 CREATE TABLE IF NOT EXISTS speaker_embeddings (
 	id TEXT PRIMARY KEY,
 	speaker_id TEXT REFERENCES speakers(id) ON DELETE SET NULL,
-	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+	session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
 	speaker_label TEXT NOT NULL,
 	source_type TEXT NOT NULL,
 	model_id TEXT NOT NULL,
@@ -462,6 +462,9 @@ func InitSchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if err := ensureSpeakerEmbeddingsColumns(ctx, conn); err != nil {
+		return err
+	}
+	if err := ensureSpeakerEmbeddingsSchema(ctx, conn); err != nil {
 		return err
 	}
 	if err := ensurePullSyncItemsSchema(ctx, conn); err != nil {
@@ -716,6 +719,53 @@ func ensureSpeakerEmbeddingsColumns(ctx context.Context, conn *sql.Conn) error {
 			ddl:  `ALTER TABLE speaker_embeddings ADD COLUMN sample_end_ms INTEGER NOT NULL DEFAULT 0`,
 		},
 	})
+}
+
+func ensureSpeakerEmbeddingsSchema(ctx context.Context, conn *sql.Conn) error {
+	var ddl string
+	if err := conn.QueryRowContext(ctx, `
+		SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'speaker_embeddings'
+	`).Scan(&ddl); err != nil {
+		return fmt.Errorf("inspect speaker_embeddings schema: %w", err)
+	}
+	if ddl == "" || (!strings.Contains(ddl, "session_id TEXT NOT NULL") && !strings.Contains(ddl, "REFERENCES sessions(id) ON DELETE CASCADE")) {
+		return nil
+	}
+	const migrateSQL = `
+CREATE TABLE speaker_embeddings_migrated (
+	id TEXT PRIMARY KEY,
+	speaker_id TEXT REFERENCES speakers(id) ON DELETE SET NULL,
+	session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+	speaker_label TEXT NOT NULL,
+	source_type TEXT NOT NULL,
+	model_id TEXT NOT NULL,
+	dim INTEGER NOT NULL,
+	vector_blob BLOB NOT NULL,
+	speech_ms INTEGER NOT NULL,
+	quality_score REAL NOT NULL,
+	verified INTEGER NOT NULL DEFAULT 0,
+	sample_start_ms INTEGER NOT NULL DEFAULT 0,
+	sample_end_ms INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	UNIQUE (session_id, speaker_label, model_id)
+);
+INSERT INTO speaker_embeddings_migrated (
+	id, speaker_id, session_id, speaker_label, source_type, model_id,
+	dim, vector_blob, speech_ms, quality_score, verified,
+	sample_start_ms, sample_end_ms, created_at
+)
+SELECT
+	id, speaker_id, session_id, speaker_label, source_type, model_id,
+	dim, vector_blob, speech_ms, quality_score, verified,
+	sample_start_ms, sample_end_ms, created_at
+FROM speaker_embeddings;
+DROP TABLE speaker_embeddings;
+ALTER TABLE speaker_embeddings_migrated RENAME TO speaker_embeddings;
+`
+	if _, err := conn.ExecContext(ctx, migrateSQL); err != nil {
+		return fmt.Errorf("migrate speaker_embeddings nullable session_id schema: %w", err)
+	}
+	return nil
 }
 
 func ensurePullSyncItemsSchema(ctx context.Context, conn *sql.Conn) error {
@@ -1047,7 +1097,7 @@ func migrateLegacyWeSpeakerModelID(ctx context.Context, conn *sql.Conn) error {
 		hasSpeaker   bool
 	}
 	rows, err := conn.QueryContext(ctx, `
-		SELECT id, session_id, speaker_label, verified, speaker_id IS NOT NULL
+		SELECT id, COALESCE(session_id, ''), speaker_label, verified, speaker_id IS NOT NULL
 		FROM speaker_embeddings
 		WHERE model_id IN (?, ?) AND dim = ?
 		ORDER BY verified DESC,
@@ -1083,6 +1133,16 @@ func migrateLegacyWeSpeakerModelID(ctx context.Context, conn *sql.Conn) error {
 	}
 
 	for _, r := range legacyRows {
+		// Detached verified samples (session_id IS NULL) cannot conflict on SQLite's
+		// UNIQUE(session_id, speaker_label, model_id), so normalize their model_id directly.
+		if r.sessionID == "" {
+			if _, err := conn.ExecContext(ctx, `
+				UPDATE speaker_embeddings SET model_id = ? WHERE id = ?
+			`, canonicalWeSpeakerModelID, r.id); err != nil {
+				return fmt.Errorf("normalize detached legacy WeSpeaker embedding %s: %w", r.id, err)
+			}
+			continue
+		}
 		var (
 			canonID         string
 			canonVerified   int

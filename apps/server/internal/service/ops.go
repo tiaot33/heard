@@ -606,20 +606,21 @@ func validateArchiveSubPath(storagePath string) (string, error) {
 }
 
 type JobItem struct {
-	JobID          string `json:"job_id"`
-	SessionID      string `json:"session_id"`
-	AssetID        string `json:"asset_id"`
-	RawRecordingID string `json:"raw_recording_id,omitempty"`
-	JobType        string `json:"job_type"`
-	Status         string `json:"status"`
-	Stage          string `json:"stage"`
-	FailedStage    string `json:"failed_stage,omitempty"`
-	Attempts       int    `json:"attempts"`
-	MaxAttempts    int    `json:"max_attempts"`
-	NextRetryAt    string `json:"next_retry_at,omitempty"`
-	LastError      string `json:"last_error,omitempty"`
-	CreatedAt      string `json:"created_at"`
-	UpdatedAt      string `json:"updated_at"`
+	JobID               string `json:"job_id"`
+	SessionID           string `json:"session_id"`
+	AssetID             string `json:"asset_id"`
+	RawRecordingID      string `json:"raw_recording_id,omitempty"`
+	JobType             string `json:"job_type"`
+	Status              string `json:"status"`
+	Stage               string `json:"stage"`
+	FailedStage         string `json:"failed_stage,omitempty"`
+	Attempts            int    `json:"attempts"`
+	MaxAttempts         int    `json:"max_attempts"`
+	NextRetryAt         string `json:"next_retry_at,omitempty"`
+	LastError           string `json:"last_error,omitempty"`
+	CreatedAt           string `json:"created_at"`
+	UpdatedAt           string `json:"updated_at"`
+	CancelledLeaseToken string `json:"-"`
 }
 
 type SessionJobStatus struct {
@@ -705,6 +706,8 @@ type RawRecordingItem struct {
 	EffectiveStatus      string `json:"effective_status"`
 	DoneEmpty            bool   `json:"done_empty,omitzero"`
 	EpisodeCount         int    `json:"episode_count"`
+	ArchiveExists        bool   `json:"archive_exists"`
+	AudioPruned          bool   `json:"audio_pruned,omitzero"`
 	LatestJobID          string `json:"latest_job_id,omitempty"`
 	LatestJobStatus      string `json:"latest_job_status,omitempty"`
 	LatestJobStage       string `json:"latest_job_stage,omitempty"`
@@ -715,8 +718,9 @@ type RawRecordingItem struct {
 }
 
 type ListRawRecordingsInput struct {
-	Status string
-	Limit  int
+	Status     string
+	Limit      int
+	ArchiveDir string
 }
 
 func (s *Service) ListRawRecordings(ctx context.Context, in ListRawRecordingsInput) ([]RawRecordingItem, error) {
@@ -727,12 +731,23 @@ func (s *Service) ListRawRecordings(ctx context.Context, in ListRawRecordingsInp
 		}
 		return nil, fmt.Errorf("list raw recordings: %w", err)
 	}
+	absArchive := ""
+	if resolvedArchive := s.effectiveArchiveDir(in.ArchiveDir); resolvedArchive != "" {
+		if abs, absErr := filepath.Abs(resolvedArchive); absErr == nil {
+			absArchive = abs
+		}
+	}
 	out := make([]RawRecordingItem, len(rows))
 	for i, r := range rows {
 		doneEmpty := r.Status == "done" && r.EpisodeCount == 0
 		effStatus := r.Status
 		if doneEmpty {
 			effStatus = "done_empty"
+		}
+		archiveExists := false
+		if !r.AudioPruned && absArchive != "" && strings.TrimSpace(r.StoragePath) != "" {
+			diskSize, exists, statErr := statConfinedArchiveFile(absArchive, r.StoragePath)
+			archiveExists = statErr == nil && exists && diskSize > 0
 		}
 		out[i] = RawRecordingItem{
 			RawRecordingID:       r.ID,
@@ -749,6 +764,8 @@ func (s *Service) ListRawRecordings(ctx context.Context, in ListRawRecordingsInp
 			EffectiveStatus:      effStatus,
 			DoneEmpty:            doneEmpty,
 			EpisodeCount:         r.EpisodeCount,
+			ArchiveExists:        archiveExists,
+			AudioPruned:          r.AudioPruned,
 			LatestJobID:          r.LatestJobID,
 			LatestJobStatus:      r.LatestJobStatus,
 			LatestJobStage:       r.LatestJobStage,
@@ -795,6 +812,144 @@ func (s *Service) RetryJob(ctx context.Context, jobID string) (JobItem, error) {
 		return JobItem{}, fmt.Errorf("retry job: %w", err)
 	}
 	return toJobItem(job), nil
+}
+
+func (s *Service) CancelJob(ctx context.Context, jobID, reason string) (JobItem, error) {
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return JobItem{}, validationErrorf("job_id is required")
+	}
+	job, prevLeaseToken, err := s.store.CancelJob(ctx, jobID, reason, s.now())
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return JobItem{}, fmt.Errorf("job %q: %w", jobID, ErrNotFound)
+		}
+		if errors.Is(err, db.ErrJobNotCancellable) {
+			return JobItem{}, fmt.Errorf("%s: %w", err.Error(), ErrConflict)
+		}
+		if valErr, ok := errors.AsType[*db.ValidationError](err); ok {
+			return JobItem{}, &ValidationError{Msg: valErr.Msg}
+		}
+		return JobItem{}, fmt.Errorf("cancel job: %w", err)
+	}
+	item := toJobItem(job)
+	item.CancelledLeaseToken = prevLeaseToken
+	return item, nil
+}
+
+type SkipSessionOutput struct {
+	SessionID       string                 `json:"session_id"`
+	SessionStatus   string                 `json:"session_status"`
+	CancelledJobIDs []string               `json:"cancelled_job_ids"`
+	CancelledLeases []db.CancelledJobLease `json:"-"`
+	Jobs            []JobItem              `json:"jobs"`
+}
+
+func (s *Service) SkipSession(ctx context.Context, sessionID, reason string) (SkipSessionOutput, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return SkipSessionOutput{}, validationErrorf("session_id is required")
+	}
+	res, err := s.store.SkipSession(ctx, sessionID, reason, s.now())
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return SkipSessionOutput{}, fmt.Errorf("session %q: %w", sessionID, ErrNotFound)
+		}
+		if errors.Is(err, db.ErrSessionNotSkippable) {
+			return SkipSessionOutput{}, fmt.Errorf("%s: %w", err.Error(), ErrConflict)
+		}
+		if valErr, ok := errors.AsType[*db.ValidationError](err); ok {
+			return SkipSessionOutput{}, &ValidationError{Msg: valErr.Msg}
+		}
+		return SkipSessionOutput{}, fmt.Errorf("skip session: %w", err)
+	}
+	jobs := make([]JobItem, len(res.Jobs))
+	for i, j := range res.Jobs {
+		jobs[i] = toJobItem(j)
+	}
+	cancelledIDs := res.CancelledJobIDs
+	if cancelledIDs == nil {
+		cancelledIDs = []string{}
+	}
+	return SkipSessionOutput{
+		SessionID:       res.SessionID,
+		SessionStatus:   res.SessionStatus,
+		CancelledJobIDs: cancelledIDs,
+		CancelledLeases: res.CancelledLeases,
+		Jobs:            jobs,
+	}, nil
+}
+
+type ResliceRawRecordingOutput struct {
+	RawRecordingID    string                 `json:"raw_recording_id"`
+	Status            string                 `json:"status"`
+	DeletedSessionIDs []string               `json:"deleted_session_ids"`
+	DeletedCount      int                    `json:"deleted_count"`
+	CancelledJobIDs   []string               `json:"cancelled_job_ids"`
+	CancelledLeases   []db.CancelledJobLease `json:"-"`
+	SliceJob          JobItem                `json:"slice_job"`
+}
+
+func (s *Service) ResliceRawRecording(ctx context.Context, rawRecordingID, archiveDir string) (ResliceRawRecordingOutput, error) {
+	rawRecordingID = strings.TrimSpace(rawRecordingID)
+	if rawRecordingID == "" {
+		return ResliceRawRecordingOutput{}, validationErrorf("raw_recording_id is required")
+	}
+
+	resolvedArchive := s.effectiveArchiveDir(archiveDir)
+	absArchive := ""
+	if resolvedArchive != "" {
+		abs, err := filepath.Abs(resolvedArchive)
+		if err != nil {
+			return ResliceRawRecordingOutput{}, fmt.Errorf("resolve archive directory: %w", err)
+		}
+		absArchive = abs
+	}
+
+	res, err := s.store.ResliceRawRecording(ctx, rawRecordingID, db.ResliceRawRecordingOptions{
+		EnqueueVoiceprintForUnfolded: s.voiceprintEnabled(),
+		Now:                          s.now(),
+		CheckArchive: func(raw db.RawRecording) error {
+			if absArchive == "" {
+				return fmt.Errorf("raw recording %q archive directory is not configured: %w", raw.ID, ErrGone)
+			}
+			diskSize, exists, statErr := statConfinedArchiveFile(absArchive, raw.StoragePath)
+			if statErr != nil || !exists || diskSize <= 0 {
+				return fmt.Errorf("raw recording %q archive file is missing or unavailable: %w", raw.ID, ErrGone)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ResliceRawRecordingOutput{}, fmt.Errorf("raw recording %q: %w", rawRecordingID, ErrNotFound)
+		}
+		if errors.Is(err, db.ErrRawArchiveUnavailable) || errors.Is(err, ErrGone) {
+			return ResliceRawRecordingOutput{}, fmt.Errorf("%s: %w", err.Error(), ErrGone)
+		}
+		if valErr, ok := errors.AsType[*db.ValidationError](err); ok {
+			return ResliceRawRecordingOutput{}, &ValidationError{Msg: valErr.Msg}
+		}
+		return ResliceRawRecordingOutput{}, fmt.Errorf("reslice raw recording: %w", err)
+	}
+
+	deletedIDs := res.DeletedSessionIDs
+	if deletedIDs == nil {
+		deletedIDs = []string{}
+	}
+	cancelledIDs := res.CancelledJobIDs
+	if cancelledIDs == nil {
+		cancelledIDs = []string{}
+	}
+	return ResliceRawRecordingOutput{
+		RawRecordingID:    res.RawRecordingID,
+		Status:            "queued",
+		DeletedSessionIDs: deletedIDs,
+		DeletedCount:      len(deletedIDs),
+		CancelledJobIDs:   cancelledIDs,
+		CancelledLeases:   res.CancelledLeases,
+		SliceJob:          toJobItem(res.SliceJob),
+	}, nil
 }
 
 type RetryAllFailedJobsOutput struct {

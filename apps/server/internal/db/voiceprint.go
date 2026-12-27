@@ -611,7 +611,7 @@ type queryContexter interface {
 func queryVerifiedEmbeddings(ctx context.Context, q queryContexter, modelID string) ([]SpeakerEmbedding, error) {
 	rows, err := q.QueryContext(ctx, `
 		SELECT e.id, e.speaker_id, spk.display_name, spk.is_self,
-		       e.session_id, e.speaker_label, e.source_type, e.model_id,
+		       COALESCE(e.session_id, ''), e.speaker_label, e.source_type, e.model_id,
 		       e.dim, e.vector_blob, e.speech_ms, e.quality_score,
 		       e.sample_start_ms, e.sample_end_ms, e.created_at
 		FROM speaker_embeddings e

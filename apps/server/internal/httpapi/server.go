@@ -139,6 +139,12 @@ func WithJobsWake(fn func()) HandlerOption {
 	}
 }
 
+func WithJobsCancel(fn func(leases ...db.CancelledJobLease)) HandlerOption {
+	return func(h *Handler) {
+		h.jobsCancelFn = fn
+	}
+}
+
 func WithPullSync(mgr *pullsync.Manager) HandlerOption {
 	return func(h *Handler) {
 		h.pullSync = mgr
@@ -173,6 +179,7 @@ type Handler struct {
 	capabilitiesFn        func() Capabilities
 	localInferProbeFn     func(context.Context)
 	jobsWakeFn            func()
+	jobsCancelFn          func(leases ...db.CancelledJobLease)
 	webArchiveDir         string
 	inboxDir              string
 	webHandler            *web.Handler
@@ -224,6 +231,7 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("GET /api/v1/search", h.requireAuth(h.handleSearchMemories))
 		h.mux.HandleFunc("PATCH /api/v1/sessions/{session_id}", h.requireAuth(h.handleUpdateSession))
 		h.mux.HandleFunc("POST /api/v1/sessions/{session_id}/rerun", h.requireAuth(h.handleRerunSessionStage))
+		h.mux.HandleFunc("POST /api/v1/sessions/{session_id}/skip", h.requireAuth(h.handleSkipSession))
 		h.mux.HandleFunc("PUT /api/v1/sessions/{session_id}/speakers/{speaker_label}", h.requireAuth(h.handleRenameSessionSpeaker))
 		h.mux.HandleFunc("DELETE /api/v1/sessions/{session_id}", h.requireAuth(h.handleDeleteSession))
 		h.mux.HandleFunc("GET /api/v1/speakers", h.requireAuth(h.handleListSpeakers))
@@ -237,7 +245,9 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("GET /api/v1/jobs", h.requireAuth(h.handleListJobs))
 		h.mux.HandleFunc("POST /api/v1/jobs/retry-failed", h.requireAuth(h.handleRetryAllFailedJobs))
 		h.mux.HandleFunc("POST /api/v1/jobs/{job_id}/retry", h.requireAuth(h.handleRetryJob))
+		h.mux.HandleFunc("POST /api/v1/jobs/{job_id}/cancel", h.requireAuth(h.handleCancelJob))
 		h.mux.HandleFunc("GET /api/v1/raw-recordings", h.requireAuth(h.handleListRawRecordings))
+		h.mux.HandleFunc("POST /api/v1/raw-recordings/{raw_recording_id}/reslice", h.requireAuth(h.handleResliceRawRecording))
 		h.mux.HandleFunc("GET /api/v1/ops/storage", h.requireAuth(h.handleGetStorageBreakdown))
 		h.mux.HandleFunc("POST /api/v1/ops/storage/prune", h.requireAuth(h.handlePruneStorage))
 		h.mux.HandleFunc("GET /api/v1/ops/backups", h.requireAuth(h.handleListBackups))
@@ -1424,6 +1434,49 @@ func (h *Handler) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, job)
 }
 
+func (h *Handler) handleCancelJob(w http.ResponseWriter, r *http.Request) {
+	reason, ok := decodeOptionalReasonBody(w, r)
+	if !ok {
+		return
+	}
+	jobID := r.PathValue("job_id")
+	job, err := h.appSvc.CancelJob(r.Context(), jobID, reason)
+	if err != nil {
+		h.writeServiceError(w, "cancel job", err)
+		return
+	}
+	if job.CancelledLeaseToken != "" && h.jobsCancelFn != nil {
+		h.jobsCancelFn(db.CancelledJobLease{
+			JobID:      job.JobID,
+			LeaseToken: job.CancelledLeaseToken,
+		})
+	}
+	if h.jobsWakeFn != nil {
+		h.jobsWakeFn()
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (h *Handler) handleSkipSession(w http.ResponseWriter, r *http.Request) {
+	reason, ok := decodeOptionalReasonBody(w, r)
+	if !ok {
+		return
+	}
+	sessionID := r.PathValue("session_id")
+	out, err := h.appSvc.SkipSession(r.Context(), sessionID, reason)
+	if err != nil {
+		h.writeServiceError(w, "skip session", err)
+		return
+	}
+	if len(out.CancelledLeases) > 0 && h.jobsCancelFn != nil {
+		h.jobsCancelFn(out.CancelledLeases...)
+	}
+	if h.jobsWakeFn != nil {
+		h.jobsWakeFn()
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (h *Handler) handleRetryAllFailedJobs(w http.ResponseWriter, r *http.Request) {
 	if !validateEmptyActionBody(w, r) {
 		return
@@ -1455,14 +1508,34 @@ func (h *Handler) handleListRawRecordings(w http.ResponseWriter, r *http.Request
 		limit = min(n, db.MaxJobsListLimit)
 	}
 	items, err := h.appSvc.ListRawRecordings(r.Context(), service.ListRawRecordingsInput{
-		Status: q.Get("status"),
-		Limit:  limit,
+		Status:     q.Get("status"),
+		Limit:      limit,
+		ArchiveDir: h.archiveDir(),
 	})
 	if err != nil {
 		h.writeServiceError(w, "list raw recordings", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"raw_recordings": items})
+}
+
+func (h *Handler) handleResliceRawRecording(w http.ResponseWriter, r *http.Request) {
+	if !validateEmptyActionBody(w, r) {
+		return
+	}
+	rawID := r.PathValue("raw_recording_id")
+	out, err := h.appSvc.ResliceRawRecording(r.Context(), rawID, h.archiveDir())
+	if err != nil {
+		h.writeServiceError(w, "reslice raw recording", err)
+		return
+	}
+	if len(out.CancelledLeases) > 0 && h.jobsCancelFn != nil {
+		h.jobsCancelFn(out.CancelledLeases...)
+	}
+	if h.jobsWakeFn != nil {
+		h.jobsWakeFn()
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 type InboxFailedItem struct {
@@ -1894,6 +1967,54 @@ func decodeHotwordsTermsBody(w http.ResponseWriter, r *http.Request) ([]string, 
 	return payload.Terms, true
 }
 
+func decodeOptionalReasonBody(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if r.Body == nil {
+		return "", true
+	}
+	if r.ContentLength > maxDraftActionBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+		return "", false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxDraftActionBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		if _, isMax := errors.AsType[*http.MaxBytesError](err); isMax {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+			return "", false
+		}
+		writeError(w, http.StatusBadRequest, "failed reading request body")
+		return "", false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", true
+	}
+	if trimmed[0] != '{' {
+		writeError(w, http.StatusBadRequest, "request body must be empty or a JSON object")
+		return "", false
+	}
+	var payload struct {
+		Reason jsontext.Value `json:"reason"`
+	}
+	if err := json.Unmarshal(trimmed, &payload, json.RejectUnknownMembers(true)); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return "", false
+	}
+	if len(payload.Reason) == 0 {
+		return "", true
+	}
+	if payload.Reason.Kind() != '"' {
+		writeError(w, http.StatusBadRequest, "reason must be a string")
+		return "", false
+	}
+	var reason string
+	if err := json.Unmarshal(payload.Reason, &reason); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid reason")
+		return "", false
+	}
+	return reason, true
+}
+
 func validateEmptyActionBody(w http.ResponseWriter, r *http.Request) bool {
 	if r.Body == nil {
 		return true
@@ -1939,6 +2060,10 @@ func (h *Handler) writeServiceError(w http.ResponseWriter, op string, err error)
 	}
 	if errors.Is(err, service.ErrConflict) {
 		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if errors.Is(err, service.ErrGone) {
+		writeError(w, http.StatusGone, err.Error())
 		return
 	}
 	h.logger.Error(op+" failed", "err", err)
