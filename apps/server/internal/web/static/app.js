@@ -271,6 +271,12 @@
     storageReqSeq: 0,
     backupsReqSeq: 0,
     pullSyncReqSeq: 0,
+    digestPeriod: "daily",
+    digestDate: "",
+    digestData: null,
+    digestLoading: false,
+    digestGenerating: false,
+    digestReqSeq: 0,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -1133,6 +1139,8 @@
     if (!state.token) return;
     if (state.activeTab === "stats") {
       await loadStats();
+    } else if (state.activeTab === "digests") {
+      await loadDigest();
     } else if (state.activeTab === "sessions") {
       if (state.searchMode && state.searchQuery) {
         await searchMemories(state.searchQuery);
@@ -7719,8 +7727,343 @@
     }
   }
 
+  function setDigestAlert(msg, kind = "error") {
+    const box = $("digest-alert");
+    if (!box) return;
+    if (!msg) {
+      box.classList.add("hidden");
+      box.textContent = "";
+      return;
+    }
+    box.className = `alert ${kind === "success" ? "alert-success" : kind === "warn" ? "alert-warn" : "alert-error"}`;
+    box.textContent = msg;
+  }
+
+  function ensureDigestDate() {
+    if (!state.digestDate) {
+      state.digestDate = formatLocalDateISO(new Date());
+    }
+    const inp = $("digest-date-input");
+    if (inp && inp.value !== state.digestDate) {
+      inp.value = state.digestDate;
+    }
+    return state.digestDate;
+  }
+
+  function updateDigestControlsUI() {
+    const isWeekly = state.digestPeriod === "weekly";
+    document.querySelectorAll("[data-digest-period]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.digestPeriod === state.digestPeriod);
+    });
+    const prevBtn = $("digest-prev-btn");
+    const todayBtn = $("digest-today-btn");
+    const nextBtn = $("digest-next-btn");
+    if (prevBtn) prevBtn.textContent = isWeekly ? "上一周" : "上一天";
+    if (todayBtn) todayBtn.textContent = isWeekly ? "本周" : "今天";
+    if (nextBtn) nextBtn.textContent = isWeekly ? "下一周" : "下一天";
+    ensureDigestDate();
+
+    const genBtn = $("digest-generate-btn");
+    if (genBtn) {
+      if (state.digestGenerating) {
+        genBtn.disabled = true;
+        genBtn.textContent = "生成中...";
+      } else {
+        const eligible = state.digestData ? Number(state.digestData.eligible_session_count || 0) : 0;
+        const cached = Boolean(state.digestData && state.digestData.cached);
+        genBtn.disabled = state.digestLoading || (state.digestData !== null && eligible === 0);
+        genBtn.textContent = cached ? "重新生成" : "生成简报";
+      }
+    }
+  }
+
+  function formatDigestRange(data) {
+    if (!data || !data.from || !data.to) return "";
+    if (data.period_type === "weekly") {
+      const startDate = String(data.date || "").slice(0, 10);
+      const endDate = startDate ? shiftLocalDateISO(startDate, 6) : "";
+      if (startDate && endDate) {
+        return `${startDate} ~ ${endDate}`;
+      }
+    }
+    return data.timezone ? `时区 ${data.timezone}` : "";
+  }
+
+  function buildDigestSessionMap(digest) {
+    const map = new Map();
+    if (!digest || !Array.isArray(digest.sessions)) return map;
+    for (const ref of digest.sessions) {
+      if (ref && ref.session_id) {
+        map.set(ref.session_id, ref);
+      }
+    }
+    return map;
+  }
+
+  function renderDigestSessionChips(sessionIds, sessionMap) {
+    if (!Array.isArray(sessionIds) || sessionIds.length === 0) return null;
+    const wrap = el("div", "digest-session-refs");
+    for (const sid of sessionIds) {
+      const ref = sessionMap.get(sid);
+      const label = ref ? `${ref.title || "(无标题)"}` : sid.slice(0, 8);
+      const btn = el("button", "digest-session-chip", label);
+      btn.type = "button";
+      btn.dataset.sessionId = sid;
+      if (ref && ref.started_at) {
+        btn.title = `${label} · ${formatDateTime(ref.started_at)}`;
+      }
+      btn.addEventListener("click", () => jumpToSession(sid));
+      wrap.appendChild(btn);
+    }
+    return wrap;
+  }
+
+  function renderDigestItemsList(containerId, items, emptyText, sessionMap) {
+    const ul = $(containerId);
+    if (!ul) return;
+    ul.replaceChildren();
+    if (!Array.isArray(items) || items.length === 0) {
+      ul.appendChild(el("li", "digest-item-empty muted", emptyText));
+      return;
+    }
+    for (const item of items) {
+      const li = el("li", "digest-item");
+      li.appendChild(el("div", "digest-item-text", item.text || ""));
+      const chips = renderDigestSessionChips(item.session_ids, sessionMap);
+      if (chips) li.appendChild(chips);
+      ul.appendChild(li);
+    }
+  }
+
+  function renderDigestSpeakers(speakers, sessionMap) {
+    const wrap = $("digest-speakers-list");
+    if (!wrap) return;
+    wrap.replaceChildren();
+    if (!Array.isArray(speakers) || speakers.length === 0) {
+      wrap.appendChild(el("div", "muted", "暂无参与人统计"));
+      return;
+    }
+    for (const sp of speakers) {
+      const row = el("div", "digest-speaker-row");
+      const head = el("div", "digest-speaker-head");
+      const nameWrap = el("div", "digest-speaker-name-wrap");
+      nameWrap.appendChild(el("span", "digest-speaker-name", sp.display_name || sp.speaker_label || "未知说话人"));
+      if (sp.is_self) {
+        nameWrap.appendChild(el("span", "badge badge-ok", "本人"));
+      }
+      head.appendChild(nameWrap);
+      const statsText = `${sp.session_count || 0} 场 · ${formatDuration(sp.talk_duration_ms || 0)}`;
+      head.appendChild(el("span", "muted", statsText));
+      row.appendChild(head);
+      const chips = renderDigestSessionChips(sp.session_ids, sessionMap);
+      if (chips) row.appendChild(chips);
+      wrap.appendChild(row);
+    }
+  }
+
+  function renderDigest() {
+    updateDigestControlsUI();
+    const data = state.digestData;
+    const periodLabel = $("digest-period-label");
+    const rangeLabel = $("digest-range-label");
+    const countBadge = $("digest-session-count");
+    const cacheBadge = $("digest-cache-badge");
+    const genAtEl = $("digest-generated-at");
+    const emptyCard = $("digest-empty-state");
+    const emptyText = $("digest-empty-text");
+    const contentWrap = $("digest-content");
+
+    if (!data) {
+      if (periodLabel) periodLabel.textContent = state.digestDate || "—";
+      if (rangeLabel) rangeLabel.textContent = "";
+      if (countBadge) countBadge.textContent = "加载中...";
+      if (cacheBadge) {
+        cacheBadge.className = "badge badge-muted";
+        cacheBadge.textContent = "—";
+      }
+      if (genAtEl) genAtEl.textContent = "";
+      if (emptyCard) emptyCard.classList.add("hidden");
+      if (contentWrap) contentWrap.classList.add("hidden");
+      return;
+    }
+
+    const prefix = data.period_type === "weekly" ? "周简报" : "日简报";
+    if (periodLabel) periodLabel.textContent = `${prefix} · ${data.period_key || data.date}`;
+    if (rangeLabel) rangeLabel.textContent = formatDigestRange(data);
+    const eligible = Number(data.eligible_session_count || 0);
+    if (countBadge) {
+      countBadge.className = eligible > 0 ? "badge badge-info" : "badge badge-muted";
+      countBadge.textContent = `${eligible} 场有效会话`;
+    }
+
+    if (cacheBadge) {
+      if (!data.cached) {
+        cacheBadge.className = "badge badge-muted";
+        cacheBadge.textContent = "尚未生成";
+      } else if (data.stale) {
+        cacheBadge.className = "badge badge-warn";
+        cacheBadge.textContent = "内容有更新，建议刷新";
+      } else {
+        cacheBadge.className = "badge badge-ok";
+        cacheBadge.textContent = "已缓存";
+      }
+    }
+
+    if (genAtEl) {
+      genAtEl.textContent = data.generated_at ? `生成于 ${formatDateTime(data.generated_at)}` : "";
+    }
+
+    if (!data.cached || !data.digest) {
+      if (contentWrap) contentWrap.classList.add("hidden");
+      if (emptyCard) emptyCard.classList.remove("hidden");
+      if (emptyText) {
+        if (eligible === 0) {
+          emptyText.textContent = data.empty_reason || "该时间范围内暂无已完成的本人参与会议、对话或语音备忘。";
+        } else {
+          emptyText.textContent = `该周期共有 ${eligible} 场已完成有效会话，点击右上角「生成简报」即可汇总结论、跟进项与高频参与人。`;
+        }
+      }
+      return;
+    }
+
+    if (emptyCard) emptyCard.classList.add("hidden");
+    if (contentWrap) contentWrap.classList.remove("hidden");
+
+    const digest = data.digest;
+    const sessionMap = buildDigestSessionMap(digest);
+    const overviewEl = $("digest-overview-text");
+    if (overviewEl) {
+      overviewEl.textContent = digest.overview || "（无总览）";
+    }
+    renderDigestItemsList("digest-conclusions-list", digest.main_conclusions, "本周期暂无提炼出的主线结论", sessionMap);
+    renderDigestItemsList("digest-followups-list", digest.follow_ups, "本周期暂无明确待跟进或口头承诺", sessionMap);
+    renderDigestItemsList("digest-voicenotes-list", digest.voice_notes, "本周期暂无语音备忘闪念", sessionMap);
+    renderDigestSpeakers(digest.top_speakers, sessionMap);
+  }
+
+  async function loadDigest() {
+    if (!state.token) return;
+    const date = ensureDigestDate();
+    const period = state.digestPeriod || "daily";
+    const seq = ++state.digestReqSeq;
+    state.digestLoading = true;
+    setDigestAlert("");
+    updateDigestControlsUI();
+    try {
+      const qs = new URLSearchParams({ period, date });
+      const data = await apiFetch(`/api/v1/digests?${qs.toString()}`);
+      if (seq !== state.digestReqSeq) return;
+      state.digestData = data;
+      renderDigest();
+    } catch (err) {
+      if (seq !== state.digestReqSeq) return;
+      setDigestAlert(`加载简报失败：${err.message || err}`);
+    } finally {
+      if (seq === state.digestReqSeq) {
+        state.digestLoading = false;
+        updateDigestControlsUI();
+      }
+    }
+  }
+
+  async function generateDigest(force = false) {
+    if (!state.token || state.digestGenerating) return;
+    const date = ensureDigestDate();
+    const period = state.digestPeriod || "daily";
+    state.digestGenerating = true;
+    setDigestAlert("");
+    updateDigestControlsUI();
+    try {
+      const data = await apiFetch("/api/v1/digests/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ period, date, force }),
+      });
+      state.digestData = data;
+      renderDigest();
+      if (data.cached && !data.from_cache) {
+        setDigestAlert("简报已生成并缓存。", "success");
+      } else if (data.cached && data.from_cache) {
+        setDigestAlert("当前缓存已是最新，直接复用已生成简报。", "success");
+      } else if (data.empty_reason) {
+        setDigestAlert(data.empty_reason, "warn");
+      }
+    } catch (err) {
+      setDigestAlert(`生成简报失败：${err.message || err}`);
+    } finally {
+      state.digestGenerating = false;
+      updateDigestControlsUI();
+    }
+  }
+
+  function bindDigestEvents() {
+    document.querySelectorAll("[data-digest-period]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextPeriod = btn.dataset.digestPeriod === "weekly" ? "weekly" : "daily";
+        if (state.digestPeriod === nextPeriod) return;
+        state.digestPeriod = nextPeriod;
+        state.digestData = null;
+        renderDigest();
+        loadDigest();
+      });
+    });
+
+    const dateInp = $("digest-date-input");
+    if (dateInp) {
+      dateInp.addEventListener("change", () => {
+        if (!dateInp.value) return;
+        state.digestDate = dateInp.value;
+        state.digestData = null;
+        renderDigest();
+        loadDigest();
+      });
+    }
+
+    const prevBtn = $("digest-prev-btn");
+    if (prevBtn) {
+      prevBtn.addEventListener("click", () => {
+        const delta = state.digestPeriod === "weekly" ? -7 : -1;
+        state.digestDate = shiftLocalDateISO(ensureDigestDate(), delta);
+        state.digestData = null;
+        renderDigest();
+        loadDigest();
+      });
+    }
+
+    const todayBtn = $("digest-today-btn");
+    if (todayBtn) {
+      todayBtn.addEventListener("click", () => {
+        state.digestDate = formatLocalDateISO(new Date());
+        state.digestData = null;
+        renderDigest();
+        loadDigest();
+      });
+    }
+
+    const nextBtn = $("digest-next-btn");
+    if (nextBtn) {
+      nextBtn.addEventListener("click", () => {
+        const delta = state.digestPeriod === "weekly" ? 7 : 1;
+        state.digestDate = shiftLocalDateISO(ensureDigestDate(), delta);
+        state.digestData = null;
+        renderDigest();
+        loadDigest();
+      });
+    }
+
+    const genBtn = $("digest-generate-btn");
+    if (genBtn) {
+      genBtn.addEventListener("click", () => {
+        const force = Boolean(state.digestData && state.digestData.cached);
+        generateDigest(force);
+      });
+    }
+  }
+
   function init() {
     bindEvents();
+    bindDigestEvents();
+    updateDigestControlsUI();
     updateTimelineControlsUI();
     updateFoldControls();
     const sessionSaved = sessionStorage.getItem(TOKEN_STORAGE_KEY);

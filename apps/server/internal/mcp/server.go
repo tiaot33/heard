@@ -155,6 +155,34 @@ const proposeEditInputSchemaJSON = `{
   ]
 }`
 
+const relistenAudioExcerptInputSchemaJSON = `{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["session_id", "start_ms", "end_ms", "question"],
+  "properties": {
+    "session_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target session ID"
+    },
+    "start_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Start offset in milliseconds relative to session start (>= 0)"
+    },
+    "end_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "End offset in milliseconds relative to session start (> start_ms; max span 60000 ms)"
+    },
+    "question": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Specific question or ambiguous phrase to verify against the original audio"
+    }
+  }
+}`
+
 func NewServer(svc *service.Service) *sdkmcp.Server {
 	return newServer(svc, slog.Default())
 }
@@ -248,6 +276,16 @@ func newServer(svc *service.Service, logger *slog.Logger) *sdkmcp.Server {
 		return nil, out, sanitizeToolError(logger, "manage_hotwords", err)
 	})
 
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "relisten_audio_excerpt",
+		Description: "On-demand read-only multimodal relistening of an archived Ogg Opus audio excerpt (hard cap 60000 ms / 60s) with +/-3 surrounding transcript sentences to verify unclear speech, numbers, names, or exact wording. Use sparingly only when transcript text is ambiguous or the user asks to verify original wording; returns structured audio_pruned error if the archived audio has been pruned or is missing on disk, and never mutates transcripts.",
+		InputSchema: json.RawMessage(relistenAudioExcerptInputSchemaJSON),
+		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.RelistenAudioExcerptInput) (*sdkmcp.CallToolResult, service.RelistenAudioExcerptOutput, error) {
+		out, err := svc.RelistenAudioExcerpt(ctx, in)
+		return nil, out, sanitizeToolError(logger, "relisten_audio_excerpt", err)
+	})
+
 	return srv
 }
 
@@ -276,6 +314,27 @@ func sanitizeToolError(logger *slog.Logger, tool string, err error) error {
 			logger.Warn("sanitized mcp validation error", "tool", tool, "err", err)
 		}
 		return errors.New("invalid request parameters")
+	}
+	if codedErr, ok := errors.AsType[*service.CodedError](err); ok {
+		code := strings.TrimSpace(codedErr.Code)
+		msg := strings.TrimSpace(codedErr.Message)
+		if msg == "" || containsInternalDetails(msg) {
+			if logger != nil {
+				logger.Warn("sanitized mcp coded error", "tool", tool, "code", code, "err", err)
+			}
+			msg = code
+		}
+		encoded, mErr := json.Marshal(struct {
+			ErrorCode string `json:"error_code"`
+			Message   string `json:"message"`
+		}{
+			ErrorCode: code,
+			Message:   msg,
+		})
+		if mErr == nil {
+			return errors.New(string(encoded))
+		}
+		return errors.New(code + ": " + msg)
 	}
 	if errors.Is(err, service.ErrNotFound) {
 		msg := strings.TrimSpace(strings.TrimSuffix(err.Error(), ": "+service.ErrNotFound.Error()))

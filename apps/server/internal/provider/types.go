@@ -315,6 +315,81 @@ type TranscriptCorrector interface {
 	CorrectTranscript(ctx context.Context, req CorrectTranscriptRequest) (CorrectTranscriptResult, error)
 }
 
+type DigestSessionInput struct {
+	SessionID      string   `json:"session_id"`
+	Title          string   `json:"title"`
+	Kind           string   `json:"kind"`
+	StartedAt      string   `json:"started_at"`
+	DurationMs     int64    `json:"duration_ms"`
+	SourceType     string   `json:"source_type,omitempty"`
+	SourceApp      string   `json:"source_app,omitempty"`
+	Summary        string   `json:"summary"`
+	KeyConclusions []string `json:"key_conclusions,omitempty"`
+	Speakers       []string `json:"speakers,omitempty"`
+	Tags           []string `json:"tags,omitempty"`
+}
+
+type DigestRequest struct {
+	PeriodType string
+	PeriodKey  string
+	From       string
+	To         string
+	Timezone   string
+	Sessions   []DigestSessionInput
+}
+
+type DigestItem struct {
+	Text       string   `json:"text"`
+	SessionIDs []string `json:"session_ids"`
+}
+
+type DigestResult struct {
+	Overview        string        `json:"overview"`
+	MainConclusions []DigestItem  `json:"main_conclusions"`
+	FollowUps       []DigestItem  `json:"follow_ups"`
+	VoiceNotes      []DigestItem  `json:"voice_notes"`
+	Usage           UsageMetadata `json:"-"`
+}
+
+type DigestProvider interface {
+	GenerateDigest(ctx context.Context, req DigestRequest) (DigestResult, error)
+}
+
+type RelistenContextLine struct {
+	Seq     int    `json:"seq"`
+	Speaker string `json:"speaker"`
+	StartMs int64  `json:"start_ms"`
+	EndMs   int64  `json:"end_ms"`
+	Text    string `json:"text"`
+}
+
+type RelistenRequest struct {
+	SessionTitle  string
+	SourceType    string
+	SourceApp     string
+	StartedAt     string
+	StartMs       int64
+	EndMs         int64
+	Question      string
+	ContextBefore []RelistenContextLine
+	ExcerptLines  []RelistenContextLine
+	ContextAfter  []RelistenContextLine
+	AudioData     []byte
+	AudioFormat   string
+}
+
+type RelistenResult struct {
+	ExcerptTranscript string        `json:"excerpt_transcript"`
+	Answer            string        `json:"answer"`
+	Confidence        string        `json:"confidence"`
+	Notes             string        `json:"notes,omitempty"`
+	Usage             UsageMetadata `json:"-"`
+}
+
+type AudioRelistener interface {
+	RelistenAudio(ctx context.Context, req RelistenRequest) (RelistenResult, error)
+}
+
 type APIError struct {
 	Provider   string
 	StatusCode int

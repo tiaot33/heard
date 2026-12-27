@@ -4,19 +4,15 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"math"
-	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/tiaot33/heard/apps/server/internal/audioclip"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 )
 
@@ -46,58 +42,11 @@ func permanentErrorf(format string, args ...any) error {
 }
 
 func ResolveArchivedAudioPath(dataDir, storagePath string) (string, error) {
-	if strings.TrimSpace(dataDir) == "" {
-		return "", permanentErrorf("data directory is empty")
-	}
-	if strings.TrimSpace(storagePath) == "" {
-		return "", permanentErrorf("audio storage_path is empty")
-	}
-	if strings.ContainsRune(storagePath, '\x00') || strings.Contains(storagePath, "\\") {
-		return "", permanentErrorf("invalid audio storage_path %q", storagePath)
-	}
-	if strings.HasPrefix(storagePath, "/") || filepath.IsAbs(storagePath) {
-		return "", permanentErrorf("audio storage_path must be relative: %q", storagePath)
-	}
-	if slices.Contains(strings.Split(storagePath, "/"), "..") {
-		return "", permanentErrorf("audio storage_path must not contain '..': %q", storagePath)
-	}
-
-	cleanRel := path.Clean(storagePath)
-	subRel, ok := strings.CutPrefix(cleanRel, "archive/")
-	if !ok || subRel == "" || subRel == "." || subRel == ".." || strings.HasPrefix(subRel, "../") {
-		return "", permanentErrorf("audio storage_path must reside under archive/: %q", storagePath)
-	}
-
-	absDataDir, err := filepath.Abs(dataDir)
+	resolved, err := audioclip.ResolveArchivedAudioPath(dataDir, storagePath)
 	if err != nil {
-		return "", permanentErrorf("resolve data_dir: %w", err)
+		return "", &PermanentError{Err: err}
 	}
-	absArchiveDir := filepath.Join(absDataDir, "archive")
-
-	root, err := os.OpenRoot(absArchiveDir)
-	if err != nil {
-		return "", permanentErrorf("open archive root: %w", err)
-	}
-	defer root.Close()
-
-	info, err := root.Lstat(subRel)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", permanentErrorf("archived audio not found at %q", cleanRel)
-		}
-		return "", permanentErrorf("stat archived audio %q: %w", cleanRel, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return "", permanentErrorf("archived audio %q must not be a symlink", cleanRel)
-	}
-	if !info.Mode().IsRegular() {
-		return "", permanentErrorf("archived audio %q is not a regular file", cleanRel)
-	}
-	if info.Size() <= 0 {
-		return "", permanentErrorf("archived audio %q is empty", cleanRel)
-	}
-
-	return filepath.Join(absArchiveDir, filepath.FromSlash(subRel)), nil
+	return resolved, nil
 }
 
 func SplitDualTrackOpus(ctx context.Context, ffmpegBin, inputPath, outDir string) (DualTrackSplitResult, error) {
@@ -159,26 +108,7 @@ func splitDualTrackOpus(ctx context.Context, ffmpegBin, inputPath, outDir string
 }
 
 func verifyOggOpusFile(p string) error {
-	info, err := os.Stat(p)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Size() <= minValidOggOpusBytes {
-		return fmt.Errorf("file size %d too small", info.Size())
-	}
-	f, err := os.Open(p)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	var magic [4]byte
-	if _, err := io.ReadFull(f, magic[:]); err != nil {
-		return err
-	}
-	if string(magic[:]) != "OggS" {
-		return fmt.Errorf("unexpected container magic %q", string(magic[:]))
-	}
-	return nil
+	return audioclip.VerifyOggOpusFile(p)
 }
 
 type volumeDetectStderrWriter struct {
@@ -242,10 +172,7 @@ func (w *volumeDetectStderrWriter) parseLine(line string) {
 }
 
 func formatFFmpegSeconds(ms int64) string {
-	if ms < 0 {
-		ms = 0
-	}
-	return strconv.FormatFloat(float64(ms)/1000.0, 'f', 3, 64)
+	return audioclip.FormatFFmpegSeconds(ms)
 }
 
 func runFFmpeg(ctx context.Context, ffmpegBin string, args []string, op string) error {
@@ -263,64 +190,19 @@ func runFFmpeg(ctx context.Context, ffmpegBin string, args []string, op string) 
 	return nil
 }
 
-const hybridAccurateSeekTailMs int64 = 5_000
-
 func buildHybridSeekInputArgs(inputPath string, sourceOffsetMs, sourceEndMs int64) []string {
-	if sourceOffsetMs < 0 {
-		sourceOffsetMs = 0
-	}
-
-	args := []string{
-		"-hide_banner",
-		"-loglevel", "error",
-		"-nostdin",
-		"-y",
-	}
-	if sourceOffsetMs > hybridAccurateSeekTailMs {
-		args = append(args,
-			"-ss", formatFFmpegSeconds(sourceOffsetMs-hybridAccurateSeekTailMs),
-			"-i", inputPath,
-			"-vn",
-			"-ss", formatFFmpegSeconds(hybridAccurateSeekTailMs),
-		)
-	} else {
-		args = append(args, "-i", inputPath, "-vn")
-		if sourceOffsetMs > 0 {
-			args = append(args, "-ss", formatFFmpegSeconds(sourceOffsetMs))
-		}
-	}
-	if sourceEndMs > sourceOffsetMs {
-		args = append(args, "-t", formatFFmpegSeconds(sourceEndMs-sourceOffsetMs))
-	}
-	return args
+	return audioclip.BuildHybridSeekInputArgs(inputPath, sourceOffsetMs, sourceEndMs)
 }
 
 func buildExtractSpeechClipArgs(inputPath, outPath string, sourceOffsetMs, sourceEndMs int64) []string {
-	return append(buildHybridSeekInputArgs(inputPath, sourceOffsetMs, sourceEndMs),
-		"-ac", "1",
-		"-ar", asrOpusSampleRate,
-		"-c:a", "libopus",
-		"-b:a", asrOpusBitrate,
-		"-vbr", "on",
-		"-application", "audio",
-		outPath,
-	)
+	return audioclip.BuildExtractSpeechClipArgs(inputPath, outPath, sourceOffsetMs, sourceEndMs)
 }
 
 // ExtractSpeechClipOpus slices a contiguous interval [sourceOffsetMs, sourceEndMs)
 // using hybrid exact -ss seeking (never atrim+concat silence splicing) and encodes it
 // as 24kHz mono Ogg Opus (BSD-3-Clause libopus) with OggS header verification.
 func ExtractSpeechClipOpus(ctx context.Context, ffmpegBin, inputPath, outPath string, sourceOffsetMs, sourceEndMs int64) error {
-	ffmpegBin = cmp.Or(strings.TrimSpace(ffmpegBin), "ffmpeg")
-	args := buildExtractSpeechClipArgs(inputPath, outPath, sourceOffsetMs, sourceEndMs)
-	if err := runFFmpeg(ctx, ffmpegBin, args, "ffmpeg extract speech clip"); err != nil {
-		return err
-	}
-
-	if err := verifyOggOpusFile(outPath); err != nil {
-		return fmt.Errorf("ffmpeg produced invalid speech clip %s: %w", filepath.Base(outPath), err)
-	}
-	return nil
+	return audioclip.ExtractSpeechClipOpus(ctx, ffmpegBin, inputPath, outPath, sourceOffsetMs, sourceEndMs)
 }
 
 type limitedBuffer struct {

@@ -418,10 +418,18 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		TopK:          voiceprint.DefaultTopK,
 	}
 
+	initialDigestLLM, initialRelistenLLM, err := buildServiceLLMs(effCfg)
+	if err != nil {
+		return fmt.Errorf("init service LLM providers: %w", err)
+	}
+
 	appSvc, err := service.New(
 		store,
 		emb,
 		service.WithLocation(loc),
+		service.WithDataDir(effCfg.DataDir),
+		service.WithFFmpegBin(effCfg.FFmpegBin),
+		service.WithLLM(initialDigestLLM, initialRelistenLLM),
 		service.WithStorageOps(service.StorageOpsConfig{
 			ArchiveDir:      effCfg.ArchiveDir(),
 			BackupDir:       effCfg.BackupDir(),
@@ -474,11 +482,14 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		rp.ReplaceEmbedding = true
 		rp.Voiceprint = &nextWorkerVP
 
+		nextDigestLLM, nextRelistenLLM := extractServiceLLMs(rp)
+
 		return func() {
 			localInferMonitor.Reconfigure(monURL, monConfigured)
 			currentVP.Store(&nextVP)
 			appSvc.UpdateVoiceprint(nextSvcVP)
 			appSvc.UpdateEmbedder(nextEmb)
+			appSvc.UpdateLLM(nextDigestLLM, nextRelistenLLM)
 			pipelineWorker.SwapRuntime(rp)
 			if monURL != "" {
 				go func() {
@@ -823,6 +834,50 @@ func buildPipelineVADConfig(cfg config.Config, resolvedONNX config.ResolvedONNX)
 		NearfieldNoiseWindow:     cfg.VADNearfieldNoiseWindow,
 		SourceOverrides:          overrides,
 	}
+}
+
+func buildServiceLLMs(cfg config.Config) (provider.DigestProvider, provider.AudioRelistener, error) {
+	var (
+		llmClient *provider.OpenAICompatLLM
+		llmCfg    provider.OpenAICompatLLMConfig
+		digestLLM provider.DigestProvider
+		err       error
+	)
+	if cfg.LLMEnabled() {
+		llmCfg = buildLLMProviderConfig(cfg)
+		llmClient, err = provider.NewOpenAICompatLLM(llmCfg)
+		if err != nil {
+			return nil, nil, err
+		}
+		digestLLM = llmClient
+	}
+	var relistenLLM provider.AudioRelistener
+	if cfg.CorrectionActive() && cfg.CorrectionAudioGrounded {
+		corrCfg := buildCorrectionProviderConfig(cfg)
+		if llmClient != nil && sameLLMProviderConfig(llmCfg, corrCfg) {
+			relistenLLM = llmClient
+		} else {
+			relistenLLM, err = provider.NewOpenAICompatLLM(corrCfg)
+			if err != nil {
+				return nil, nil, fmt.Errorf("init relisten multimodal LLM: %w", err)
+			}
+		}
+	}
+	return digestLLM, relistenLLM, nil
+}
+
+func extractServiceLLMs(rp pipeline.RuntimeProviders) (provider.DigestProvider, provider.AudioRelistener) {
+	var digestLLM provider.DigestProvider
+	if d, ok := rp.LLM.(provider.DigestProvider); ok {
+		digestLLM = d
+	}
+	var relistenLLM provider.AudioRelistener
+	if rp.CorrectionAudioGrounded {
+		if r, ok := rp.Corrector.(provider.AudioRelistener); ok {
+			relistenLLM = r
+		}
+	}
+	return digestLLM, relistenLLM
 }
 
 func buildRuntimeProviders(

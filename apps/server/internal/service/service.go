@@ -9,6 +9,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -63,11 +64,40 @@ func validationErrorf(format string, args ...any) error {
 	return &ValidationError{Msg: fmt.Sprintf(format, args...)}
 }
 
+// CodedError represents a structured, user-facing domain error with a stable
+// machine-readable code (e.g. "audio_pruned", "budget_exceeded",
+// "relisten_unconfigured", "llm_unconfigured") and optional HTTP status hint.
+type CodedError struct {
+	Code    string
+	Message string
+	Status  int
+	Err     error
+}
+
+func (e *CodedError) Error() string {
+	if strings.TrimSpace(e.Message) != "" {
+		if strings.TrimSpace(e.Code) != "" {
+			return e.Code + ": " + e.Message
+		}
+		return e.Message
+	}
+	return e.Code
+}
+
+func (e *CodedError) Unwrap() error {
+	return e.Err
+}
+
 type Service struct {
 	store           *db.Store
 	searcher        *search.Searcher
 	vpMu            sync.RWMutex
 	vp              VoiceprintConfig
+	llmMu           sync.RWMutex
+	digestLLM       provider.DigestProvider
+	relistenLLM     provider.AudioRelistener
+	dataDir         string
+	ffmpegBin       string
 	storageCfg      StorageOpsConfig
 	backupMu        sync.Mutex
 	defaultLoc      *time.Location
@@ -81,6 +111,79 @@ func (s *Service) UpdateEmbedder(embedder provider.EmbeddingProvider) {
 		return
 	}
 	s.searcher.SetEmbedder(embedder)
+}
+
+// UpdateLLM atomically replaces the on-demand digest and multimodal relisten LLM
+// providers after a runtime config hot-swap.
+func (s *Service) UpdateLLM(digestLLM provider.DigestProvider, relistenLLM provider.AudioRelistener) {
+	if s == nil {
+		return
+	}
+	s.llmMu.Lock()
+	s.digestLLM = digestLLM
+	s.relistenLLM = relistenLLM
+	s.llmMu.Unlock()
+}
+
+func WithLLM(digestLLM provider.DigestProvider, relistenLLM provider.AudioRelistener) Option {
+	return func(s *Service) {
+		s.digestLLM = digestLLM
+		s.relistenLLM = relistenLLM
+	}
+}
+
+func WithDataDir(dataDir string) Option {
+	return func(s *Service) {
+		s.dataDir = strings.TrimSpace(dataDir)
+	}
+}
+
+func WithFFmpegBin(bin string) Option {
+	return func(s *Service) {
+		s.ffmpegBin = strings.TrimSpace(bin)
+	}
+}
+
+func (s *Service) currentDigestLLM() provider.DigestProvider {
+	if s == nil {
+		return nil
+	}
+	s.llmMu.RLock()
+	defer s.llmMu.RUnlock()
+	return s.digestLLM
+}
+
+func (s *Service) currentRelistenLLM() provider.AudioRelistener {
+	if s == nil {
+		return nil
+	}
+	s.llmMu.RLock()
+	defer s.llmMu.RUnlock()
+	return s.relistenLLM
+}
+
+func (s *Service) resolveDataDir() string {
+	if s == nil {
+		return ""
+	}
+	if d := strings.TrimSpace(s.dataDir); d != "" {
+		return d
+	}
+	if arch := strings.TrimSpace(s.storageCfg.ArchiveDir); arch != "" {
+		clean := filepath.Clean(arch)
+		if filepath.Base(clean) == "archive" {
+			return filepath.Dir(clean)
+		}
+		return clean
+	}
+	return ""
+}
+
+func (s *Service) resolveFFmpegBin() string {
+	if s == nil {
+		return "ffmpeg"
+	}
+	return cmp.Or(strings.TrimSpace(s.ffmpegBin), "ffmpeg")
 }
 
 func WithRuntimeStatus(fn func() PipelineRuntimeStatus) Option {

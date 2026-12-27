@@ -47,6 +47,9 @@
       <button class="tab active" role="tab" aria-selected="true" data-tab="stats" type="button">
         统计看板
       </button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="digests" type="button">
+        记忆简报
+      </button>
       <button class="tab" role="tab" aria-selected="false" data-tab="sessions" type="button">
         会话与时间线
       </button>
@@ -139,6 +142,72 @@
           <div class="card">
             <h3>高频标签</h3>
             <div id="stats-top-tags" class="tag-cloud"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="panel-digests" class="panel hidden" data-panel="digests">
+        <div class="panel-header">
+          <h2>记忆简报</h2>
+          <div class="toolbar digest-toolbar">
+            <div class="segmented" role="group" aria-label="简报周期">
+              <button class="seg-btn active" data-digest-period="daily" type="button">按日</button>
+              <button class="seg-btn" data-digest-period="weekly" type="button">按周</button>
+            </div>
+            <div class="digest-date-nav">
+              <button id="digest-prev-btn" class="btn btn-ghost btn-sm" type="button">上一天</button>
+              <input id="digest-date-input" class="input input-date" type="date" aria-label="选择简报日期">
+              <button id="digest-today-btn" class="btn btn-ghost btn-sm" type="button">今天</button>
+              <button id="digest-next-btn" class="btn btn-ghost btn-sm" type="button">下一天</button>
+            </div>
+            <button id="digest-generate-btn" class="btn btn-primary" type="button">生成简报</button>
+          </div>
+        </div>
+
+        <div id="digest-meta-bar" class="card digest-meta-bar">
+          <div class="digest-meta-left">
+            <span id="digest-period-label" class="digest-period-label">—</span>
+            <span id="digest-range-label" class="muted"></span>
+          </div>
+          <div class="digest-meta-right">
+            <span id="digest-session-count" class="badge badge-muted">0 场有效会话</span>
+            <span id="digest-cache-badge" class="badge badge-muted">尚未生成</span>
+            <span id="digest-generated-at" class="muted"></span>
+          </div>
+        </div>
+
+        <div id="digest-alert" class="alert hidden" role="alert"></div>
+
+        <div id="digest-empty-state" class="card digest-empty hidden">
+          <p id="digest-empty-text" class="muted"></p>
+        </div>
+
+        <div id="digest-content" class="digest-content hidden">
+          <div class="card digest-overview-card">
+            <h3>本周期总览</h3>
+            <p id="digest-overview-text" class="digest-overview-text"></p>
+          </div>
+
+          <div class="grid-2 digest-grid">
+            <div class="card">
+              <h3>主线结论</h3>
+              <ul id="digest-conclusions-list" class="digest-item-list"></ul>
+            </div>
+            <div class="card">
+              <h3>待跟进与口头承诺</h3>
+              <ul id="digest-followups-list" class="digest-item-list"></ul>
+            </div>
+          </div>
+
+          <div class="grid-2 digest-grid">
+            <div class="card">
+              <h3>语音闪念汇总</h3>
+              <ul id="digest-voicenotes-list" class="digest-item-list"></ul>
+            </div>
+            <div class="card">
+              <h3>高频参与人分布</h3>
+              <div id="digest-speakers-list" class="digest-speakers-list"></div>
+            </div>
           </div>
         </div>
       </section>

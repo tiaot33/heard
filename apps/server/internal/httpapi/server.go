@@ -263,6 +263,8 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("GET /api/v1/ops/usage/budget", h.requireAuth(h.handleGetUsageBudget))
 		h.mux.HandleFunc("PUT /api/v1/ops/usage/budget", h.requireAuth(h.handlePutUsageBudget))
 		h.mux.HandleFunc("POST /api/v1/ops/usage/budget/resume", h.requireAuth(h.handleResumeUsageBudget))
+		h.mux.HandleFunc("GET /api/v1/digests", h.requireAuth(h.handleGetDigest))
+		h.mux.HandleFunc("POST /api/v1/digests/generate", h.requireAuth(h.handleGenerateDigest))
 	}
 	if h.pullSync != nil {
 		h.mux.HandleFunc("GET /api/v1/pullsync/status", h.requireAuth(h.handlePullSyncStatus))
@@ -2076,6 +2078,18 @@ func validateEmptyActionBody(w http.ResponseWriter, r *http.Request) bool {
 func (h *Handler) writeServiceError(w http.ResponseWriter, op string, err error) {
 	if valErr, ok := errors.AsType[*service.ValidationError](err); ok {
 		writeError(w, http.StatusBadRequest, valErr.Error())
+		return
+	}
+	if codedErr, ok := errors.AsType[*service.CodedError](err); ok {
+		status := codedErr.Status
+		if status <= 0 {
+			status = http.StatusBadRequest
+		}
+		msg := cmp.Or(strings.TrimSpace(codedErr.Message), codedErr.Error())
+		writeJSON(w, status, map[string]string{
+			"error": msg,
+			"code":  codedErr.Code,
+		})
 		return
 	}
 	if errors.Is(err, service.ErrNotFound) {

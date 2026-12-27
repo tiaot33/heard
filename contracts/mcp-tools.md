@@ -1,6 +1,6 @@
 # MCP 工具契约（`heard`）
 
-以下 **9 个**记忆、通讯录、流水线诊断、统计、草稿与热词工具由 `apps/server`（Go）统一通过 **Streamable HTTP MCP** 暴露：
+以下 **10 个**记忆、通讯录、流水线诊断、统计、原声复听、草稿与热词工具由 `apps/server`（Go）统一通过 **Streamable HTTP MCP** 暴露：
 
 * **接入端点**：`POST /mcp`（单一 `auth_token` Bearer 鉴权，由纯服务进程 `heard` 提供）
 * **职责边界**：
@@ -23,6 +23,7 @@
 | `get_voice_stats` | 是 | 读取结构化统计看板数据（仅统计已完成 `status = 'done'` 会话，默认排除 `media_or_noise` 与折叠重复副本） | `period` (`day`/`week`/`month`/`custom`), `timezone?` (IANA 如 `Asia/Shanghai` 或 `±HH:MM`，默认服务端时区；`day`/`week`/`month` 按该时区自然日/ISO 自然周/自然月切分边界), `from?`, `to?`, `include_noise?` (默认 `false`), `include_duplicates?` (默认 `false`) | `period`、`from`、`to`、总时长、场次、`by_kind`、`hidden_noise_count`、`hidden_duplicate_count`、各渠道/软件占比、本人与远端发言时长/占比、总轮次、高频标签 |
 | `propose_edit` | 否 | 建议修改会话标题、摘要、分类、标签或补全说话人真名（**绝不篡改原始逐字稿**） | `session_id`, `edit_type` (`rename_speaker`/`update_title`/`update_summary`/`update_kind`/`update_tags`), `payload`（严格类型化 JSON Schema）, `reason` | `draft_id`, `diff_preview`, `status: "pending_review"` |
 | `manage_hotwords` | 否 | 查看或原子增删个人 ASR 热词表 | `add?`（字符串数组）, `delete?`（字符串数组） | `added`, `deleted`, `total`, `hotwords`（`term`, `created_at`） |
+| `relisten_audio_excerpt` | 是 | **按需原声复听**：从归档原声精确裁出 ≤ 60 秒 **Ogg Opus** 片段，连同前后各 3 句逐字稿送入多模态音频模型核实含糊原话、数字或专有名词（严格只读，绝不修改数据库逐字稿） | `session_id`（必填）, `start_ms`（必填，整数 `>= 0`）, `end_ms`（必填，整数 `> start_ms` 且 `end_ms - start_ms <= 60000`）, `question`（必填，具体待核实疑问） | `session_id`, `start_ms`, `end_ms`, `start_at`, `end_at`, `audio_duration_ms`, `excerpt_transcript`（精准复听文本）, `answer`（针对 `question` 的回答）, `confidence`（`high`/`medium`/`low`）, `notes`（置信度与差异说明）, `model` |
 
 ### 会话类型（`kind`）、单日时间轴、自然周期统计、噪声折叠与重复副本折叠约定
 
@@ -50,3 +51,13 @@
 
 * `add` 与 `delete` 均省略或为空数组时，仅只读返回当前热词表，不修改数据（`added: 0`、`deleted: 0`）。
 * 传入 `add` 或 `delete` 时，服务端对词条去除首尾空白并去重，在单次调用内按**先删后增**原子生效，并返回本次实际变更数 `added`、`deleted`、热词总数 `total` 与最新 `hotwords`（每项含 `term`、`created_at`）。
+
+### `relisten_audio_excerpt` 硬护栏与按需调用约定
+
+* **严格只读与最小化调用**：仅当 `get_transcript_page` 中某段文字明显含糊（如 `[Hard Speech]`、疑似同音错词、关键数字/金额/专有名词存疑）或用户明确要求核实原声原话时调用，禁止批量遍历整场会议或滥用。工具本身**绝不修改**数据库中的原始逐字稿或会话字段；如复听后确需修正摘要、标题或人名，仍按规范调用 `propose_edit` 生成待审草稿。
+* **60 秒硬上限与坐标校验**：单次裁片时长硬上限 `60000 ms`（60 秒）；`start_ms < 0`、`end_ms <= start_ms`、`end_ms - start_ms > 60000` 或区间完全超出该会话可用音频范围时直接返回参数校验错误。
+* **Ogg Opus 音频通道**：服务端复用混合精准 `-ss` 的 `libopus` **Ogg Opus** 裁片（支持 `source_offset_ms` 长录音切段与跨 chunk 拼接），并自动清理临时文件，经多模态 `input_audio`（`format: "ogg"`）通道发送给已配置的多模态模型。
+* **结构化错误码（绝不返回裸 500）**：
+  * `audio_pruned`：该会话归档原声已被清理删盘或磁盘文件已缺失（原始逐字稿不受影响）。
+  * `relisten_unconfigured`：服务端尚未配置支持多模态音频输入的模型（需在「方案配置」中开启音频精校 / 多模态模型）。
+  * `budget_exceeded`：已触发每日云端预算软上限熔断（用量自动计入 `usage_events`，`stage = "relisten"`）。
