@@ -542,8 +542,8 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 	if pipelineWorker != nil {
 		handlerOpts = append(handlerOpts,
 			httpapi.WithJobsWake(pipelineWorker.Wake),
-			httpapi.WithJobsCancel(func(jobIDs ...string) {
-				pipelineWorker.CancelJobs(jobIDs...)
+			httpapi.WithJobsCancel(func(leases ...db.CancelledJobLease) {
+				pipelineWorker.CancelJobLeases(leases...)
 			}),
 		)
 	}

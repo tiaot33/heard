@@ -1680,6 +1680,10 @@
     }
     state.pendingSkipSessionId = detail.session_id;
     state.pendingSkipSessionTitle = detail.title || detail.session_id;
+    const confirmBtn = $("detail-skip-confirm-btn");
+    const cancelBtn = $("detail-skip-cancel-btn");
+    if (confirmBtn) confirmBtn.disabled = false;
+    if (cancelBtn) cancelBtn.disabled = false;
     const textEl = $("detail-skip-confirm-text");
     if (textEl) {
       textEl.textContent =
@@ -1703,6 +1707,7 @@
       if (box) box.classList.add("hidden");
       return;
     }
+    const seq = ++state.sessionMutSeq;
     const confirmBtn = $("detail-skip-confirm-btn");
     const cancelBtn = $("detail-skip-cancel-btn");
     if (confirmBtn) confirmBtn.disabled = true;
@@ -1715,21 +1720,32 @@
         body: "{}",
       });
       if (!state.token) return;
-      state.pendingSkipSessionId = "";
-      state.pendingSkipSessionTitle = "";
-      const box = $("detail-skip-confirm");
-      if (box) box.classList.add("hidden");
-      await Promise.all([
-        selectSession(targetId),
-        runSessionQuery(),
-      ]);
+      if (state.pendingSkipSessionId === targetId) {
+        state.pendingSkipSessionId = "";
+        state.pendingSkipSessionTitle = "";
+        const box = $("detail-skip-confirm");
+        if (box) box.classList.add("hidden");
+      }
+      const stillOnTarget = seq === state.sessionMutSeq && state.selectedSessionId === targetId;
+      if (stillOnTarget) {
+        await Promise.all([
+          selectSession(targetId),
+          runSessionQuery(),
+        ]);
+        if (!state.token || state.selectedSessionId !== targetId) return;
+      } else {
+        await runSessionQuery();
+        if (!state.token) return;
+      }
       showAlert("已跳过并终止该场任务，后续可随时点击「重试任务」恢复。", "success");
     } catch (err) {
-      if (!state.token) return;
+      if (seq !== state.sessionMutSeq || !state.token || state.selectedSessionId !== targetId) return;
       showAlert(`跳过/终止任务失败：${err.message}`);
     } finally {
-      if (confirmBtn) confirmBtn.disabled = false;
-      if (cancelBtn) cancelBtn.disabled = false;
+      if (seq === state.sessionMutSeq || state.pendingSkipSessionId === "") {
+        if (confirmBtn) confirmBtn.disabled = false;
+        if (cancelBtn) cancelBtn.disabled = false;
+      }
     }
   }
 
@@ -3870,17 +3886,21 @@
           for (const emb of embs) {
             const row = el("div", "embedding-row");
             const info = el("div", "");
-            const sessBtn = el("button", "link-btn", emb.session_title || emb.session_id);
-            sessBtn.type = "button";
-            sessBtn.addEventListener("click", () => jumpToSession(emb.session_id));
-            info.appendChild(sessBtn);
+            if (emb.session_id) {
+              const sessBtn = el("button", "link-btn", emb.session_title || emb.session_id);
+              sessBtn.type = "button";
+              sessBtn.addEventListener("click", () => jumpToSession(emb.session_id));
+              info.appendChild(sessBtn);
+            } else {
+              info.appendChild(el("span", "muted", "历史已重切会话（保留声纹样本）"));
+            }
             info.appendChild(el("div", "muted", `${emb.speaker_label} · ${SOURCE_TYPE_LABELS[emb.source_type] || emb.source_type} · 模型 ${emb.model_id} · ${(Number(emb.speech_ms || 0) / 1000).toFixed(1)}s · 质量 ${Number(emb.quality_score || 0).toFixed(2)}`));
             row.appendChild(info);
 
             const rowActions = el("div", "toolbar");
             const embStartMs = Number(emb.sample_start_ms || 0);
             const embEndMs = Number(emb.sample_end_ms || 0);
-            if (embEndMs > embStartMs) {
+            if (emb.session_id && embEndMs > embStartMs) {
               const playBtn = el("button", "btn btn-ghost btn-sm", "▶ 试听");
               playBtn.type = "button";
               playBtn.addEventListener("click", () => playInlineSamplePreview(row, emb.session_id, embStartMs, embEndMs));

@@ -834,7 +834,7 @@ func TestSkipSessionCancelJobAndResliceRawRecordingAPI(t *testing.T) {
 	}
 
 	var (
-		cancelledCalls []string
+		cancelledCalls []db.CancelledJobLease
 		wakeCalls      int
 	)
 	const token = "ops-105-token"
@@ -845,7 +845,7 @@ func TestSkipSessionCancelJobAndResliceRawRecordingAPI(t *testing.T) {
 		logger,
 		WithService(appSvc),
 		WithWebUI(archiveDir),
-		WithJobsCancel(func(ids ...string) { cancelledCalls = append(cancelledCalls, ids...) }),
+		WithJobsCancel(func(leases ...db.CancelledJobLease) { cancelledCalls = append(cancelledCalls, leases...) }),
 		WithJobsWake(func() { wakeCalls++ }),
 	)
 	ts := httptest.NewServer(handler)
@@ -899,9 +899,11 @@ func TestSkipSessionCancelJobAndResliceRawRecordingAPI(t *testing.T) {
 		t.Fatalf("seed assets: %v", err)
 	}
 	if _, err := store.Writer().ExecContext(ctx, `
-		INSERT INTO speaker_embeddings (id, speaker_id, session_id, speaker_label, source_type, model_id, dim, vector_blob, speech_ms, quality_score, verified, created_at)
-		VALUES ('emb-bob-d2', 'spk-bob', 's-day2-ep1', 'spk_0', 'offline_bean', 'wespeaker-v1', 2, X'0000803F00000000', 5000, 0.9, 1, ?)
-	`, t2); err != nil {
+		INSERT INTO speaker_embeddings (id, speaker_id, session_id, speaker_label, source_type, model_id, dim, vector_blob, speech_ms, quality_score, verified, sample_start_ms, sample_end_ms, created_at)
+		VALUES
+			('emb-bob-d1', 'spk-bob', 's-day1-ep1', 'spk_0', 'offline_bean', 'wespeaker-v1', 2, X'0000803F00000000', 5000, 0.92, 1, 1000, 6000, ?),
+			('emb-bob-d2', 'spk-bob', 's-day2-ep1', 'spk_0', 'offline_bean', 'wespeaker-v1', 2, X'0000803F00000000', 5000, 0.90, 1, 1000, 6000, ?)
+	`, t1, t2); err != nil {
 		t.Fatalf("seed speaker embedding: %v", err)
 	}
 	if _, err := store.Writer().ExecContext(ctx, `
@@ -979,19 +981,31 @@ func TestSkipSessionCancelJobAndResliceRawRecordingAPI(t *testing.T) {
 	if cancelledJob.Status != "failed" || cancelledJob.Stage != "skipped" || cancelledJob.LastError != "manual skip" {
 		t.Fatalf("unexpected cancelled job response: %+v", cancelledJob)
 	}
-	if len(cancelledCalls) != 1 || cancelledCalls[0] != "job-cj" || wakeCalls == 0 {
-		t.Fatalf("expected cancel+wake hooks called for job-cj, got cancelled=%v wake=%d", cancelledCalls, wakeCalls)
+	if strings.Contains(string(body), "lease_token") || strings.Contains(string(body), "CancelledLease") {
+		t.Fatalf("cancel response leaked internal lease fields: %s", body)
+	}
+	// Cancelling a queued job has no active lease so jobsCancelFn must NOT be called (only wake).
+	if len(cancelledCalls) != 0 || wakeCalls == 0 {
+		t.Fatalf("expected 0 cancel lease calls for queued job-cj + wake, got cancelled=%+v wake=%d", cancelledCalls, wakeCalls)
 	}
 	// Retrying the cancelled job succeeds and returns queued.
 	code, body = doJSON(http.MethodPost, "/api/v1/jobs/job-cj/retry", `{}`)
 	if code != http.StatusOK {
 		t.Fatalf("POST retry cancelled job = %d, body=%s", code, body)
 	}
-	// Now skip via POST /api/v1/sessions/{id}/skip.
+	// Simulate job-cj being actively processed with a lease token, then skip via POST /api/v1/sessions/{id}/skip.
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE jobs SET status = 'processing', lease_until = '2026-12-20T00:00:00Z', lease_token = 'tok-cj-live' WHERE id = 'job-cj'
+	`); err != nil {
+		t.Fatalf("mark job-cj processing: %v", err)
+	}
 	cancelledCalls = nil
 	code, body = doJSON(http.MethodPost, "/api/v1/sessions/s-cancel-job/skip", `{}`)
 	if code != http.StatusOK {
 		t.Fatalf("POST skip session = %d, body=%s", code, body)
+	}
+	if strings.Contains(string(body), "tok-cj-live") {
+		t.Fatalf("skip response leaked internal lease token: %s", body)
 	}
 	var skipOut service.SkipSessionOutput
 	if err := json.Unmarshal(body, &skipOut); err != nil {
@@ -1000,8 +1014,8 @@ func TestSkipSessionCancelJobAndResliceRawRecordingAPI(t *testing.T) {
 	if skipOut.SessionStatus != "failed" || len(skipOut.CancelledJobIDs) != 1 || skipOut.CancelledJobIDs[0] != "job-cj" {
 		t.Fatalf("unexpected skip output: %+v", skipOut)
 	}
-	if len(cancelledCalls) != 1 || cancelledCalls[0] != "job-cj" {
-		t.Fatalf("expected cancel callback for skipped session job-cj, got %v", cancelledCalls)
+	if len(cancelledCalls) != 1 || cancelledCalls[0] != (db.CancelledJobLease{JobID: "job-cj", LeaseToken: "tok-cj-live"}) {
+		t.Fatalf("expected lease-scoped cancel callback for job-cj/tok-cj-live, got %+v", cancelledCalls)
 	}
 
 	// 3. POST /api/v1/raw-recordings/{id}/reslice rejects missing archive with 410 Gone and preserves s-day2-ep1.
@@ -1013,13 +1027,17 @@ func TestSkipSessionCancelJobAndResliceRawRecordingAPI(t *testing.T) {
 		t.Fatalf("s-day2-ep1 must be preserved when archive is missing: %v", err)
 	}
 
-	// 4. POST /api/v1/raw-recordings/raw-present/reslice succeeds, deletes s-day1-ep1, cancels job-d1-active,
-	// preserves archive file on disk, preserves s-day2-ep1, spk-bob, and emb-bob-d2.
+	// 4. POST /api/v1/raw-recordings/raw-present/reslice succeeds, deletes s-day1-ep1, cancels job-d1-active
+	// with exact lease token, preserves archive file on disk, preserves s-day2-ep1, spk-bob, AND both
+	// emb-bob-d1 (detached verified embedding from resliced session!) and emb-bob-d2.
 	cancelledCalls = nil
 	wakeBefore := wakeCalls
 	code, body = doJSON(http.MethodPost, "/api/v1/raw-recordings/raw-present/reslice", `{}`)
 	if code != http.StatusOK {
 		t.Fatalf("reslice raw-present status = %d, want 200; body=%s", code, body)
+	}
+	if strings.Contains(string(body), "tok-d1") {
+		t.Fatalf("reslice response leaked internal lease token: %s", body)
 	}
 	var resliceOut service.ResliceRawRecordingOutput
 	if err := json.Unmarshal(body, &resliceOut); err != nil {
@@ -1028,8 +1046,8 @@ func TestSkipSessionCancelJobAndResliceRawRecordingAPI(t *testing.T) {
 	if resliceOut.Status != "queued" || resliceOut.DeletedCount != 1 || resliceOut.SliceJob.JobType != "slice" || resliceOut.SliceJob.Status != "queued" {
 		t.Fatalf("unexpected reslice output: %+v", resliceOut)
 	}
-	if len(cancelledCalls) != 1 || cancelledCalls[0] != "job-d1-active" || wakeCalls <= wakeBefore {
-		t.Fatalf("expected cancel+wake on reslice, got cancelled=%v wake=%d->%d", cancelledCalls, wakeBefore, wakeCalls)
+	if len(cancelledCalls) != 1 || cancelledCalls[0] != (db.CancelledJobLease{JobID: "job-d1-active", LeaseToken: "tok-d1"}) || wakeCalls <= wakeBefore {
+		t.Fatalf("expected lease-scoped cancel+wake on reslice, got cancelled=%+v wake=%d->%d", cancelledCalls, wakeBefore, wakeCalls)
 	}
 	if _, err := os.Stat(rawPresentFile); err != nil {
 		t.Fatalf("reslice must NEVER delete archive file on disk: %v", err)
@@ -1040,10 +1058,37 @@ func TestSkipSessionCancelJobAndResliceRawRecordingAPI(t *testing.T) {
 	if _, err := store.GetSession(ctx, "s-day2-ep1"); err != nil {
 		t.Fatalf("s-day2-ep1 must remain intact: %v", err)
 	}
+
+	// 5. Detached verified embedding from resliced session remains listable via API and cleanly deletable without FK error.
+	code, embListBody := doJSON(http.MethodGet, "/api/v1/speakers/spk-bob/embeddings", "")
+	if code != http.StatusOK {
+		t.Fatalf("GET spk-bob embeddings = %d, body=%s", code, embListBody)
+	}
+	var embList struct {
+		Embeddings []service.SpeakerEmbeddingItem `json:"embeddings"`
+	}
+	if err := json.Unmarshal(embListBody, &embList); err != nil {
+		t.Fatalf("unmarshal speaker embeddings: %v", err)
+	}
+	if len(embList.Embeddings) != 2 {
+		t.Fatalf("expected 2 verified embeddings for spk-bob (detached emb-bob-d1 + intact emb-bob-d2), got %+v", embList.Embeddings)
+	}
+	foundDetached := false
+	for _, e := range embList.Embeddings {
+		if e.ID == "emb-bob-d1" && e.SessionID == "" && e.Verified {
+			foundDetached = true
+		}
+	}
+	if !foundDetached {
+		t.Fatalf("expected detached verified emb-bob-d1 with empty session_id, got %+v", embList.Embeddings)
+	}
+	if code, delBody := doJSON(http.MethodDelete, "/api/v1/voiceprint/embeddings/emb-bob-d1", `{}`); code != http.StatusOK {
+		t.Fatalf("DELETE detached embedding emb-bob-d1 = %d, want 200; body=%s", code, delBody)
+	}
 	var spkCnt, embCnt int
 	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM speakers WHERE id = 'spk-bob'`).Scan(&spkCnt)
 	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM speaker_embeddings WHERE id = 'emb-bob-d2' AND verified = 1`).Scan(&embCnt)
 	if spkCnt != 1 || embCnt != 1 {
-		t.Fatalf("speakers/voiceprint corrupted after reslice: spk=%d emb=%d", spkCnt, embCnt)
+		t.Fatalf("speakers/voiceprint corrupted after reslice + detached delete: spk=%d emb=%d", spkCnt, embCnt)
 	}
 }

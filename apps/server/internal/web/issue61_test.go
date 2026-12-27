@@ -198,3 +198,194 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
 		t.Fatalf("unexpected VM output: %s", string(out))
 	}
 }
+
+func TestIssue105DelayedSkipResponseDoesNotOverwriteSwitchedSessionNodeVM(t *testing.T) {
+	jsRaw, err := fs.ReadFile(staticEmbedFS, "static/app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+
+	script := `
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+function makeClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add: (...cs) => cs.forEach((c) => set.add(c)),
+    remove: (...cs) => cs.forEach((c) => set.delete(c)),
+    toggle: (c, force) => {
+      if (force === undefined) {
+        if (set.has(c)) { set.delete(c); return false; }
+        set.add(c); return true;
+      }
+      if (force) set.add(c); else set.delete(c);
+      return Boolean(force);
+    },
+    contains: (c) => set.has(c),
+  };
+}
+
+function makeEl(id = "") {
+  const el = {
+    id,
+    value: "",
+    checked: false,
+    disabled: false,
+    textContent: "",
+    className: "",
+    dataset: {},
+    children: [],
+    listeners: {},
+    style: {},
+    classList: makeClassList(),
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] || ""; },
+    removeAttribute(k) { delete this[k]; },
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    appendChild(child) { this.children.push(child); return child; },
+    replaceChildren(...nodes) { this.children = nodes; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    pause() {},
+    load() {},
+    reset() {},
+    focus() {},
+    isConnected: true,
+  };
+  return el;
+}
+
+const byId = new Map();
+const getEl = (id) => {
+  if (!byId.has(id)) byId.set(id, makeEl(id));
+  return byId.get(id);
+};
+getEl("detail-skip-confirm").classList.add("hidden");
+
+function makeStorage() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+  };
+}
+
+const sessionStorage = makeStorage();
+const localStorage = makeStorage();
+sessionStorage.setItem("heard_bearer_token", "tok-105");
+
+let resolveSkipA = null;
+const detailFetchCounts = { "s-a": 0, "s-b": 0 };
+const sessionsData = [
+  { session_id: "s-a", title: "Session A", status: "processing", started_at: "2026-12-18T10:00:00Z", duration_ms: 60000, source_type: "offline_bean" },
+  { session_id: "s-b", title: "Session B", status: "done", started_at: "2026-12-18T11:00:00Z", duration_ms: 60000, source_type: "offline_bean" },
+];
+
+const fetch = async (url, opts = {}) => {
+  const jsonResp = (obj) => ({ ok: true, status: 200, text: async () => JSON.stringify(obj) });
+  if (url === "/api/v1/sessions/s-a/skip") {
+    return await new Promise((resolve) => {
+      resolveSkipA = () => resolve(jsonResp({ session_id: "s-a", session_status: "failed", cancelled_job_ids: ["j-a"] }));
+    });
+  }
+  if (url === "/api/v1/sessions/s-a") {
+    detailFetchCounts["s-a"] += 1;
+    return jsonResp({ session_id: "s-a", title: "Session A", status: "processing", started_at: "2026-12-18T10:00:00Z", duration_ms: 60000, audio_assets: [], job: { job_id: "j-a", status: "processing", stage: "transcribing" } });
+  }
+  if (url === "/api/v1/sessions/s-b") {
+    detailFetchCounts["s-b"] += 1;
+    return jsonResp({ session_id: "s-b", title: "Session B", status: "done", started_at: "2026-12-18T11:00:00Z", duration_ms: 60000, audio_assets: [], summary: "B summary" });
+  }
+  if (url.startsWith("/api/v1/sessions/s-a/transcript") || url.startsWith("/api/v1/sessions/s-b/transcript")) {
+    return jsonResp({ entries: [], page: 1, total_pages: 0 });
+  }
+  if (url.startsWith("/api/v1/sessions?")) return jsonResp({ sessions: sessionsData, has_more: false });
+  if (url.startsWith("/api/v1/stats")) return jsonResp({ total_duration_ms: 1000, session_count: 2 });
+  if (url === "/api/v1/web/audio-session") return jsonResp({ ok: true, session_id: "as-1", expires_in_seconds: 3600 });
+  if (url === "/api/v1/capabilities") return jsonResp({ asr_configured: true });
+  if (url.startsWith("/api/v1/drafts/count")) return jsonResp({ count: 0 });
+  if (url.startsWith("/api/v1/speakers")) return jsonResp({ speakers: [] });
+  return jsonResp({});
+};
+
+const document = {
+  readyState: "complete",
+  visibilityState: "visible",
+  getElementById: getEl,
+  createElement: (tag) => makeEl(tag),
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+};
+
+const ctx = {
+  document, sessionStorage, localStorage, fetch, Headers, URLSearchParams,
+  setTimeout, clearTimeout, Intl, Date, Math, Number, String, Array, Object,
+  JSON, Promise, Set, Map, RegExp, Error, encodeURIComponent, console,
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+
+function findSessionBtn(title) {
+  return getEl("sessions-list").children.find((c) => c.className && c.className.includes("session-item") &&
+    c.children.some((h) => h.children && h.children.some((t) => t.textContent === title)));
+}
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 40));
+  // Load sessions via filter form submit.
+  await getEl("sessions-filter-form").listeners.submit[0]({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Click Session A, open skip confirm, click confirm (stays in-flight).
+  const btnA = findSessionBtn("Session A");
+  assert.ok(btnA, "Session A button not found");
+  await btnA.listeners.click[0]();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(getEl("detail-title").textContent, "Session A");
+
+  const skipBtn = getEl("detail-job-banner").children.find((c) => c.id === "detail-skip-btn");
+  assert.ok(skipBtn, "detail-skip-btn not found");
+  skipBtn.listeners.click[0]();
+  const skipPromise = getEl("detail-skip-confirm-btn").listeners.click[0]();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(resolveSkipA, "skip A request should be in flight");
+
+  // While Skip A is still in flight, user switches to Session B.
+  const btnB = findSessionBtn("Session B");
+  assert.ok(btnB, "Session B button not found");
+  await btnB.listeners.click[0]();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(getEl("detail-title").textContent, "Session B");
+
+  const fetchABefore = detailFetchCounts["s-a"];
+  // Now Skip A resolves late.
+  resolveSkipA();
+  await skipPromise;
+  await new Promise((r) => setTimeout(r, 30));
+
+  // UI MUST remain on Session B and MUST NOT re-fetch/re-select Session A!
+  assert.equal(getEl("detail-title").textContent, "Session B", "delayed skip A overwrote Session B");
+  assert.equal(detailFetchCounts["s-a"], fetchABefore, "delayed skip A must not re-select Session A");
+  console.log("ISSUE105_DELAYED_SKIP_VM_OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	appJSPath := filepath.Join(t.TempDir(), "app.js")
+	if err := os.WriteFile(appJSPath, jsRaw, 0o600); err != nil {
+		t.Fatalf("write temp app.js: %v", err)
+	}
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", script, appJSPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Issue #105 delayed skip Web VM test failed: %v\noutput:\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "ISSUE105_DELAYED_SKIP_VM_OK") {
+		t.Fatalf("unexpected VM output: %s", string(out))
+	}
+}

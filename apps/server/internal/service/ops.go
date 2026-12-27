@@ -606,20 +606,21 @@ func validateArchiveSubPath(storagePath string) (string, error) {
 }
 
 type JobItem struct {
-	JobID          string `json:"job_id"`
-	SessionID      string `json:"session_id"`
-	AssetID        string `json:"asset_id"`
-	RawRecordingID string `json:"raw_recording_id,omitempty"`
-	JobType        string `json:"job_type"`
-	Status         string `json:"status"`
-	Stage          string `json:"stage"`
-	FailedStage    string `json:"failed_stage,omitempty"`
-	Attempts       int    `json:"attempts"`
-	MaxAttempts    int    `json:"max_attempts"`
-	NextRetryAt    string `json:"next_retry_at,omitempty"`
-	LastError      string `json:"last_error,omitempty"`
-	CreatedAt      string `json:"created_at"`
-	UpdatedAt      string `json:"updated_at"`
+	JobID               string `json:"job_id"`
+	SessionID           string `json:"session_id"`
+	AssetID             string `json:"asset_id"`
+	RawRecordingID      string `json:"raw_recording_id,omitempty"`
+	JobType             string `json:"job_type"`
+	Status              string `json:"status"`
+	Stage               string `json:"stage"`
+	FailedStage         string `json:"failed_stage,omitempty"`
+	Attempts            int    `json:"attempts"`
+	MaxAttempts         int    `json:"max_attempts"`
+	NextRetryAt         string `json:"next_retry_at,omitempty"`
+	LastError           string `json:"last_error,omitempty"`
+	CreatedAt           string `json:"created_at"`
+	UpdatedAt           string `json:"updated_at"`
+	CancelledLeaseToken string `json:"-"`
 }
 
 type SessionJobStatus struct {
@@ -818,7 +819,7 @@ func (s *Service) CancelJob(ctx context.Context, jobID, reason string) (JobItem,
 	if jobID == "" {
 		return JobItem{}, validationErrorf("job_id is required")
 	}
-	job, err := s.store.CancelJob(ctx, jobID, reason, s.now())
+	job, prevLeaseToken, err := s.store.CancelJob(ctx, jobID, reason, s.now())
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return JobItem{}, fmt.Errorf("job %q: %w", jobID, ErrNotFound)
@@ -831,14 +832,17 @@ func (s *Service) CancelJob(ctx context.Context, jobID, reason string) (JobItem,
 		}
 		return JobItem{}, fmt.Errorf("cancel job: %w", err)
 	}
-	return toJobItem(job), nil
+	item := toJobItem(job)
+	item.CancelledLeaseToken = prevLeaseToken
+	return item, nil
 }
 
 type SkipSessionOutput struct {
-	SessionID       string    `json:"session_id"`
-	SessionStatus   string    `json:"session_status"`
-	CancelledJobIDs []string  `json:"cancelled_job_ids"`
-	Jobs            []JobItem `json:"jobs"`
+	SessionID       string                 `json:"session_id"`
+	SessionStatus   string                 `json:"session_status"`
+	CancelledJobIDs []string               `json:"cancelled_job_ids"`
+	CancelledLeases []db.CancelledJobLease `json:"-"`
+	Jobs            []JobItem              `json:"jobs"`
 }
 
 func (s *Service) SkipSession(ctx context.Context, sessionID, reason string) (SkipSessionOutput, error) {
@@ -871,17 +875,19 @@ func (s *Service) SkipSession(ctx context.Context, sessionID, reason string) (Sk
 		SessionID:       res.SessionID,
 		SessionStatus:   res.SessionStatus,
 		CancelledJobIDs: cancelledIDs,
+		CancelledLeases: res.CancelledLeases,
 		Jobs:            jobs,
 	}, nil
 }
 
 type ResliceRawRecordingOutput struct {
-	RawRecordingID    string   `json:"raw_recording_id"`
-	Status            string   `json:"status"`
-	DeletedSessionIDs []string `json:"deleted_session_ids"`
-	DeletedCount      int      `json:"deleted_count"`
-	CancelledJobIDs   []string `json:"cancelled_job_ids"`
-	SliceJob          JobItem  `json:"slice_job"`
+	RawRecordingID    string                 `json:"raw_recording_id"`
+	Status            string                 `json:"status"`
+	DeletedSessionIDs []string               `json:"deleted_session_ids"`
+	DeletedCount      int                    `json:"deleted_count"`
+	CancelledJobIDs   []string               `json:"cancelled_job_ids"`
+	CancelledLeases   []db.CancelledJobLease `json:"-"`
+	SliceJob          JobItem                `json:"slice_job"`
 }
 
 func (s *Service) ResliceRawRecording(ctx context.Context, rawRecordingID, archiveDir string) (ResliceRawRecordingOutput, error) {
@@ -941,6 +947,7 @@ func (s *Service) ResliceRawRecording(ctx context.Context, rawRecordingID, archi
 		DeletedSessionIDs: deletedIDs,
 		DeletedCount:      len(deletedIDs),
 		CancelledJobIDs:   cancelledIDs,
+		CancelledLeases:   res.CancelledLeases,
 		SliceJob:          toJobItem(res.SliceJob),
 	}, nil
 }

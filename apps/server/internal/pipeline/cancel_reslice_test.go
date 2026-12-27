@@ -103,17 +103,17 @@ func TestWorkerCancelProcessingJobImmediateAbortAndNextJobClaimed(t *testing.T) 
 		t.Fatalf("timed out waiting for job 1 to start processing")
 	}
 
-	// Cancel Job 1 in DB and trigger immediate in-process cancellation.
+	// Cancel Job 1 in DB and trigger immediate lease-scoped in-process cancellation.
 	cancelStart := time.Now()
-	cancelledJob, err := store.CancelJob(ctx, j1.JobID, "用户跳过吵闹场次", time.Now().UTC())
+	cancelledJob, prevLease, err := store.CancelJob(ctx, j1.JobID, "用户跳过吵闹场次", time.Now().UTC())
 	if err != nil {
 		t.Fatalf("CancelJob: %v", err)
 	}
-	if cancelledJob.Status != "failed" || cancelledJob.Stage != "skipped" {
-		t.Fatalf("unexpected cancelled job: %+v", cancelledJob)
+	if cancelledJob.Status != "failed" || cancelledJob.Stage != "skipped" || prevLease == "" {
+		t.Fatalf("unexpected cancelled job / prevLease=%q: %+v", prevLease, cancelledJob)
 	}
-	if !worker.CancelJob(j1.JobID) {
-		t.Fatalf("expected worker.CancelJob(%s) to find active in-flight job", j1.JobID)
+	if !worker.CancelJobLease(j1.JobID, prevLease) {
+		t.Fatalf("expected worker.CancelJobLease(%s, %s) to find active in-flight lease", j1.JobID, prevLease)
 	}
 
 	// Downstream ASR HTTP request must abort within 1 second.
@@ -275,8 +275,8 @@ func TestWorkerResliceCancelsProcessingSliceAndCompletesFreshSlice(t *testing.T)
 	if err != nil {
 		t.Fatalf("ResliceRawRecording: %v", err)
 	}
-	if worker.CancelJobs(res.CancelledJobIDs...) != 1 {
-		t.Fatalf("expected 1 active slice job cancelled, cancelledIDs=%v", res.CancelledJobIDs)
+	if worker.CancelJobLeases(res.CancelledLeases...) != 1 {
+		t.Fatalf("expected 1 active slice job lease cancelled, cancelledLeases=%+v", res.CancelledLeases)
 	}
 	worker.Wake()
 
@@ -302,5 +302,117 @@ func TestWorkerResliceCancelsProcessingSliceAndCompletesFreshSlice(t *testing.T)
 	newJob, err := store.GetJob(ctx, res.SliceJob.ID)
 	if err != nil || newJob.Status != "done" {
 		t.Fatalf("new slice job = (%+v, %v), want done", newJob, err)
+	}
+}
+
+func TestWorkerStaleOrEmptyLeaseCancelDoesNotAbortRetriedRun(t *testing.T) {
+	ctx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	baseTime := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	ing := ingestMonoJobAt(t, store, dataDir, "retry-race-session", "2026-12-20T12:00:00Z", db.FormatTimestamp(baseTime), 440)
+
+	// Cancel while queued (returns empty lease token), then immediately retry.
+	_, queuedLease, err := store.CancelJob(ctx, ing.JobID, "initial cancel", baseTime.Add(time.Second))
+	if err != nil {
+		t.Fatalf("CancelJob queued: %v", err)
+	}
+	if queuedLease != "" {
+		t.Fatalf("expected empty lease token for queued cancel, got %q", queuedLease)
+	}
+	if _, err := store.RetryFailedJob(ctx, ing.JobID, baseTime.Add(2*time.Second)); err != nil {
+		t.Fatalf("RetryFailedJob: %v", err)
+	}
+
+	inFlightCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var startOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/transcriptions" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		startOnce.Do(func() { close(inFlightCh) })
+		select {
+		case <-releaseCh:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"重试后的新租约不应被旧通知误杀","segments":[{"start":0.0,"end":0.9,"speaker":"spk_0","text":"重试后的新租约不应被旧通知误杀"}]}`))
+	}))
+	defer srv.Close()
+
+	asr, err := provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
+		BaseURL:          srv.URL + "/v1",
+		AllowEmptyAPIKey: true,
+		Model:            "mock-asr",
+		Timeout:          15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatASR: %v", err)
+	}
+
+	worker, err := NewWorker(WorkerConfig{
+		Store:        store,
+		DataDir:      dataDir,
+		ASR:          asr,
+		Workers:      1,
+		LeaseTTL:     5 * time.Minute,
+		PollInterval: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	var runWg sync.WaitGroup
+	runWg.Go(func() { worker.Run(ctx) })
+	defer func() {
+		cancelRun()
+		runWg.Wait()
+	}()
+
+	select {
+	case <-inFlightCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for retried job to enter ASR")
+	}
+
+	// Delayed empty lease token (from queued cancel) and stale lease token MUST NOT cancel the new run.
+	if worker.CancelJobLease(ing.JobID, "") {
+		t.Fatalf("empty lease token must never cancel an active job")
+	}
+	if worker.CancelJobLease(ing.JobID, "stale-old-lease-token") {
+		t.Fatalf("mismatched lease token must never cancel an active job")
+	}
+	if n := worker.CancelJobLeases(
+		db.CancelledJobLease{JobID: ing.JobID, LeaseToken: ""},
+		db.CancelledJobLease{JobID: ing.JobID, LeaseToken: "stale-old-lease-token"},
+	); n != 0 {
+		t.Fatalf("CancelJobLeases with stale/empty tokens cancelled %d jobs, want 0", n)
+	}
+
+	close(releaseCh)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		jb, err := store.GetJob(ctx, ing.JobID)
+		if err == nil && jb.Status == "done" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	jb, err := store.GetJob(ctx, ing.JobID)
+	if err != nil || jb.Status != "done" {
+		t.Fatalf("retried job = (%+v, %v), want done after ignoring stale cancel notifications", jb, err)
 	}
 }

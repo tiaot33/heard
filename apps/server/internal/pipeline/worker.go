@@ -400,35 +400,39 @@ func (w *Worker) unregisterActiveJob(jobID, leaseToken string) {
 	w.activeMu.Unlock()
 }
 
-// CancelJob immediately cancels an in-flight job running in this worker with
-// db.ErrLeaseLost so downstream ASR/FFmpeg/LLM requests abort within milliseconds
-// and the worker will never overwrite DB state back to queued/failed/done.
-func (w *Worker) CancelJob(jobID string) bool {
+// CancelJobLease immediately cancels an in-flight job running in this worker
+// with db.ErrLeaseLost ONLY when both jobID and leaseToken are non-empty and
+// match the currently active lease handle. This prevents a delayed cancel
+// notification (or an empty lease token from a queued job) from cancelling a
+// subsequently retried execution of the same jobID.
+func (w *Worker) CancelJobLease(jobID, leaseToken string) bool {
 	if w == nil {
 		return false
 	}
 	jobID = strings.TrimSpace(jobID)
-	if jobID == "" {
+	leaseToken = strings.TrimSpace(leaseToken)
+	if jobID == "" || leaseToken == "" {
 		return false
 	}
 	w.activeMu.Lock()
 	h, ok := w.activeJobs[jobID]
+	matched := ok && h.cancel != nil && h.leaseToken != "" && h.leaseToken == leaseToken
 	w.activeMu.Unlock()
-	if !ok || h.cancel == nil {
+	if !matched {
 		return false
 	}
 	h.cancel(db.ErrLeaseLost)
 	return true
 }
 
-// CancelJobs cancels every matching in-flight job running in this worker.
-func (w *Worker) CancelJobs(jobIDs ...string) int {
-	if w == nil || len(jobIDs) == 0 {
+// CancelJobLeases cancels every matching in-flight job lease running in this worker.
+func (w *Worker) CancelJobLeases(leases ...db.CancelledJobLease) int {
+	if w == nil || len(leases) == 0 {
 		return 0
 	}
 	var cancelled int
-	for _, id := range jobIDs {
-		if w.CancelJob(id) {
+	for _, lease := range leases {
+		if w.CancelJobLease(lease.JobID, lease.LeaseToken) {
 			cancelled++
 		}
 	}

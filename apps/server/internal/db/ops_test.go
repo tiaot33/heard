@@ -278,10 +278,13 @@ func TestCancelJobSkipSessionAndRetry(t *testing.T) {
 		t.Fatalf("seed jobs: %v", err)
 	}
 
-	// Cancel processing transcribe job -> failed/skipped, lease cleared, session failed.
-	cancelled, err := store.CancelJob(ctx, "j-proc", "noisy lunch recording", t0.Add(2*time.Minute))
+	// Cancel processing transcribe job -> failed/skipped, lease cleared, returns revoked lease token, session failed.
+	cancelled, prevLease, err := store.CancelJob(ctx, "j-proc", "noisy lunch recording", t0.Add(2*time.Minute))
 	if err != nil {
 		t.Fatalf("CancelJob j-proc: %v", err)
+	}
+	if prevLease != "tok-proc" {
+		t.Fatalf("CancelJob j-proc prevLease = %q, want tok-proc", prevLease)
 	}
 	if cancelled.Status != "failed" || cancelled.Stage != "skipped" || cancelled.FailedStage != "transcribing" ||
 		cancelled.LeaseToken != "" || cancelled.LeaseUntil != "" || cancelled.LastError != "noisy lunch recording" {
@@ -292,18 +295,18 @@ func TestCancelJobSkipSessionAndRetry(t *testing.T) {
 		t.Fatalf("s-proc status = (%+v, %v), want failed", sProc, err)
 	}
 
-	// Cancel queued rerun job on a 'done' session keeps session 'done'.
-	if _, err := store.CancelJob(ctx, "j-rerun", "", t0.Add(2*time.Minute)); err != nil {
-		t.Fatalf("CancelJob j-rerun: %v", err)
+	// Cancel queued rerun job on a 'done' session keeps session 'done' and returns empty prevLease.
+	if _, qLease, err := store.CancelJob(ctx, "j-rerun", "", t0.Add(2*time.Minute)); err != nil || qLease != "" {
+		t.Fatalf("CancelJob j-rerun = (lease=%q, err=%v), want empty lease and nil err", qLease, err)
 	}
 	sDone, err := store.GetSession(ctx, "s-done")
 	if err != nil || sDone.Status != "done" {
 		t.Fatalf("s-done status after cancelling rerun = (%+v, %v), want done", sDone, err)
 	}
 
-	// Cancel processing slice job marks raw_recording failed.
-	if _, err := store.CancelJob(ctx, "j-slice", "stop slice", t0.Add(2*time.Minute)); err != nil {
-		t.Fatalf("CancelJob j-slice: %v", err)
+	// Cancel processing slice job marks raw_recording failed and returns revoked slice lease token.
+	if _, sLease, err := store.CancelJob(ctx, "j-slice", "stop slice", t0.Add(2*time.Minute)); err != nil || sLease != "tok-slice" {
+		t.Fatalf("CancelJob j-slice = (lease=%q, err=%v), want tok-slice", sLease, err)
 	}
 	rr, err := store.GetRawRecording(ctx, "raw-1")
 	if err != nil || rr.Status != "failed" {
@@ -311,13 +314,13 @@ func TestCancelJobSkipSessionAndRetry(t *testing.T) {
 	}
 
 	// Non-active or missing job checks.
-	if _, err := store.CancelJob(ctx, "j-done", "", t0.Add(2*time.Minute)); !errors.Is(err, ErrJobNotCancellable) {
+	if _, _, err := store.CancelJob(ctx, "j-done", "", t0.Add(2*time.Minute)); !errors.Is(err, ErrJobNotCancellable) {
 		t.Fatalf("CancelJob j-done err = %v, want ErrJobNotCancellable", err)
 	}
-	if _, err := store.CancelJob(ctx, "j-proc", "", t0.Add(2*time.Minute)); !errors.Is(err, ErrJobNotCancellable) {
+	if _, _, err := store.CancelJob(ctx, "j-proc", "", t0.Add(2*time.Minute)); !errors.Is(err, ErrJobNotCancellable) {
 		t.Fatalf("CancelJob already-failed err = %v, want ErrJobNotCancellable", err)
 	}
-	if _, err := store.CancelJob(ctx, "j-missing", "", t0.Add(2*time.Minute)); !errors.Is(err, sql.ErrNoRows) {
+	if _, _, err := store.CancelJob(ctx, "j-missing", "", t0.Add(2*time.Minute)); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("CancelJob missing err = %v, want sql.ErrNoRows", err)
 	}
 
@@ -506,6 +509,13 @@ func TestDeleteSlicedSessionsTxAndResliceRawRecordingBoundaries(t *testing.T) {
 	if !slices.Equal(res.CancelledJobIDs, []string{"j-d1-proc", "j-d1-slice-active"}) {
 		t.Fatalf("CancelledJobIDs = %v, want [j-d1-proc j-d1-slice-active]", res.CancelledJobIDs)
 	}
+	wantLeases := []CancelledJobLease{
+		{JobID: "j-d1-proc", LeaseToken: "tok-d1a"},
+		{JobID: "j-d1-slice-active", LeaseToken: "tok-s1"},
+	}
+	if !slices.Equal(res.CancelledLeases, wantLeases) {
+		t.Fatalf("CancelledLeases = %+v, want %+v", res.CancelledLeases, wantLeases)
+	}
 	if !slices.Equal(res.UnfoldedSessionIDs, []string{"s-standalone"}) {
 		t.Fatalf("UnfoldedSessionIDs = %v, want [s-standalone]", res.UnfoldedSessionIDs)
 	}
@@ -575,5 +585,117 @@ func TestDeleteSlicedSessionsTxAndResliceRawRecordingBoundaries(t *testing.T) {
 	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM speakers WHERE id = 'spk-alice'`).Scan(&spkCount)
 	if spkCount != 1 {
 		t.Fatalf("speaker spk-alice must remain intact after DeleteSlicedSessionsTx")
+	}
+}
+
+func TestReslicePreservesSoleVerifiedEmbeddingAndMigratesLegacySchema(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "legacy_vp_reslice.db")
+
+	// Simulate an existing pre-migration database with legacy NOT NULL ON DELETE CASCADE
+	// on speaker_embeddings.session_id, then reopen via db.Open to verify in-place migration.
+	rawDB, err := sql.Open("sqlite", buildDSN(dbPath, true))
+	if err != nil {
+		t.Fatalf("sql.Open legacy db: %v", err)
+	}
+	if err := configureWriter(ctx, rawDB); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("configureWriter: %v", err)
+	}
+	if err := InitSchema(ctx, rawDB); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("InitSchema initial: %v", err)
+	}
+	// Downgrade speaker_embeddings to legacy DDL to test migration path explicitly.
+	if _, err := rawDB.ExecContext(ctx, `
+		DROP TABLE speaker_embeddings;
+		CREATE TABLE speaker_embeddings (
+			id TEXT PRIMARY KEY,
+			speaker_id TEXT REFERENCES speakers(id) ON DELETE SET NULL,
+			session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+			speaker_label TEXT NOT NULL,
+			source_type TEXT NOT NULL,
+			model_id TEXT NOT NULL,
+			dim INTEGER NOT NULL,
+			vector_blob BLOB NOT NULL,
+			speech_ms INTEGER NOT NULL,
+			quality_score REAL NOT NULL,
+			verified INTEGER NOT NULL DEFAULT 0,
+			sample_start_ms INTEGER NOT NULL DEFAULT 0,
+			sample_end_ms INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			UNIQUE (session_id, speaker_label, model_id)
+		);
+	`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy speaker_embeddings DDL: %v", err)
+	}
+
+	const ts = "2026-12-18T10:00:00Z"
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO raw_recordings (
+			id, sha256, storage_path, byte_size, original_filename, source_type, channel_layout, codec,
+			started_at, ended_at, duration_ms, meta_json, status, episode_count, audio_pruned, created_at, updated_at
+		) VALUES (
+			'raw-sole', 'sha-sole', 'archive/2026/12/sole.ogg', 100, 'sole.ogg', 'offline_bean', 'mono_mixed', 'ogg_opus',
+			?, ?, 3600000, '{}', 'done', 1, 0, ?, ?
+		);
+		INSERT INTO speakers (id, display_name, is_self, created_at, updated_at)
+		VALUES ('spk-carol', 'Carol', 0, ?, ?);
+		INSERT INTO sessions (id, title, source_recording_id, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-sole-ep', 'Sole Ep', 'raw-sole', 'offline_bean', ?, ?, 600000, 'done', ?, ?);
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, raw_recording_id, created_at)
+		VALUES ('a-sole', 's-sole-ep', 'primary', 'offline_bean', 'mono_mixed', 'ogg_opus', ?, ?, 600000, 'sha-asole', 100, 'archive/2026/12/sole.ogg', '{}', 'raw-sole', ?);
+		INSERT INTO speaker_embeddings (id, speaker_id, session_id, speaker_label, source_type, model_id, dim, vector_blob, speech_ms, quality_score, verified, sample_start_ms, sample_end_ms, created_at)
+		VALUES
+			('emb-carol-sole', 'spk-carol', 's-sole-ep', 'spk_0', 'offline_bean', 'wespeaker-v1', 2, X'0000803F00000000', 8000, 0.96, 1, 1000, 9000, ?),
+			('emb-unverified', NULL, 's-sole-ep', 'spk_1', 'offline_bean', 'wespeaker-v1', 2, X'000000000000803F', 5000, 0.80, 0, 10000, 15000, ?);
+	`, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy data: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	// Reopen through db.Open -> triggers ensureSpeakerEmbeddingsSchema migration.
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Before reslice: Carol has 1 verified embedding.
+	before, err := store.ListVerifiedEmbeddings(ctx, "wespeaker-v1")
+	if err != nil || len(before) != 1 || before[0].ID != "emb-carol-sole" {
+		t.Fatalf("before reslice verified embeddings = (%+v, %v), want [emb-carol-sole]", before, err)
+	}
+
+	// Reslice raw-sole: s-sole-ep is deleted, unverified emb-unverified is deleted,
+	// but Carol's sole verified embedding MUST survive in ListVerifiedEmbeddings!
+	res, err := store.ResliceRawRecording(ctx, "raw-sole", ResliceRawRecordingOptions{
+		CheckArchive: func(RawRecording) error { return nil },
+		Now:          time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("ResliceRawRecording raw-sole: %v", err)
+	}
+	if !slices.Equal(res.DeletedSessionIDs, []string{"s-sole-ep"}) {
+		t.Fatalf("DeletedSessionIDs = %v, want [s-sole-ep]", res.DeletedSessionIDs)
+	}
+
+	after, err := store.ListVerifiedEmbeddings(ctx, "wespeaker-v1")
+	if err != nil || len(after) != 1 {
+		t.Fatalf("after reslice verified embeddings = (%+v, %v), want 1 preserved verified embedding", after, err)
+	}
+	got := after[0]
+	if got.ID != "emb-carol-sole" || got.SpeakerID != "spk-carol" || got.DisplayName != "Carol" ||
+		got.SessionID != "" || got.SampleStartMs != 0 || got.SampleEndMs != 0 || !got.Verified {
+		t.Fatalf("unexpected detached verified embedding: %+v", got)
+	}
+
+	counts, err := store.CountVoiceprintStats(ctx, "wespeaker-v1")
+	if err != nil || counts.VerifiedEmbeddings != 1 || counts.UnmatchedEmbeddings != 0 {
+		t.Fatalf("CountVoiceprintStats = (%+v, %v), want verified=1 unmatched=0", counts, err)
 	}
 }

@@ -1484,14 +1484,24 @@ func scanJobRow(row interface{ Scan(...any) error }) (Job, error) {
 	return j, nil
 }
 
+// CancelledJobLease identifies an in-flight processing job lease revoked by a
+// cancel, skip, or reslice transaction so in-process worker cancellation only
+// aborts the exact revoked lease and never cancels a subsequently retried run.
+type CancelledJobLease struct {
+	JobID      string
+	LeaseToken string
+}
+
 // CancelJob marks an active ('queued' or 'processing') job as terminal 'failed'
 // (stage='skipped'), clears its lease_until/lease_token so any in-flight worker
 // loses lease ownership immediately, and synchronizes the parent session or raw
-// recording status. The job remains eligible for manual recovery via RetryFailedJob.
-func (s *Store) CancelJob(ctx context.Context, jobID, reason string, now time.Time) (Job, error) {
+// recording status. Returns the updated job and the revoked processing lease
+// token (empty if the job was queued). The job remains eligible for manual
+// recovery via RetryFailedJob.
+func (s *Store) CancelJob(ctx context.Context, jobID, reason string, now time.Time) (Job, string, error) {
 	jobID = strings.TrimSpace(jobID)
 	if jobID == "" {
-		return Job{}, &ValidationError{Msg: "job_id is required"}
+		return Job{}, "", &ValidationError{Msg: "job_id is required"}
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -1499,19 +1509,23 @@ func (s *Store) CancelJob(ctx context.Context, jobID, reason string, now time.Ti
 	nowStr := FormatTimestamp(now.UTC())
 	reason = normalizeCancelReason(reason)
 
-	var updated Job
+	var (
+		updated        Job
+		prevLeaseToken string
+	)
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
 		var (
 			curStatus      string
 			sessionID      string
 			rawRecordingID string
 			jobType        string
+			leaseToken     string
 		)
 		if err := tx.QueryRowContext(ctx, `
-			SELECT status, COALESCE(session_id, ''), COALESCE(raw_recording_id, ''), job_type
+			SELECT status, COALESCE(session_id, ''), COALESCE(raw_recording_id, ''), job_type, COALESCE(lease_token, '')
 			FROM jobs
 			WHERE id = ?
-		`, jobID).Scan(&curStatus, &sessionID, &rawRecordingID, &jobType); err != nil {
+		`, jobID).Scan(&curStatus, &sessionID, &rawRecordingID, &jobType, &leaseToken); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return sql.ErrNoRows
 			}
@@ -1519,6 +1533,9 @@ func (s *Store) CancelJob(ctx context.Context, jobID, reason string, now time.Ti
 		}
 		if curStatus != "queued" && curStatus != "processing" {
 			return fmt.Errorf("job %q has status %q: %w", jobID, curStatus, ErrJobNotCancellable)
+		}
+		if curStatus == "processing" {
+			prevLeaseToken = strings.TrimSpace(leaseToken)
 		}
 
 		res, err := tx.ExecContext(ctx, `
@@ -1612,15 +1629,16 @@ func (s *Store) CancelJob(ctx context.Context, jobID, reason string, now time.Ti
 		return nil
 	})
 	if err != nil {
-		return Job{}, err
+		return Job{}, "", err
 	}
-	return updated, nil
+	return updated, prevLeaseToken, nil
 }
 
 type SkipSessionResult struct {
 	SessionID       string
 	SessionStatus   string
 	CancelledJobIDs []string
+	CancelledLeases []CancelledJobLease
 	Jobs            []Job
 }
 
@@ -1641,6 +1659,7 @@ func (s *Store) SkipSession(ctx context.Context, sessionID, reason string, now t
 	out := SkipSessionResult{
 		SessionID:       sessionID,
 		CancelledJobIDs: []string{},
+		CancelledLeases: []CancelledJobLease{},
 		Jobs:            []Job{},
 	}
 
@@ -1654,7 +1673,7 @@ func (s *Store) SkipSession(ctx context.Context, sessionID, reason string, now t
 		}
 
 		rows, err := tx.QueryContext(ctx, `
-			SELECT id
+			SELECT id, status, COALESCE(lease_token, '')
 			FROM jobs
 			WHERE session_id = ? AND status IN ('queued', 'processing')
 			ORDER BY created_at ASC, id ASC
@@ -1662,14 +1681,23 @@ func (s *Store) SkipSession(ctx context.Context, sessionID, reason string, now t
 		if err != nil {
 			return fmt.Errorf("list active jobs for session %s skip: %w", sessionID, err)
 		}
-		var activeIDs []string
+		var (
+			activeIDs    []string
+			activeLeases []CancelledJobLease
+		)
 		for rows.Next() {
-			var jid string
-			if err := rows.Scan(&jid); err != nil {
+			var jid, jStatus, jLease string
+			if err := rows.Scan(&jid, &jStatus, &jLease); err != nil {
 				_ = rows.Close()
 				return fmt.Errorf("scan active job for session %s skip: %w", sessionID, err)
 			}
 			activeIDs = append(activeIDs, jid)
+			if jStatus == "processing" && strings.TrimSpace(jLease) != "" {
+				activeLeases = append(activeLeases, CancelledJobLease{
+					JobID:      jid,
+					LeaseToken: strings.TrimSpace(jLease),
+				})
+			}
 		}
 		if err := rows.Err(); err != nil {
 			_ = rows.Close()
@@ -1717,6 +1745,7 @@ func (s *Store) SkipSession(ctx context.Context, sessionID, reason string, now t
 		}
 
 		out.CancelledJobIDs = activeIDs
+		out.CancelledLeases = activeLeases
 		for _, jid := range activeIDs {
 			j, err := scanJobRow(tx.QueryRowContext(ctx, `
 				SELECT id, COALESCE(session_id, ''), COALESCE(asset_id, ''), COALESCE(raw_recording_id, ''),
@@ -1746,6 +1775,7 @@ type DeleteSlicedSessionsOptions struct {
 type DeleteSlicedSessionsResult struct {
 	DeletedSessionIDs  []string
 	CancelledJobIDs    []string
+	CancelledLeases    []CancelledJobLease
 	UnfoldedSessionIDs []string
 }
 
@@ -1790,13 +1820,15 @@ func ListRawRecordingChildSessionIDsTx(ctx context.Context, tx *sql.Tx, rawRecor
 // Data-protection boundaries (shared by #105 raw_recordings reslice and #104
 // empty-episode auto-cleanup):
 //   - Never deletes or modifies raw_recordings rows or archived files on disk.
-//   - Never deletes speakers directory rows or speaker_embeddings belonging to
-//     other sessions (cross-session confirmed voiceprint library stays intact).
+//   - Never deletes speakers directory rows or verified cross-session voiceprint
+//     library samples: confirmed speaker_embeddings (verified=1, speaker_id IS NOT NULL)
+//     originating from deleted child sessions are detached (session_id=NULL) so they
+//     remain active in ListVerifiedEmbeddings and speaker directory counts.
 //   - Never marks pull_sync_items as deleted.
 //   - Unbinds duplicate_of_session_id references and reconciles surviving
 //     sessions in overlapping time windows.
-//   - Returns active ('queued'/'processing') job IDs that were removed so
-//     callers can immediately cancel in-flight worker goroutines.
+//   - Returns active ('queued'/'processing') job IDs and revoked processing
+//     (jobID, leaseToken) pairs so callers can cancel exact in-flight worker runs.
 func DeleteSlicedSessionsTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -1806,6 +1838,7 @@ func DeleteSlicedSessionsTx(
 	res := DeleteSlicedSessionsResult{
 		DeletedSessionIDs:  []string{},
 		CancelledJobIDs:    []string{},
+		CancelledLeases:    []CancelledJobLease{},
 		UnfoldedSessionIDs: []string{},
 	}
 	if len(sessionIDs) == 0 {
@@ -1850,24 +1883,28 @@ func DeleteSlicedSessionsTx(
 	}
 
 	cancelledSet := make(map[string]bool)
+	cancelledLeaseByID := make(map[string]string)
 	candidateUnfolded := make(map[string]bool)
 	var metas []dedupSessionMeta
 
 	for _, sid := range existingIDs {
 		jRows, err := tx.QueryContext(ctx, `
-			SELECT id FROM jobs
+			SELECT id, status, COALESCE(lease_token, '') FROM jobs
 			WHERE session_id = ? AND status IN ('queued', 'processing')
 		`, sid)
 		if err != nil {
 			return DeleteSlicedSessionsResult{}, fmt.Errorf("query active jobs for sliced session %s: %w", sid, err)
 		}
 		for jRows.Next() {
-			var jid string
-			if err := jRows.Scan(&jid); err != nil {
+			var jid, jStatus, jLease string
+			if err := jRows.Scan(&jid, &jStatus, &jLease); err != nil {
 				_ = jRows.Close()
 				return DeleteSlicedSessionsResult{}, fmt.Errorf("scan active job for sliced session %s: %w", sid, err)
 			}
 			cancelledSet[jid] = true
+			if jStatus == "processing" && strings.TrimSpace(jLease) != "" {
+				cancelledLeaseByID[jid] = strings.TrimSpace(jLease)
+			}
 		}
 		if err := jRows.Err(); err != nil {
 			_ = jRows.Close()
@@ -1952,14 +1989,25 @@ func DeleteSlicedSessionsTx(
 		}
 	}
 
-	// Cascade-delete only target child sessions and their session-scoped child rows.
-	// Deliberately never touches raw_recordings, speakers, other sessions' speaker_embeddings, or pull_sync_items.
+	// Cascade-delete target child sessions and their ephemeral session-scoped rows.
+	// Confirmed voiceprint library samples (verified=1 with speaker_id) are detached
+	// from the deleted child session (session_id=NULL) before deleting the session row
+	// so reslicing never erases confirmed cross-session voiceprints.
 	for _, sid := range existingIDs {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE speaker_embeddings
+			SET session_id = NULL,
+			    sample_start_ms = 0,
+			    sample_end_ms = 0
+			WHERE session_id = ? AND verified = 1 AND speaker_id IS NOT NULL
+		`, sid); err != nil {
+			return DeleteSlicedSessionsResult{}, fmt.Errorf("detach verified speaker_embeddings for sliced session %s: %w", sid, err)
+		}
 		for _, stmt := range []string{
 			`DELETE FROM transcript_segments WHERE session_id = ?`,
 			`DELETE FROM semantic_chunks WHERE session_id = ?`,
 			`DELETE FROM edit_drafts WHERE session_id = ?`,
-			`DELETE FROM speaker_embeddings WHERE session_id = ?`,
+			`DELETE FROM speaker_embeddings WHERE session_id = ? AND (verified = 0 OR speaker_id IS NULL)`,
 			`DELETE FROM voiceprint_revocations WHERE session_id = ?`,
 			`DELETE FROM voiceprint_attempts WHERE session_id = ?`,
 			`DELETE FROM correction_glossary_hits WHERE session_id = ?`,
@@ -2023,6 +2071,14 @@ func DeleteSlicedSessionsTx(
 		res.CancelledJobIDs = append(res.CancelledJobIDs, jid)
 	}
 	slices.Sort(res.CancelledJobIDs)
+	for _, jid := range res.CancelledJobIDs {
+		if tok := cancelledLeaseByID[jid]; tok != "" {
+			res.CancelledLeases = append(res.CancelledLeases, CancelledJobLease{
+				JobID:      jid,
+				LeaseToken: tok,
+			})
+		}
+	}
 	return res, nil
 }
 
@@ -2036,6 +2092,7 @@ type ResliceRawRecordingResult struct {
 	RawRecordingID     string
 	DeletedSessionIDs  []string
 	CancelledJobIDs    []string
+	CancelledLeases    []CancelledJobLease
 	UnfoldedSessionIDs []string
 	SliceJob           Job
 }
@@ -2060,6 +2117,7 @@ func (s *Store) ResliceRawRecording(ctx context.Context, rawRecordingID string, 
 		RawRecordingID:     rawRecordingID,
 		DeletedSessionIDs:  []string{},
 		CancelledJobIDs:    []string{},
+		CancelledLeases:    []CancelledJobLease{},
 		UnfoldedSessionIDs: []string{},
 	}
 
@@ -2090,20 +2148,24 @@ func (s *Store) ResliceRawRecording(ctx context.Context, rawRecordingID string, 
 		}
 
 		cancelledSet := make(map[string]bool)
+		cancelledLeaseByID := make(map[string]string)
 		sliceRows, err := tx.QueryContext(ctx, `
-			SELECT id FROM jobs
+			SELECT id, status, COALESCE(lease_token, '') FROM jobs
 			WHERE raw_recording_id = ? AND job_type = 'slice' AND status IN ('queued', 'processing')
 		`, rawRecordingID)
 		if err != nil {
 			return fmt.Errorf("query active slice jobs for raw recording %s: %w", rawRecordingID, err)
 		}
 		for sliceRows.Next() {
-			var jid string
-			if err := sliceRows.Scan(&jid); err != nil {
+			var jid, jStatus, jLease string
+			if err := sliceRows.Scan(&jid, &jStatus, &jLease); err != nil {
 				_ = sliceRows.Close()
 				return fmt.Errorf("scan active slice job for raw recording %s: %w", rawRecordingID, err)
 			}
 			cancelledSet[jid] = true
+			if jStatus == "processing" && strings.TrimSpace(jLease) != "" {
+				cancelledLeaseByID[jid] = strings.TrimSpace(jLease)
+			}
 		}
 		if err := sliceRows.Err(); err != nil {
 			_ = sliceRows.Close()
@@ -2135,6 +2197,11 @@ func (s *Store) ResliceRawRecording(ctx context.Context, rawRecordingID string, 
 		for _, jid := range delRes.CancelledJobIDs {
 			cancelledSet[jid] = true
 		}
+		for _, cl := range delRes.CancelledLeases {
+			if cl.LeaseToken != "" {
+				cancelledLeaseByID[cl.JobID] = cl.LeaseToken
+			}
+		}
 
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE raw_recordings
@@ -2162,6 +2229,14 @@ func (s *Store) ResliceRawRecording(ctx context.Context, rawRecordingID string, 
 			out.CancelledJobIDs = append(out.CancelledJobIDs, jid)
 		}
 		slices.Sort(out.CancelledJobIDs)
+		for _, jid := range out.CancelledJobIDs {
+			if tok := cancelledLeaseByID[jid]; tok != "" {
+				out.CancelledLeases = append(out.CancelledLeases, CancelledJobLease{
+					JobID:      jid,
+					LeaseToken: tok,
+				})
+			}
+		}
 		out.SliceJob = Job{
 			ID:             jobID,
 			RawRecordingID: rawRecordingID,

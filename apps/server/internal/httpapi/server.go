@@ -139,7 +139,7 @@ func WithJobsWake(fn func()) HandlerOption {
 	}
 }
 
-func WithJobsCancel(fn func(jobIDs ...string)) HandlerOption {
+func WithJobsCancel(fn func(leases ...db.CancelledJobLease)) HandlerOption {
 	return func(h *Handler) {
 		h.jobsCancelFn = fn
 	}
@@ -179,7 +179,7 @@ type Handler struct {
 	capabilitiesFn        func() Capabilities
 	localInferProbeFn     func(context.Context)
 	jobsWakeFn            func()
-	jobsCancelFn          func(jobIDs ...string)
+	jobsCancelFn          func(leases ...db.CancelledJobLease)
 	webArchiveDir         string
 	inboxDir              string
 	webHandler            *web.Handler
@@ -1445,8 +1445,11 @@ func (h *Handler) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 		h.writeServiceError(w, "cancel job", err)
 		return
 	}
-	if h.jobsCancelFn != nil {
-		h.jobsCancelFn(job.JobID)
+	if job.CancelledLeaseToken != "" && h.jobsCancelFn != nil {
+		h.jobsCancelFn(db.CancelledJobLease{
+			JobID:      job.JobID,
+			LeaseToken: job.CancelledLeaseToken,
+		})
 	}
 	if h.jobsWakeFn != nil {
 		h.jobsWakeFn()
@@ -1465,8 +1468,8 @@ func (h *Handler) handleSkipSession(w http.ResponseWriter, r *http.Request) {
 		h.writeServiceError(w, "skip session", err)
 		return
 	}
-	if len(out.CancelledJobIDs) > 0 && h.jobsCancelFn != nil {
-		h.jobsCancelFn(out.CancelledJobIDs...)
+	if len(out.CancelledLeases) > 0 && h.jobsCancelFn != nil {
+		h.jobsCancelFn(out.CancelledLeases...)
 	}
 	if h.jobsWakeFn != nil {
 		h.jobsWakeFn()
@@ -1526,8 +1529,8 @@ func (h *Handler) handleResliceRawRecording(w http.ResponseWriter, r *http.Reque
 		h.writeServiceError(w, "reslice raw recording", err)
 		return
 	}
-	if len(out.CancelledJobIDs) > 0 && h.jobsCancelFn != nil {
-		h.jobsCancelFn(out.CancelledJobIDs...)
+	if len(out.CancelledLeases) > 0 && h.jobsCancelFn != nil {
+		h.jobsCancelFn(out.CancelledLeases...)
 	}
 	if h.jobsWakeFn != nil {
 		h.jobsWakeFn()
