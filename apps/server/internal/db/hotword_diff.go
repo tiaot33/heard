@@ -193,7 +193,12 @@ func extractClauseDiffPairs(before, after string) []CorrectionGlossaryHit {
 
 	out := make([]CorrectionGlossaryHit, 0, len(hunks))
 	for _, h := range hunks {
-		from, to := expandASCIIBoundaries(rb, ra, h.bStart, h.bEnd, h.aStart, h.aEnd)
+		var from, to string
+		if h.bEnd-h.bStart == 1 && h.aEnd-h.aStart == 1 && unicode.Is(unicode.Han, rb[h.bStart]) && unicode.Is(unicode.Han, ra[h.aStart]) {
+			from, to = expandHanSingleCharHunk(rb, ra, h.bStart, h.bEnd, h.aStart, h.aEnd)
+		} else {
+			from, to = expandASCIIBoundaries(rb, ra, h.bStart, h.bEnd, h.aStart, h.aEnd)
+		}
 		from = strings.TrimSpace(from)
 		to = strings.TrimSpace(to)
 		if from != "" && to != "" && from != to {
@@ -201,6 +206,80 @@ func extractClauseDiffPairs(before, after string) []CorrectionGlossaryHit {
 		}
 	}
 	return out
+}
+
+// hanBoundarySingle contains common Chinese structural particles, pronouns, numerals,
+// and single-char prepositions/verbs that delimit a proper-noun span during single-char
+// homophone expansion (e.g. "请确认飞书秒记的方案" -> "飞书秒记" -> "飞书妙记").
+var hanBoundarySingle = func() map[rune]struct{} {
+	const raw = "的地得了着过在是和与及或把被将对给从到向为用以于而且但却又也都就还再很最更这那我你他她它们请让帮跟按照据看说听聊谈问做有没无不非可能要想想需该应已正刚才先后并其此本各每某一二两三四五六七八九十个条场次份家位名版点项件批轮期周天月年里中上下前后内外间处方边端侧开关"
+	m := make(map[rune]struct{}, len([]rune(raw)))
+	for _, r := range raw {
+		m[r] = struct{}{}
+	}
+	return m
+}()
+
+var hanBoundaryPair = map[string]struct{}{
+	"确认": {}, "讨论": {}, "评审": {}, "使用": {}, "采用": {}, "打开": {}, "升级": {},
+	"接入": {}, "部署": {}, "配置": {}, "支持": {}, "测试": {}, "排查": {}, "修复": {},
+	"优化": {}, "推进": {}, "对齐": {}, "同步": {}, "查看": {}, "检查": {}, "了解": {},
+	"介绍": {}, "关于": {}, "通过": {}, "基于": {}, "针对": {}, "来自": {}, "以及": {},
+	"或者": {}, "如果": {}, "因为": {}, "所以": {}, "然后": {}, "但是": {}, "而且": {},
+	"虽然": {}, "不过": {}, "比如": {}, "例如": {}, "今天": {}, "昨天": {}, "明天": {},
+	"本周": {}, "下周": {}, "上周": {}, "目前": {}, "现在": {}, "已经": {}, "准备": {},
+	"开始": {}, "完成": {}, "继续": {}, "需要": {}, "应该": {}, "可以": {}, "没有": {},
+	"不是": {}, "就是": {}, "还是": {}, "这个": {}, "那个": {}, "这些": {}, "那些": {},
+	"我们": {}, "你们": {}, "他们": {}, "大家": {}, "一下": {}, "一个": {}, "一些": {},
+	"不会": {}, "就会": {}, "将会": {}, "一起": {}, "一直": {}, "一定": {}, "非常": {},
+}
+
+func isHanBoundarySingle(r rune) bool {
+	_, ok := hanBoundarySingle[r]
+	return ok
+}
+
+func isHanBoundaryPair(r1, r2 rune) bool {
+	_, ok := hanBoundaryPair[string([]rune{r1, r2})]
+	return ok
+}
+
+// expandHanSingleCharHunk expands a 1-rune Han homophone fix (e.g. 秒->妙 in 飞书秒记->飞书妙记)
+// left and right within strict proper-noun boundaries (stopping at particles, clause verbs,
+// punctuation, and a tight 5-rune cap) so short Chinese proper nouns are mined without sentence noise.
+func expandHanSingleCharHunk(rb, ra []rune, bStart, bEnd, aStart, aEnd int) (string, string) {
+	const (
+		maxLeftRunes  = 3
+		maxRightRunes = 2
+		maxTotalRunes = 5
+	)
+	leftAdded := 0
+	for leftAdded < maxLeftRunes && bStart > 0 && aStart > 0 {
+		ch := rb[bStart-1]
+		if ch != ra[aStart-1] || !unicode.Is(unicode.Han, ch) || isHanBoundarySingle(ch) {
+			break
+		}
+		if bStart >= 2 && aStart >= 2 && rb[bStart-2] == ra[aStart-2] && isHanBoundaryPair(rb[bStart-2], ch) {
+			break
+		}
+		bStart--
+		aStart--
+		leftAdded++
+	}
+	rightAdded := 0
+	for rightAdded < maxRightRunes && (bEnd-bStart) < maxTotalRunes && bEnd < len(rb) && aEnd < len(ra) {
+		ch := rb[bEnd]
+		if ch != ra[aEnd] || !unicode.Is(unicode.Han, ch) || isHanBoundarySingle(ch) {
+			break
+		}
+		if bEnd+1 < len(rb) && aEnd+1 < len(ra) && rb[bEnd+1] == ra[aEnd+1] && isHanBoundaryPair(ch, rb[bEnd+1]) {
+			break
+		}
+		bEnd++
+		aEnd++
+		rightAdded++
+	}
+	return string(rb[bStart:bEnd]), string(ra[aStart:aEnd])
 }
 
 func trimSharedContext(from, to string) (string, string) {

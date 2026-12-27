@@ -698,6 +698,13 @@ func (w *Worker) runNormalSessionVoiceprint(
 	}
 
 	isDual := hasPrimaryDualTrackAsset(assets)
+	allSessionLabels := make(map[string]struct{})
+	for _, seg := range segments {
+		lbl := strings.TrimSpace(seg.SpeakerLabel)
+		if lbl != "" && lbl != stats.SelfSpeakerLabel {
+			allSessionLabels[lbl] = struct{}{}
+		}
+	}
 	preSpeakers, err := loadSessionSpeakerState(ctx, w.store.Reader(), sess.ID)
 	if err != nil {
 		return fmt.Errorf("load pre-slice speaker state for %s: %w", sess.ID, err)
@@ -882,6 +889,7 @@ func (w *Worker) runNormalSessionVoiceprint(
 		baseThresholds.AutoBindSelf = baseThresholds.AutoBindSelf && !isDual
 
 		newVerifiedInserted := false
+		evaluatedLabels := make(map[string]bool, len(resp.Results))
 
 		for _, res := range resp.Results {
 			if res.Status != voiceprint.StatusOK || res.SpeechMs < voiceprint.MinUsableSpeechMs || len(res.Vector) == 0 {
@@ -899,6 +907,7 @@ func (w *Worker) runNormalSessionVoiceprint(
 			if !prepOK {
 				continue
 			}
+			evaluatedLabels[res.SpeakerLabel] = true
 			curSpk := existingSpeakers[res.SpeakerLabel]
 
 			alreadyVerified, err := db.HasVerifiedEmbeddingTx(ctx, tx, curSess.ID, res.SpeakerLabel, effModelID)
@@ -1123,7 +1132,29 @@ func (w *Worker) runNormalSessionVoiceprint(
 			}
 		}
 
-		if err := db.RecordVoiceprintAttemptTx(ctx, tx, curSess.ID, effModelID, "done", nowStr); err != nil {
+		attemptStage := "done"
+		if !isDual {
+			relevantUnconfirmed := 0
+			evaluatedRelevant := 0
+			for lbl := range allSessionLabels {
+				curSpk := existingSpeakers[lbl]
+				if (curSpk.confirmedAt != "" && curSpk.speakerID != "") || curSpk.resolutionSource == "dismissed" {
+					continue
+				}
+				relevantUnconfirmed++
+				if evaluatedLabels[lbl] {
+					evaluatedRelevant++
+				}
+			}
+			// Only mark mono voiceprint attempt as conclusive ('done') when every relevant
+			// unconfirmed speaker yielded a usable embedding; otherwise record 'done_partial'
+			// so self_participated conservatively stays 1 instead of false-folding.
+			if len(evaluatedLabels) == 0 || evaluatedRelevant < relevantUnconfirmed {
+				attemptStage = "done_partial"
+			}
+		}
+
+		if err := db.RecordVoiceprintAttemptTx(ctx, tx, curSess.ID, effModelID, attemptStage, nowStr); err != nil {
 			return "", "", err
 		}
 		if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, curSess.ID, effModelID, nowStr); err != nil {

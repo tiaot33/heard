@@ -63,8 +63,9 @@ var (
 	}
 )
 
-// NormalizeHotwordKey normalizes a candidate term for case-insensitive and whitespace-normalized deduplication.
-func NormalizeHotwordKey(term string) string {
+// CollapseHotwordWhitespace trims leading/trailing whitespace and collapses internal
+// runs of spaces into a single ASCII space so Go and SQL always see the same canonical form.
+func CollapseHotwordWhitespace(term string) string {
 	trimmed := strings.TrimSpace(term)
 	if trimmed == "" {
 		return ""
@@ -73,7 +74,18 @@ func NormalizeHotwordKey(term string) string {
 	if len(fields) == 0 {
 		return ""
 	}
-	return strings.ToLower(strings.Join(fields, " "))
+	return strings.Join(fields, " ")
+}
+
+// NormalizeHotwordKey normalizes a candidate term for case-insensitive and whitespace-normalized deduplication.
+func NormalizeHotwordKey(term string) string {
+	return strings.ToLower(CollapseHotwordWhitespace(term))
+}
+
+// sqlNormHotwordExpr matches NormalizeHotwordKey in SQLite (collapses up to 8 consecutive spaces)
+// so legacy rows with repeated spaces still match canonical normalized_key values.
+func sqlNormHotwordExpr(col string) string {
+	return "REPLACE(REPLACE(REPLACE(LOWER(TRIM(" + col + ")), '  ', ' '), '  ', ' '), '  ', ' ')"
 }
 
 // IsHotwordSuggestionCandidate validates whether a (from, to) replacement pair is a clean
@@ -218,9 +230,12 @@ func RecordCorrectionGlossaryHitsTx(ctx context.Context, tx *sql.Tx, sessionID s
 	agg := make(map[pairKey]int, len(hits))
 	affectedKeys := make(map[string]string)
 	for _, h := range hits {
-		from := strings.TrimSpace(h.From)
-		to := strings.TrimSpace(h.To)
-		if !IsHotwordSuggestionCandidate(from, to) {
+		if !IsHotwordSuggestionCandidate(h.From, h.To) {
+			continue
+		}
+		from := CollapseHotwordWhitespace(h.From)
+		to := CollapseHotwordWhitespace(h.To)
+		if from == "" || to == "" || from == to {
 			continue
 		}
 		cnt := max(1, h.Occurrences)
@@ -282,7 +297,7 @@ func syncHotwordSuggestionTx(ctx context.Context, tx *sql.Tx, normKey, preferred
 	rows, err := tx.QueryContext(ctx, `
 		SELECT session_id, from_term, to_term, occurrences, created_at
 		FROM correction_glossary_hits
-		WHERE LOWER(TRIM(to_term)) = ?
+		WHERE `+sqlNormHotwordExpr("to_term")+` = ?
 		ORDER BY created_at DESC
 	`, normKey)
 	if err != nil {
@@ -370,13 +385,13 @@ func syncHotwordSuggestionTx(ctx context.Context, tx *sql.Tx, normKey, preferred
 
 	var inHotwords bool
 	if err := tx.QueryRowContext(ctx, `
-		SELECT EXISTS(SELECT 1 FROM hotwords WHERE LOWER(TRIM(term)) = ?)
+		SELECT EXISTS(SELECT 1 FROM hotwords WHERE `+sqlNormHotwordExpr("term")+` = ?)
 	`, normKey).Scan(&inHotwords); err != nil {
 		return fmt.Errorf("check hotwords existence for %q: %w", normKey, err)
 	}
 	var isDismissed bool
 	if err := tx.QueryRowContext(ctx, `
-		SELECT EXISTS(SELECT 1 FROM dismissed_hotword_suggestions WHERE LOWER(TRIM(term)) = ?)
+		SELECT EXISTS(SELECT 1 FROM dismissed_hotword_suggestions WHERE `+sqlNormHotwordExpr("term")+` = ?)
 	`, normKey).Scan(&isDismissed); err != nil {
 		return fmt.Errorf("check dismissed suggestion for %q: %w", normKey, err)
 	}
@@ -429,7 +444,7 @@ func markHotwordSuggestionsAcceptedTx(ctx context.Context, tx *sql.Tx, terms []s
 			UPDATE hotword_suggestions
 			SET status = 'accepted', term = ?, updated_at = ?
 			WHERE normalized_key = ?
-		`, strings.TrimSpace(term), nowStr, normKey); err != nil {
+		`, CollapseHotwordWhitespace(term), nowStr, normKey); err != nil {
 			return fmt.Errorf("mark hotword suggestion accepted %q: %w", term, err)
 		}
 	}
@@ -452,7 +467,7 @@ func (s *Store) ListHotwordSuggestions(ctx context.Context, minSessions, limit i
 			COALESCE((
 				SELECT SUM(g.occurrences)
 				FROM correction_glossary_hits g
-				WHERE LOWER(TRIM(g.to_term)) = hs.normalized_key
+				WHERE `+sqlNormHotwordExpr("g.to_term")+` = hs.normalized_key
 			), hs.occurrence_count) AS total_occurrences,
 			hs.status,
 			hs.created_at,
@@ -460,8 +475,8 @@ func (s *Store) ListHotwordSuggestions(ctx context.Context, minSessions, limit i
 		FROM hotword_suggestions hs
 		WHERE hs.status = 'pending'
 		  AND hs.occurrence_count >= ?
-		  AND NOT EXISTS (SELECT 1 FROM hotwords h WHERE LOWER(TRIM(h.term)) = hs.normalized_key)
-		  AND NOT EXISTS (SELECT 1 FROM dismissed_hotword_suggestions d WHERE LOWER(TRIM(d.term)) = hs.normalized_key)
+		  AND NOT EXISTS (SELECT 1 FROM hotwords h WHERE `+sqlNormHotwordExpr("h.term")+` = hs.normalized_key)
+		  AND NOT EXISTS (SELECT 1 FROM dismissed_hotword_suggestions d WHERE `+sqlNormHotwordExpr("d.term")+` = hs.normalized_key)
 		ORDER BY hs.occurrence_count DESC, total_occurrences DESC, hs.updated_at DESC, hs.term ASC
 		LIMIT ?
 	`, minSessions, limit)
@@ -529,10 +544,10 @@ func (s *Store) AcceptHotwordSuggestion(ctx context.Context, term string, now ti
 		items []Hotword
 	)
 	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
-		// Check case-insensitive duplicate in hotwords so "tauri" and "Tauri" do not duplicate.
+		// Check case- and whitespace-insensitive duplicate in hotwords so "Ogg  Opus" / "ogg opus" do not duplicate.
 		var existingTerm string
 		checkErr := tx.QueryRowContext(ctx, `
-			SELECT term FROM hotwords WHERE LOWER(TRIM(term)) = ? LIMIT 1
+			SELECT term FROM hotwords WHERE `+sqlNormHotwordExpr("term")+` = ? LIMIT 1
 		`, normKey).Scan(&existingTerm)
 		if checkErr != nil && checkErr != sql.ErrNoRows {
 			return fmt.Errorf("check existing hotword %q: %w", canonical, checkErr)
@@ -545,7 +560,7 @@ func (s *Store) AcceptHotwordSuggestion(ctx context.Context, term string, now ti
 			n, _ := res.RowsAffected()
 			added = int(n)
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM dismissed_hotword_suggestions WHERE LOWER(TRIM(term)) = ?`, normKey); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM dismissed_hotword_suggestions WHERE `+sqlNormHotwordExpr("term")+` = ?`, normKey); err != nil {
 			return fmt.Errorf("clear dismissed suggestion on accept %q: %w", canonical, err)
 		}
 		if _, err := tx.ExecContext(ctx, `

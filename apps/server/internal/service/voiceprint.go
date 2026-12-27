@@ -887,6 +887,9 @@ func (s *Service) DeleteVoiceprintEmbedding(ctx context.Context, embeddingID str
 		if _, err := tx.ExecContext(ctx, `DELETE FROM speaker_embeddings WHERE id = ?`, embeddingID); err != nil {
 			return fmt.Errorf("delete voiceprint embedding %s: %w", embeddingID, err)
 		}
+		if _, err := db.RestoreFoldedMonoSessionsWithoutSelfGalleryTx(ctx, tx); err != nil {
+			return err
+		}
 		if strings.TrimSpace(sessionID) == "" {
 			return nil
 		}

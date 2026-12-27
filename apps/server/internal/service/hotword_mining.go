@@ -7,11 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
 )
+
+const manualChunkReembedTimeout = 15 * time.Second
 
 type AcceptHotwordSuggestionOutput struct {
 	Accepted bool          `json:"accepted"`
@@ -32,7 +36,7 @@ func (s *Service) AcceptHotwordSuggestion(ctx context.Context, term string) (Acc
 	items := toHotwordItems(rows)
 	return AcceptHotwordSuggestionOutput{
 		Accepted: true,
-		Term:     strings.TrimSpace(term),
+		Term:     db.CollapseHotwordWhitespace(term),
 		Added:    added,
 		Total:    len(items),
 		Hotwords: items,
@@ -58,7 +62,8 @@ type EditTranscriptSegmentOutput struct {
 }
 
 // EditTranscriptSegment updates only transcript_segments.corrected_text (never mutating raw ASR text),
-// keeps FTS5 indexed via SQLite triggers, and mines short replacement pairs into hotword_suggestions.
+// keeps FTS5 indexed via SQLite triggers, refreshes overlapping semantic_chunks text/vectors,
+// and mines short replacement pairs into hotword_suggestions.
 func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, seq int, correctedText string) (EditTranscriptSegmentOutput, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
@@ -81,7 +86,14 @@ func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, s
 	}
 
 	nowStr := db.FormatTimestamp(s.now())
-	var out EditTranscriptSegmentOutput
+	type touchedChunk struct {
+		id   string
+		text string
+	}
+	var (
+		out           EditTranscriptSegmentOutput
+		updatedChunks []touchedChunk
+	)
 
 	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		var hasActiveJob bool
@@ -101,16 +113,18 @@ func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, s
 
 		var (
 			segID        int64
+			segStartMs   int64
+			segEndMs     int64
 			rawText      string
 			oldCorrected string
 		)
 		err := tx.QueryRowContext(ctx, `
-			SELECT id, text, corrected_text
+			SELECT id, start_ms, end_ms, text, corrected_text
 			FROM transcript_segments
 			WHERE session_id = ? AND seq = ?
 			ORDER BY id ASC
 			LIMIT 1
-		`, sessionID, seq).Scan(&segID, &rawText, &oldCorrected)
+		`, sessionID, seq).Scan(&segID, &segStartMs, &segEndMs, &rawText, &oldCorrected)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("transcript segment seq=%d in session %q: %w", seq, sessionID, ErrNotFound)
 		}
@@ -131,6 +145,48 @@ func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, s
 		`, nextStored, segID); err != nil {
 			return fmt.Errorf("update transcript_segments.corrected_text %d: %w", segID, err)
 		}
+
+		if beforeEffective != "" && beforeEffective != trimmed {
+			cRows, err := tx.QueryContext(ctx, `
+				SELECT id, text
+				FROM semantic_chunks
+				WHERE session_id = ?
+				  AND start_ms <= ?
+				  AND end_ms >= ?
+				ORDER BY chunk_index ASC, id ASC
+			`, sessionID, segEndMs, segStartMs)
+			if err != nil {
+				return fmt.Errorf("query overlapping semantic chunks for %s/%d: %w", sessionID, seq, err)
+			}
+			for cRows.Next() {
+				var cid, ctext string
+				if err := cRows.Scan(&cid, &ctext); err != nil {
+					_ = cRows.Close()
+					return fmt.Errorf("scan overlapping semantic chunk: %w", err)
+				}
+				if strings.Contains(ctext, beforeEffective) {
+					updatedChunks = append(updatedChunks, touchedChunk{
+						id:   cid,
+						text: strings.ReplaceAll(ctext, beforeEffective, trimmed),
+					})
+				}
+			}
+			if err := cRows.Err(); err != nil {
+				_ = cRows.Close()
+				return fmt.Errorf("iterate overlapping semantic chunks: %w", err)
+			}
+			if err := cRows.Close(); err != nil {
+				return fmt.Errorf("close overlapping semantic chunks: %w", err)
+			}
+			for _, ch := range updatedChunks {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE semantic_chunks SET text = ? WHERE id = ?
+				`, ch.text, ch.id); err != nil {
+					return fmt.Errorf("refresh semantic chunk text %s: %w", ch.id, err)
+				}
+			}
+		}
+
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE sessions SET updated_at = ? WHERE id = ?
 		`, nowStr, sessionID); err != nil {
@@ -155,6 +211,42 @@ func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, s
 	}); err != nil {
 		return EditTranscriptSegmentOutput{}, err
 	}
+
+	// Best-effort re-embedding of the 1-2 touched semantic chunks so semantic search
+	// reflects the edited text immediately without failing the save if embedder is offline.
+	if len(updatedChunks) > 0 && s.searcher != nil {
+		if embedder := s.searcher.CurrentEmbedder(); embedder != nil {
+			embCtx, cancel := context.WithTimeout(ctx, manualChunkReembedTimeout)
+			defer cancel()
+			texts := make([]string, len(updatedChunks))
+			for i, ch := range updatedChunks {
+				texts[i] = ch.text
+			}
+			if embRes, embErr := embedder.Embed(embCtx, texts); embErr == nil && len(embRes.Vectors) == len(updatedChunks) {
+				_ = s.store.WriteTx(ctx, func(tx *sql.Tx) error {
+					for i, ch := range updatedChunks {
+						vec := embRes.Vectors[i]
+						if len(vec) == 0 {
+							continue
+						}
+						blob := voiceprint.EncodeVectorBlob(vec)
+						if len(blob) == 0 {
+							continue
+						}
+						if _, err := tx.ExecContext(ctx, `
+							UPDATE semantic_chunks
+							SET embedding_model = ?, embedding_dim = ?, embedding_blob = ?
+							WHERE id = ? AND text = ?
+						`, strings.TrimSpace(embRes.Model), len(vec), blob, ch.id, ch.text); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}
+		}
+	}
+
 	return out, nil
 }
 

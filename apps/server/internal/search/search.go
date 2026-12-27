@@ -113,6 +113,11 @@ func (s *Searcher) SetEmbedder(embedder provider.EmbeddingProvider) {
 	s.embMu.Unlock()
 }
 
+// CurrentEmbedder returns the active query/chunk embedding provider (or nil when disabled).
+func (s *Searcher) CurrentEmbedder() provider.EmbeddingProvider {
+	return s.currentEmbedder()
+}
+
 func (s *Searcher) currentEmbedder() provider.EmbeddingProvider {
 	if s == nil {
 		return nil

@@ -54,6 +54,26 @@ func TestExtractHotwordCandidatesFromDiff(t *testing.T) {
 	if len(punct) != 0 {
 		t.Fatalf("expected punctuation-only diff to yield 0 candidates, got %+v", punct)
 	}
+
+	// Single-character Chinese homophone fixes inside proper nouns must be mined cleanly without sentence noise.
+	hanCases := []struct {
+		before, after, wantFrom, wantTo string
+	}{
+		{"请确认飞书秒记的星火协议。", "请确认飞书妙记的星火协议。", "飞书秒记", "飞书妙记"},
+		{"我们用腾迅会议开会", "我们用腾讯会议开会", "腾迅会议", "腾讯会议"},
+		{"今天和萌结一起评审", "今天和萌姐一起评审", "萌结", "萌姐"},
+		{"飞书秒记", "飞书妙记", "飞书秒记", "飞书妙记"},
+	}
+	for _, tc := range hanCases {
+		gotHan := ExtractHotwordCandidatesFromDiff(tc.before, tc.after)
+		if len(gotHan) != 1 || gotHan[0].From != tc.wantFrom || gotHan[0].To != tc.wantTo {
+			t.Errorf("ExtractHotwordCandidatesFromDiff(%q, %q) = %+v, want [%s -> %s]", tc.before, tc.after, gotHan, tc.wantFrom, tc.wantTo)
+		}
+	}
+	// Single-char verb/casual fix bounded by particles must NOT produce noisy candidates.
+	if noisy := ExtractHotwordCandidatesFromDiff("好的，我马上改。", "好的，我马上搞。"); len(noisy) != 0 {
+		t.Fatalf("expected casual 1-char edit to yield 0 candidates, got %+v", noisy)
+	}
 }
 
 func ingestWAVBytes(t *testing.T, ctx context.Context, ing *ingest.Service, wavBytes []byte, filename, sourceType, layout string, startedAt time.Time, durMs int64) ingest.Result {
@@ -264,4 +284,126 @@ func TestWorkerSelfParticipatedDualTrackAndMonoVoiceprint(t *testing.T) {
 			t.Fatalf("mono session after voiceprint completion with [我] gallery and self_talk_ms==0 must be self_participated=false")
 		}
 	})
+
+	// Part C (P1 regression): Mono recording with [我] gallery where extractor returns insufficient_speech
+	// or low_consistency MUST NOT false-fold to self_participated=false.
+	t.Run("mono_voiceprint_degraded_status_never_false_folds", func(t *testing.T) {
+		for _, status := range []string{voiceprint.StatusInsufficientSpeech, voiceprint.StatusLowConsistency} {
+			t.Run(status, func(t *testing.T) {
+				dataDir := t.TempDir()
+				store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+				if err != nil {
+					t.Fatalf("db.Open: %v", err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+				logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+				ing, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+				if err != nil {
+					t.Fatalf("ingest.NewService: %v", err)
+				}
+
+				now := time.Date(2026, 12, 23, 11, 0, 0, 0, time.UTC)
+				// Enroll verified [我] voiceprint gallery up front.
+				vecSelf, _ := voiceprint.NormalizeL2([]float32{1, 0, 0, 0})
+				if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+					selfSpk, err := db.EnsureSelfSpeakerTx(ctx, tx, db.FormatTimestamp(now))
+					if err != nil {
+						return err
+					}
+					_, err = tx.ExecContext(ctx, `
+						INSERT INTO speaker_embeddings (
+							id, speaker_id, session_id, speaker_label, source_type, model_id,
+							dim, vector_blob, speech_ms, quality_score, verified,
+							sample_start_ms, sample_end_ms, created_at
+						) VALUES ('emb-self-global', ?, NULL, ?, 'desktop_macos', 'wespeaker-v1', 4, ?, 12000, 0.95, 1, 0, 0, ?)
+					`, selfSpk.ID, db.SelfSpeakerLabel, voiceprint.EncodeVectorBlob(vecSelf), db.FormatTimestamp(now))
+					return err
+				}); err != nil {
+					t.Fatalf("seed self gallery: %v", err)
+				}
+
+				wavPath := filepath.Join(t.TempDir(), "mono-degraded.wav")
+				writeSyntheticWAV(t, ffmpegBin, wavPath, false, "12")
+				wavBytes, _ := os.ReadFile(wavPath)
+				res := ingestWAVBytes(t, ctx, ing, wavBytes, "mono-degraded.wav", "offline_bean", "mono_mixed", now, 12000)
+
+				degradedExt := degradedVPExtractor{modelID: "wespeaker-v1", status: status}
+				w, err := NewWorker(WorkerConfig{
+					Store:   store,
+					DataDir: dataDir,
+					ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+						return []provider.ASRSegment{
+							{StartMs: 200, EndMs: 5000, Speaker: "spk_0", Text: "远端讨论了一段需求。"},
+							{StartMs: 5200, EndMs: 11000, Speaker: "spk_1", Text: "机主在嘈杂环境里补充了两句。"},
+						}, nil
+					}},
+					Voiceprint: VoiceprintConfig{
+						Enabled:   true,
+						ModelID:   "wespeaker-v1",
+						Extractor: degradedExt,
+					},
+					Now: func() time.Time { return now.Add(time.Minute) },
+				})
+				if err != nil {
+					t.Fatalf("NewWorker: %v", err)
+				}
+				for range 2 {
+					if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+						t.Fatalf("ProcessNext = (%v, %v)", ok, err)
+					}
+				}
+
+				sess, err := store.GetSession(ctx, res.SessionID)
+				if err != nil {
+					t.Fatalf("GetSession: %v", err)
+				}
+				if !sess.SelfParticipated {
+					t.Fatalf("mono session with %s speaker MUST conservatively stay self_participated=true", status)
+				}
+				var attemptStage string
+				if err := store.Reader().QueryRowContext(ctx, `
+					SELECT stage FROM voiceprint_attempts WHERE session_id = ? AND model_id = 'wespeaker-v1'
+				`, res.SessionID).Scan(&attemptStage); err != nil {
+					t.Fatalf("query voiceprint_attempts: %v", err)
+				}
+				if attemptStage != "done_partial" {
+					t.Fatalf("voiceprint_attempts.stage = %q, want done_partial", attemptStage)
+				}
+			})
+		}
+	})
+}
+
+type degradedVPExtractor struct {
+	modelID string
+	status  string
+}
+
+func (d degradedVPExtractor) Extract(_ context.Context, slices []voiceprint.SliceInput) (voiceprint.ExtractResponse, error) {
+	vecRemote, _ := voiceprint.NormalizeL2([]float32{0, 1, 0, 0})
+	results := make([]voiceprint.EmbedResult, 0, len(slices))
+	for _, sl := range slices {
+		if sl.SpeakerLabel == "spk_0" {
+			results = append(results, voiceprint.EmbedResult{
+				SpeakerLabel: sl.SpeakerLabel,
+				Status:       voiceprint.StatusOK,
+				Vector:       vecRemote,
+				SpeechMs:     8000,
+				WindowCount:  2,
+				QualityScore: 0.9,
+			})
+			continue
+		}
+		results = append(results, voiceprint.EmbedResult{
+			SpeakerLabel: sl.SpeakerLabel,
+			Status:       d.status,
+			SpeechMs:     900,
+			QualityScore: 0.1,
+		})
+	}
+	return voiceprint.ExtractResponse{ModelID: d.modelID, Dim: 4, Results: results}, nil
+}
+
+func (d degradedVPExtractor) Health(_ context.Context) voiceprint.HealthStatus {
+	return voiceprint.HealthStatus{OK: true, Mode: "cli", ModelID: d.modelID, Message: "ok"}
 }

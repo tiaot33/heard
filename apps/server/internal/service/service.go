@@ -2855,6 +2855,9 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 			if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, d.SessionID, vpSnap.modelID, nowStr); err != nil {
 				return err
 			}
+			if _, err := db.RestoreFoldedMonoSessionsWithoutSelfGalleryTx(ctx, tx); err != nil {
+				return err
+			}
 
 		case "update_title":
 			var p updateTitlePayload

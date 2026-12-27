@@ -187,6 +187,7 @@ func normalizeAndValidateHotwords(terms []string) ([]string, error) {
 				return nil, &ValidationError{Msg: fmt.Sprintf("hotword %q must not contain control characters", term)}
 			}
 		}
+		term = CollapseHotwordWhitespace(term)
 		if utf8.RuneCountInString(term) > MaxHotwordRunes {
 			return nil, &ValidationError{Msg: fmt.Sprintf("hotword exceeds %d-rune limit", MaxHotwordRunes)}
 		}

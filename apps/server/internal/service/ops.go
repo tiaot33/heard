@@ -336,6 +336,9 @@ func (s *Service) AssignSessionSpeaker(ctx context.Context, sessionID, speakerLa
 			if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, sessionID, s.voiceprintModelID(), nowStr); err != nil {
 				return err
 			}
+			if _, err := db.RestoreFoldedMonoSessionsWithoutSelfGalleryTx(ctx, tx); err != nil {
+				return err
+			}
 			out = RenameSpeakerOutput{
 				SessionID:    sessionID,
 				SpeakerLabel: speakerLabel,
@@ -425,6 +428,9 @@ func (s *Service) AssignSessionSpeaker(ctx context.Context, sessionID, speakerLa
 			}
 		}
 		if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, sessionID, vpSnap.modelID, nowStr); err != nil {
+			return err
+		}
+		if _, err := db.RestoreFoldedMonoSessionsWithoutSelfGalleryTx(ctx, tx); err != nil {
 			return err
 		}
 

@@ -180,3 +180,40 @@ func computeSessionSelfParticipatedTx(ctx context.Context, tx *sql.Tx, sessionID
 	}
 	return true, nil
 }
+
+// RestoreFoldedMonoSessionsWithoutSelfGalleryTx restores self_participated = 1 on any
+// mono session that was previously folded (self_participated = 0) when no verified
+// is_self = 1 voiceprint gallery backs its completed voiceprint_attempts anymore
+// (e.g. after unbinding or deleting the last verified [我] sample).
+func RestoreFoldedMonoSessionsWithoutSelfGalleryTx(ctx context.Context, tx *sql.Tx) (int64, error) {
+	res, err := tx.ExecContext(ctx, `
+		UPDATE sessions
+		SET self_participated = 1
+		WHERE self_participated = 0
+		  AND NOT EXISTS (
+			SELECT 1 FROM audio_assets a
+			WHERE a.session_id = sessions.id
+			  AND a.role = 'primary'
+			  AND a.channel_layout = 'dual_me_remote'
+		  )
+		  AND NOT EXISTS (
+			SELECT 1
+			FROM voiceprint_attempts va
+			WHERE va.session_id = sessions.id
+			  AND va.stage = 'done'
+			  AND EXISTS (
+				SELECT 1
+				FROM speaker_embeddings e
+				JOIN speakers spk ON spk.id = e.speaker_id
+				WHERE e.model_id = va.model_id
+				  AND e.verified = 1
+				  AND spk.is_self = 1
+			  )
+		  )
+	`)
+	if err != nil {
+		return 0, fmt.Errorf("restore folded mono sessions without self gallery: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}

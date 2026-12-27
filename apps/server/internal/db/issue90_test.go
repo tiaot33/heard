@@ -148,6 +148,65 @@ func TestHotwordMiningFilterIdempotencyAcceptAndIgnore(t *testing.T) {
 	}
 }
 
+func TestHotwordMiningWhitespaceParityGoAndSQL(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "hotword-ws.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	nowStr := FormatTimestamp(now)
+	for _, sid := range []string{"s1", "s2"} {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES (?, ?, 'offline_bean', ?, ?, 10000, 'done', ?, ?)
+		`, sid, sid, nowStr, nowStr, nowStr, nowStr); err != nil {
+			t.Fatalf("seed session %s: %v", sid, err)
+		}
+	}
+
+	// Double-spaced term recorded across 2 sessions must collapse whitespace consistently and surface.
+	if err := store.RecordCorrectionGlossaryHits(ctx, "s1", []CorrectionGlossaryHit{
+		{From: "奥格欧帕斯", To: "Ogg  Opus", Occurrences: 1},
+	}, now); err != nil {
+		t.Fatalf("RecordCorrectionGlossaryHits s1: %v", err)
+	}
+	if err := store.RecordCorrectionGlossaryHits(ctx, "s2", []CorrectionGlossaryHit{
+		{From: "奥格欧帕斯", To: "Ogg   Opus", Occurrences: 1},
+	}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("RecordCorrectionGlossaryHits s2: %v", err)
+	}
+
+	sugs, err := store.ListHotwordSuggestions(ctx, 2, 10)
+	if err != nil {
+		t.Fatalf("ListHotwordSuggestions: %v", err)
+	}
+	if len(sugs) != 1 || sugs[0].Term != "Ogg Opus" || sugs[0].OccurrenceCount != 2 {
+		t.Fatalf("expected Ogg Opus with count 2, got %+v", sugs)
+	}
+
+	// Simulate legacy uncollapsed hotword row "Ogg  Opus" already in hotwords -> must hide suggestion and dedup accept.
+	if _, err := store.Writer().ExecContext(ctx, `INSERT INTO hotwords (term, created_at) VALUES ('Ogg  Opus', ?)`, nowStr); err != nil {
+		t.Fatalf("seed legacy double-space hotword: %v", err)
+	}
+	sugsHidden, err := store.ListHotwordSuggestions(ctx, 2, 10)
+	if err != nil {
+		t.Fatalf("ListHotwordSuggestions with legacy hotword: %v", err)
+	}
+	if len(sugsHidden) != 0 {
+		t.Fatalf("expected 0 suggestions when legacy double-spaced hotword exists, got %+v", sugsHidden)
+	}
+	added, items, err := store.AcceptHotwordSuggestion(ctx, "Ogg Opus", now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("AcceptHotwordSuggestion with legacy hotword: %v", err)
+	}
+	if added != 0 || len(items) != 1 {
+		t.Fatalf("expected whitespace-normalized dedup (added=0, len=1), got added=%d len=%d", added, len(items))
+	}
+}
+
 func TestRecomputeSessionSelfParticipatedRules(t *testing.T) {
 	ctx := t.Context()
 	store, err := Open(ctx, filepath.Join(t.TempDir(), "self-part.db"))

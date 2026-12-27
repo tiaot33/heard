@@ -236,3 +236,183 @@ func TestIssue90ManualTranscriptMiningSelfParticipationAndClusterHints(t *testin
 		t.Fatal("expected dual-track s-unpart self_participated=false after unbinding [我]")
 	}
 }
+
+type termAwareTestEmbedder struct{}
+
+func (termAwareTestEmbedder) Embed(_ context.Context, texts []string) (provider.EmbeddingResult, error) {
+	vecs := make([][]float32, len(texts))
+	for i, txt := range texts {
+		if containsSubstr(txt, "Tauri") {
+			vecs[i] = []float32{0, 1, 0, 0}
+		} else {
+			vecs[i] = []float32{1, 0, 0, 0}
+		}
+	}
+	return provider.EmbeddingResult{Model: "test-emb", Vectors: vecs}, nil
+}
+
+func containsSubstr(s, sub string) bool {
+	return len(sub) > 0 && len(s) >= len(sub) && indexString(s, sub) >= 0
+}
+
+func indexString(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestIssue90ManualEditUpdatesSemanticChunksAndSelfGalleryRemovalRestoresFoldedMono(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "service-issue90-r1.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	nowStr := db.FormatTimestamp(now)
+
+	svc, err := New(store, termAwareTestEmbedder{}, WithVoiceprint(VoiceprintConfig{
+		Enabled:              true,
+		Mode:                 "local",
+		ModelID:              "wespeaker-v1",
+		Thresholds:           voiceprint.DefaultMatchThresholds(),
+		MaxSamplesPerSpeaker: 20,
+	}))
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	// Seed:
+	// - s-self: provides the ONLY verified [我] embedding for wespeaker-v1
+	// - s-mono-folded: mono session folded (self_participated=0) with voiceprint_attempts.stage='done'
+	// - s-dual-folded: dual-track silent-left session folded (self_participated=0) — must stay 0 even when self gallery removed!
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		selfSpk, err := db.EnsureSelfSpeakerTx(ctx, tx, nowStr)
+		if err != nil {
+			return err
+		}
+		rows := []struct {
+			id, layout string
+			selfPart   int
+		}{
+			{"s-self", "mono_mixed", 1},
+			{"s-mono-folded", "mono_mixed", 0},
+			{"s-dual-folded", "dual_me_remote", 0},
+		}
+		for _, r := range rows {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, self_participated, created_at, updated_at)
+				VALUES (?, ?, 'meeting', 'offline_bean', ?, ?, 15000, ?, 'done', ?, ?, ?)
+			`, r.id, r.id, nowStr, nowStr, "a-"+r.id, r.selfPart, nowStr, nowStr); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+				VALUES (?, ?, 'primary', 'offline_bean', ?, ?, ?, 15000, ?, 100, 'archive/a.ogg', '{}', ?)
+			`, "a-"+r.id, r.id, r.layout, nowStr, nowStr, "sha-"+r.id, nowStr); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, created_at)
+				VALUES (?, ?, 0, 'spk_0', 'mixed', 0, 5000, '太瑞是桌面工具。', '', ?)
+			`, r.id, "a-"+r.id, nowStr); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO session_speakers (session_id, speaker_label, speaker_id, display_name, talk_duration_ms, turn_count, talk_ratio, resolution_source, confirmed_at, updated_at)
+			VALUES ('s-self', 'spk_0', ?, '我', 5000, 1, 1.0, 'manual', ?, ?),
+			       ('s-mono-folded', 'spk_0', NULL, '', 5000, 1, 1.0, '', '', ?),
+			       ('s-dual-folded', 'spk_0', NULL, '', 5000, 1, 1.0, '', '', ?)
+		`, selfSpk.ID, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
+			VALUES ('ch-self', 's-self', 0, 0, 5000, '["spk_0"]', '我: 太瑞是桌面工具。', 'test-emb', 4, ?, ?)
+		`, voiceprint.EncodeVectorBlob([]float32{1, 0, 0, 0}), nowStr); err != nil {
+			return err
+		}
+		if err := db.UpsertSpeakerEmbeddingTx(ctx, tx, db.SpeakerEmbedding{
+			ID: "emb-only-self", SpeakerID: selfSpk.ID, SessionID: "s-self",
+			SpeakerLabel: "spk_0", SourceType: "offline_bean", ModelID: "wespeaker-v1",
+			Dim: 4, VectorBlob: voiceprint.EncodeVectorBlob([]float32{1, 0, 0, 0}),
+			SpeechMs: 10000, QualityScore: 0.95, Verified: true, CreatedAt: nowStr,
+		}, 10); err != nil {
+			return err
+		}
+		if err := db.RecordVoiceprintAttemptTx(ctx, tx, "s-mono-folded", "wespeaker-v1", "done", nowStr); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed data: %v", err)
+	}
+
+	// Regression 1 (P2 #2): Manual transcript edit updates semantic_chunks text + embedding_blob while raw text stays immutable.
+	if _, err := svc.EditTranscriptSegment(ctx, "s-self", 0, "Tauri是桌面工具。"); err != nil {
+		t.Fatalf("EditTranscriptSegment: %v", err)
+	}
+	var rawSeg, chunkText string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT text FROM transcript_segments WHERE session_id = 's-self' AND seq = 0`).Scan(&rawSeg); err != nil {
+		t.Fatalf("read raw segment: %v", err)
+	}
+	if rawSeg != "太瑞是桌面工具。" {
+		t.Fatalf("raw transcript_segments.text mutated: %q", rawSeg)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT text FROM semantic_chunks WHERE id = 'ch-self'`).Scan(&chunkText); err != nil {
+		t.Fatalf("read semantic chunk: %v", err)
+	}
+	if !containsSubstr(chunkText, "Tauri是桌面工具。") || containsSubstr(chunkText, "太瑞") {
+		t.Fatalf("semantic_chunks.text not updated after manual edit: %q", chunkText)
+	}
+	sr, err := svc.SearchMemories(ctx, SearchMemoriesInput{Query: "Tauri", Limit: 5})
+	if err != nil {
+		t.Fatalf("SearchMemories(Tauri): %v", err)
+	}
+	if len(sr.Results) == 0 || !containsSubstr(sr.Results[0].Snippet, "Tauri") || sr.Results[0].MatchType != "hybrid" {
+		t.Fatalf("expected hybrid search hit with re-embedded Tauri snippet, got %+v", sr.Results)
+	}
+
+	// Regression 2 (P2 #3): Unbinding [我] on s-self drops the last verified [我] sample -> s-mono-folded restores to self_participated=true,
+	// while dual-track s-dual-folded stays false!
+	if _, err := svc.AssignSessionSpeaker(ctx, "s-self", "spk_0", AssignSpeakerInput{Unbind: true}); err != nil {
+		t.Fatalf("AssignSessionSpeaker unbind: %v", err)
+	}
+	monoAfterUnbind, err := svc.GetSessionOverview(ctx, "s-mono-folded")
+	if err != nil {
+		t.Fatalf("GetSessionOverview(s-mono-folded): %v", err)
+	}
+	if !monoAfterUnbind.SelfParticipated {
+		t.Fatal("s-mono-folded must restore to self_participated=true when last verified [我] sample is unbound")
+	}
+	dualAfterUnbind, err := svc.GetSessionOverview(ctx, "s-dual-folded")
+	if err != nil {
+		t.Fatalf("GetSessionOverview(s-dual-folded): %v", err)
+	}
+	if dualAfterUnbind.SelfParticipated {
+		t.Fatal("dual-track s-dual-folded must remain self_participated=false even when mono [我] gallery is empty")
+	}
+
+	// Re-enroll [我] sample and re-fold s-mono-folded, then test DeleteVoiceprintEmbedding path too!
+	if _, err := svc.AssignSessionSpeaker(ctx, "s-self", "spk_0", AssignSpeakerInput{MarkSelf: true}); err != nil {
+		t.Fatalf("AssignSessionSpeaker mark_self: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET self_participated = 0 WHERE id = 's-mono-folded'`); err != nil {
+		t.Fatalf("refold s-mono-folded: %v", err)
+	}
+	if _, err := svc.DeleteVoiceprintEmbedding(ctx, "emb-only-self"); err != nil {
+		t.Fatalf("DeleteVoiceprintEmbedding: %v", err)
+	}
+	monoAfterDel, err := svc.GetSessionOverview(ctx, "s-mono-folded")
+	if err != nil {
+		t.Fatalf("GetSessionOverview(s-mono-folded) after delete: %v", err)
+	}
+	if !monoAfterDel.SelfParticipated {
+		t.Fatal("s-mono-folded must restore to self_participated=true when last verified [我] embedding is deleted")
+	}
+}
