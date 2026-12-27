@@ -27,12 +27,12 @@
 
 ## 2. 默认模型栈、内存档位与许可证
 
-所有模型默认缓存在 `~/.cache/heard-local-infer/models/`，支持 `HF_ENDPOINT=https://hf-mirror.com` 镜像加速及本机 HuggingFace 缓存软链复用。
+所有模型默认缓存在 `~/.cache/heard-local-infer/models/`，支持 `HF_ENDPOINT=https://hf-mirror.com` 镜像加速及本机 HuggingFace 缓存软链复用。若镜像站返回 `HTTP 429` 限流，下载器会自动按 `Retry-After` 或指数退避重试；若仍被限流，请取消设置 `HF_ENDPOINT`（或设为 `https://huggingface.co`）回退直连，或配置 `HF_TOKEN`。
 
 | 角色 | 默认仓库 / 文件 | 体积 | 许可证 | 说明 |
 |---|---|---:|---|---|
-| **主 ASR + 原生说话人分离** | `cstr/vibevoice-asr-GGUF` / `vibevoice-asr-q4_k.gguf` | ~4.59 GB | **MIT** | 默认推荐档位（`Q4_K_M`）；追求极致精度可设 `model_file: "vibevoice-asr-q8_0.gguf"`（~9.01 GB） |
-| **词级时间戳对齐器** | `cstr/qwen3-forced-aligner-0.6b-GGUF` / `qwen3-forced-aligner-0.6b-q4_k.gguf` | ~504 MB | **Apache-2.0** | 仅对洁净非占位段通过 `--align-only` 调用；置空 `aligner_file: ""` 可关闭 |
+| **主 ASR + 原生说话人分离** | `cstr/vibevoice-asr-GGUF` / `vibevoice-asr-q4_k.gguf` | ~4.59 GB | **MIT** | **16 GB 机器推荐**默认档位（`Q4_K_M`）；**Apple Silicon ≥32 GB 统一内存强烈推荐**切换 `model_file: "vibevoice-asr-q8_0.gguf"`（~9.01 GB，Metal 实测速度比 `q4_k` 快 ~2× 且精度更高） |
+| **词级时间戳对齐器** | `cstr/qwen3-forced-aligner-0.6b-GGUF` / `qwen3-forced-aligner-0.6b-q4_k.gguf` | ~504 MB | **Apache-2.0** | 仅对洁净非占位段通过 `--align-only`（16 kHz）调用；置空 `aligner_file: ""` 可关闭 |
 
 > **备选后处理分离器许可说明**：当 `models.backend` 设为 16 kHz 通用后端（如 `qwen3`、`firered-asr`）并启用 `models.diarize_method: foxnose` 时，CrispASR 会拉取 `wespeaker-resnet34-lm.gguf`（**CC-BY-4.0**，需署名）；启用 `sortformer` 时会拉取 `Nemotron-3-Diarization`（**OpenMDW-1.1**）。默认 `vibevoice` + `diarize_method: native` 不使用上述模型。
 
@@ -103,4 +103,5 @@ docker run -d --name heard-local-infer --restart unless-stopped --gpus all \
 
 - **退出码 `2`**：配置校验失败（未知 YAML 键、非回环地址缺少 `auth.api_key` 或参数越界），查看 `stderr` 定位字段。
 - **某段响应中缺少 `words` 数组**：当分段包含 `[Hard Speech]` / `[Environmental Sounds]` 等占位符、单段超过 110 秒，或快速中文音节触发 Qwen3-ForcedAligner `RC=10` 零时长坍缩时，服务会自动无损降级为段级时间轴，属正常保护行为。
+- **镜像站下载报 `HTTP 429` 限流**：下载器会自动遵循 `Retry-After` 或指数退避重试 3 次；若国内镜像（如 `hf-mirror.com`）持续限流，可移除 `HF_ENDPOINT`（或设为 `HF_ENDPOINT=https://huggingface.co`）回退直连，或设置 `HF_TOKEN`。
 - **离线环境启动报错**：设 `models.auto_download: false` 并提前放置 `crispasr`（`models.crispasr_bin`）与所需 GGUF 文件。

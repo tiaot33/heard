@@ -897,7 +897,7 @@ func (w *Worker) runPipeline(ctx context.Context, rt *workerRuntime, job db.Job)
 
 			if useDualSplit {
 				trackDurMs := max(asset.DurationMs, probedDurationMs)
-				snap, err = w.runDualTrackASR(ctx, rt, job, asset, leftPath, rightPath, leftSilent, leftDone, rightDone, trackDurMs, offsetMs, hotwords, nowStr, tmpDir)
+				snap, err = w.runDualTrackASR(ctx, rt, sess, job, asset, leftPath, rightPath, leftSilent, leftDone, rightDone, trackDurMs, offsetMs, hotwords, nowStr, tmpDir)
 				if err != nil {
 					return err
 				}
@@ -937,6 +937,7 @@ func (w *Worker) runPipeline(ctx context.Context, rt *workerRuntime, job db.Job)
 						}
 					}
 				}
+				rawSegs = w.stitchMultiWindowSpeakers(ctx, rt, sess, asset, ChannelMixed, offsetMs, rawSegs)
 				assetSegments := NormalizeMixedSegments(job.SessionID, rawSegs, nowStr)
 				for i := range assetSegments {
 					assetSegments[i].AssetID = asset.ID
@@ -2132,6 +2133,7 @@ func (w *Worker) finalizeCheckpointedDualTrack(ctx context.Context, job db.Job, 
 func (w *Worker) runDualTrackASR(
 	ctx context.Context,
 	rt *workerRuntime,
+	sess db.Session,
 	job db.Job,
 	asset db.AudioAsset,
 	leftPath, rightPath string,
@@ -2140,6 +2142,14 @@ func (w *Worker) runDualTrackASR(
 	hotwords []string,
 	nowStr, tmpDir string,
 ) (db.SessionTranscriptSnapshot, error) {
+	transcribeRight := func(callCtx context.Context) ([]provider.ASRSegment, error) {
+		rightSegs, err := w.transcribeSingleTrack(callCtx, rt, rightPath, trackDurMs, true, hotwords, tmpDir)
+		if err != nil {
+			return nil, err
+		}
+		return w.stitchMultiWindowSpeakers(callCtx, rt, sess, asset, ChannelRight, offsetMs, rightSegs), nil
+	}
+
 	if leftSilent {
 		w.logger.Info("skipping ASR for silent left track",
 			"job_id", job.ID,
@@ -2154,7 +2164,7 @@ func (w *Worker) runDualTrackASR(
 			}
 			assetSegments = segs
 		} else {
-			rightSegs, trErr := w.transcribeSingleTrack(ctx, rt, rightPath, trackDurMs, true, hotwords, tmpDir)
+			rightSegs, trErr := transcribeRight(ctx)
 			if trErr != nil {
 				return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe right track: %w", trErr)
 			}
@@ -2169,7 +2179,7 @@ func (w *Worker) runDualTrackASR(
 			"session_id", job.SessionID,
 			"asset_id", asset.ID,
 		)
-		rightSegs, err := w.transcribeSingleTrack(ctx, rt, rightPath, trackDurMs, true, hotwords, tmpDir)
+		rightSegs, err := transcribeRight(ctx)
 		if err != nil {
 			return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe right track: %w", err)
 		}
@@ -2207,7 +2217,7 @@ func (w *Worker) runDualTrackASR(
 			return db.SessionTranscriptSnapshot{}, err
 		}
 
-		rightSegs, err := w.transcribeSingleTrack(ctx, rt, rightPath, trackDurMs, true, hotwords, tmpDir)
+		rightSegs, err := transcribeRight(ctx)
 		if err != nil {
 			return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe right track: %w", err)
 		}
@@ -2245,7 +2255,7 @@ func (w *Worker) runDualTrackASR(
 		}
 	})
 	wg.Go(func() {
-		rightSegs, rightErr = w.transcribeSingleTrack(subCtx, rt, rightPath, trackDurMs, true, hotwords, tmpDir)
+		rightSegs, rightErr = transcribeRight(subCtx)
 		if rightErr != nil {
 			recordErr("right", rightErr)
 		}

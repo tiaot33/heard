@@ -127,12 +127,12 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    In["已落盘上传音频 + 请求参数\n(response_format / language / prompt)"] --> Decode["1. 流式音频解码校验 (audio.rs)\n同步写私有 16kHz pcm.f32 获取精确时长与峰值\n(留存原始上传文件供 VibeVoice 24kHz 原生解码;\n/transcriptions >6h 返 413)"]
+    In["已落盘上传音频 + 请求参数\n(response_format / language / prompt)"] --> Decode["1. 流式音频解码校验 (audio.rs)\n按后端原生采样率写私有 pcm.f32 获取精确时长与峰值\n(vibevoice 直解 24 kHz; 其余后端直解 16 kHz;\n/transcriptions >6h 返 413)"]
     Decode --> Gate{"2. 静音门控\n(peak < 1e-6 或含非有限值?)"}
     Gate -->|"是（纯零/异常静音）"| Empty["直接短路返回 segments: []\n(不拉起 CrispASR 子进程)"]
     Gate -->|"否（有效音频）"| Route{"3. 按 models.backend 分流"}
 
-    Route -->|"vibevoice (默认)\n规避 v0.8.61 --server 16k→24k Bug"| VV["4A. CrispASR CLI 单遍转写 + 原生分离\n• --backend vibevoice --lid-backend off --chunk-seconds 0 -oj\n• stdin=null (防交互提示下载 ggml-tiny.bin 卡死)\n• 热词走 --context (VibeVoice 忽略 --hotwords)\n• 绝不直接挂 -am (防 24k→16k 对齐拉伸)\n• 进程结束即释放全部 GPU/系统内存"]
+    Route -->|"vibevoice (默认)\n规避 v0.8.61 --server 16k→24k Bug"| VV["4A. CrispASR CLI 单遍转写 + 原生分离\n• 直通 24 kHz 原生 WAV (不经 16 kHz 二次重采样)\n• --backend vibevoice --lid-backend off --chunk-seconds 0 -n <cap> -oj\n• stdin=null (防交互提示下载 ggml-tiny.bin 卡死)\n• 热词走 --context (VibeVoice 忽略 --hotwords)\n• 绝不直接挂 -am (防 24k→16k 对齐拉伸)\n• 进程结束即释放全部 GPU/系统内存"]
     Route -->|"其他 16 kHz 后端\n(qwen3 / firered-asr 等)"| Srv16["4B. 托管 crispasr --server (127.0.0.1)\n• 按需拉起 + /health 探测\n• POST /v1/audio/transcriptions\n• 闲置 idle_unload_sec 强杀归还内存"]
 
     VV --> Norm["5. 输出规范化 (pipeline.rs)\n• 归一化 Speaker 0 / A / B -> spk_0 / spk_1\n• 单调钳位 ms 精度"]
@@ -250,6 +250,7 @@ sequenceDiagram
 
 | 维度 | 实测结果 | 说明 |
 |---|---|---|
+| **Apple Silicon 分档推荐** | **≥32 GB 推 `Q8_0`，16 GB 推 `Q4_K_M`** | Metal 实测 `vibevoice-asr-q8_0.gguf`（~9.01 GB，约 16.0s）比 `vibevoice-asr-q4_k.gguf`（~4.59 GB，约 29.1s）快约 **2×** 且精度更高；16 GB 机器保留默认 `Q4_K_M` 以留足内存余量 |
 | **磁盘占用（默认 `Q4_K_M` 档）** | 约 **5.1 GB** | `vibevoice-asr-q4_k.gguf`（4.59 GB）+ `qwen3-forced-aligner-0.6b-q4_k.gguf`（504 MB）+ `crispasr` 二进制 |
 | **空载待机内存** | RSS **~10 MB** 级 | `vibevoice` CLI 子进程每次请求结束即退出归还 100% GPU/系统内存；16 kHz `--server` 闲置满 `idle_unload_sec` 自动强杀释放 |
 | **端到端转写 + 词级对齐（双语/含 1.5s 噪声测试样本）** | **200 OK**，精确 24 kHz 转写 + `spk_0` 归一化 + 16 个单调词级时间戳 | 跨越 1.5s 粉红噪声的词时间戳连续准确（`today.` 止 `2.64s` → `Let` 起 `4.32s` → `carefully.` 止 `7.76s`） |

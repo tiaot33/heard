@@ -11,9 +11,16 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
+pub const VIBEVOICE_SAMPLE_RATE: u32 = 24_000;
 pub const SILENCE_PEAK_THRESHOLD: f32 = 1e-6;
-pub const MAX_AUDIO_SAMPLES: usize = 16_000 * 3600 * 6; // 6 hours @ 16 kHz ceiling
+pub const MAX_AUDIO_DURATION_SEC: usize = 3600 * 6; // 6 hours ceiling
+pub const MAX_AUDIO_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * MAX_AUDIO_DURATION_SEC; // 6 hours @ 16 kHz
+pub const MAX_AUDIO_SAMPLES_24K: usize = VIBEVOICE_SAMPLE_RATE as usize * MAX_AUDIO_DURATION_SEC; // 6 hours @ 24 kHz
 const MAX_FFMPEG_STDERR_BYTES: usize = 16 * 1024;
+
+pub const fn max_audio_samples_for_rate(sample_rate: u32) -> usize {
+    (sample_rate as usize).saturating_mul(MAX_AUDIO_DURATION_SEC)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaFormat {
@@ -729,10 +736,11 @@ async fn wait_until_cancelled(cancel: &AtomicBool) {
     }
 }
 
-/// Metadata for a decoded 16 kHz mono f32le PCM file stored privately on disk.
+/// Metadata for a decoded mono f32le PCM file stored privately on disk.
 #[derive(Debug, Clone)]
 pub struct DecodedPcmFile {
     pub path: PathBuf,
+    pub sample_rate: u32,
     pub sample_count: usize,
     pub duration_sec: f64,
     pub peak: f32,
@@ -825,10 +833,10 @@ pub fn read_pcm_f32_range(
         return Ok(Vec::new());
     }
     let count = end_sample - start_sample;
-    if count > MAX_AUDIO_SAMPLES {
+    if count > MAX_AUDIO_SAMPLES_24K {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("PCM slice count {count} exceeds maximum {MAX_AUDIO_SAMPLES}"),
+            format!("PCM slice count {count} exceeds maximum {MAX_AUDIO_SAMPLES_24K}"),
         ));
     }
     let mut f = File::open(path)?;
@@ -903,6 +911,32 @@ pub fn read_pcm_f32_file_bounded(
     Ok(out)
 }
 
+/// Streams audio decoding directly into a private raw little-endian `f32` PCM file on disk at
+/// `target_sample_rate` Hz (e.g. 24 kHz native for VibeVoice, 16 kHz for 16 kHz backends) so the
+/// HTTP parent process holds only ~64 KiB of RAM instead of allocating a full `Vec<f32>`.
+#[allow(clippy::too_many_arguments)]
+pub async fn decode_audio_mono_to_file_async(
+    src_path: &Path,
+    format: MediaFormat,
+    dest_pcm_path: &Path,
+    target_sample_rate: u32,
+    ffmpeg_bin: &str,
+    cancel: &Arc<AtomicBool>,
+    decode_timeout: Duration,
+) -> Result<DecodedPcmFile, AudioError> {
+    decode_audio_mono_to_file_bounded_async(
+        src_path,
+        format,
+        dest_pcm_path,
+        target_sample_rate,
+        ffmpeg_bin,
+        max_audio_samples_for_rate(target_sample_rate),
+        cancel,
+        decode_timeout,
+    )
+    .await
+}
+
 /// Streams audio decoding directly into a private raw little-endian `f32` PCM file on disk so
 /// the HTTP parent process holds only ~64 KiB of RAM instead of allocating a full `Vec<f32>`.
 pub async fn decode_audio_16k_mono_to_file_async(
@@ -913,10 +947,11 @@ pub async fn decode_audio_16k_mono_to_file_async(
     cancel: &Arc<AtomicBool>,
     decode_timeout: Duration,
 ) -> Result<DecodedPcmFile, AudioError> {
-    decode_audio_16k_mono_to_file_bounded_async(
+    decode_audio_mono_to_file_bounded_async(
         src_path,
         format,
         dest_pcm_path,
+        TARGET_SAMPLE_RATE,
         ffmpeg_bin,
         MAX_AUDIO_SAMPLES,
         cancel,
@@ -932,6 +967,31 @@ pub async fn decode_audio_16k_mono_to_file_bounded_async(
     src_path: &Path,
     format: MediaFormat,
     dest_pcm_path: &Path,
+    ffmpeg_bin: &str,
+    max_samples: usize,
+    cancel: &Arc<AtomicBool>,
+    decode_timeout: Duration,
+) -> Result<DecodedPcmFile, AudioError> {
+    decode_audio_mono_to_file_bounded_async(
+        src_path,
+        format,
+        dest_pcm_path,
+        TARGET_SAMPLE_RATE,
+        ffmpeg_bin,
+        max_samples,
+        cancel,
+        decode_timeout,
+    )
+    .await
+}
+
+/// Bounded streaming mono decoder targeting `target_sample_rate` Hz.
+#[allow(clippy::too_many_arguments)]
+pub async fn decode_audio_mono_to_file_bounded_async(
+    src_path: &Path,
+    format: MediaFormat,
+    dest_pcm_path: &Path,
+    target_sample_rate: u32,
     ffmpeg_bin: &str,
     max_samples: usize,
     cancel: &Arc<AtomicBool>,
@@ -954,9 +1014,10 @@ pub async fn decode_audio_16k_mono_to_file_bounded_async(
         let out_path = dest_pcm_path.to_path_buf();
         let cancel_blocking = Arc::clone(cancel);
         let native_res = tokio::task::spawn_blocking(move || {
-            try_stream_native_wav_16k_pcm16_to_file(
+            try_stream_native_wav_pcm16_to_file(
                 &wav_path,
                 &out_path,
+                target_sample_rate,
                 max_samples,
                 &cancel_blocking,
             )
@@ -978,6 +1039,7 @@ pub async fn decode_audio_16k_mono_to_file_bounded_async(
     let decoded = decode_via_ffmpeg_to_file_async(
         src_path,
         dest_pcm_path,
+        target_sample_rate,
         ffmpeg_bin,
         max_samples,
         cancel,
@@ -994,9 +1056,10 @@ pub async fn decode_audio_16k_mono_to_file_bounded_async(
     Ok(decoded)
 }
 
-fn try_stream_native_wav_16k_pcm16_to_file(
+fn try_stream_native_wav_pcm16_to_file(
     src_path: &Path,
     dest_pcm_path: &Path,
+    target_sample_rate: u32,
     max_samples: usize,
     cancel: &AtomicBool,
 ) -> Result<Option<DecodedPcmFile>, AudioError> {
@@ -1083,8 +1146,11 @@ fn try_stream_native_wav_16k_pcm16_to_file(
                     "WAV data chunk encountered before fmt chunk".to_owned(),
                 ));
             };
+            let native_direct = sample_rate == target_sample_rate;
+            let native_upsample_16k_to_24k =
+                sample_rate == TARGET_SAMPLE_RATE && target_sample_rate == VIBEVOICE_SAMPLE_RATE;
             if format_tag != 1
-                || sample_rate != TARGET_SAMPLE_RATE
+                || (!native_direct && !native_upsample_16k_to_24k)
                 || bits_per_sample != 16
                 || (channels != 1 && channels != 2)
             {
@@ -1115,9 +1181,14 @@ fn try_stream_native_wav_16k_pcm16_to_file(
                 ));
             }
             let n_frames = to_read / bytes_per_frame;
-            if n_frames > max_samples {
+            let expected_out_frames = if native_upsample_16k_to_24k {
+                (n_frames.saturating_mul(3)).div_ceil(2)
+            } else {
+                n_frames
+            };
+            if expected_out_frames > max_samples {
                 return Err(AudioError::PayloadTooLarge(format!(
-                    "WAV duration exceeds maximum ({n_frames} > {max_samples} samples @ 16 kHz)"
+                    "WAV duration exceeds maximum ({expected_out_frames} > {max_samples} samples @ {target_sample_rate} Hz)"
                 )));
             }
 
@@ -1127,9 +1198,14 @@ fn try_stream_native_wav_16k_pcm16_to_file(
             let mut cleanup = FileCleanupGuard::new(dest_pcm_path.to_path_buf());
             let mut writer = BufWriter::with_capacity(128 * 1024, out_f);
             let mut in_buf = vec![0u8; 64 * 1024];
-            let mut out_buf = Vec::with_capacity(128 * 1024);
+            let mut mono_buf: Vec<f32> = Vec::with_capacity(32 * 1024);
+            let mut out_buf = Vec::with_capacity(192 * 1024);
             let mut remaining = to_read;
             let mut peak = 0.0_f32;
+            let mut written_samples = 0usize;
+            // State for exact 2:3 (16 kHz -> 24 kHz) linear upsampling across streaming chunks.
+            let mut prev_sample: Option<f32> = None;
+            let mut odd_carry: Option<f32> = None;
             const SCALE: f32 = 1.0 / 32768.0;
 
             while remaining > 0 {
@@ -1140,12 +1216,12 @@ fn try_stream_native_wav_16k_pcm16_to_file(
                 let want = want - (want % bytes_per_frame);
                 r.read_exact(&mut in_buf[..want])
                     .map_err(|e| AudioError::InvalidAudio(format!("truncated WAV PCM data: {e}")))?;
-                out_buf.clear();
+                mono_buf.clear();
                 if channels == 1 {
                     for &chunk in in_buf[..want].as_chunks::<2>().0 {
                         let s = (f32::from(i16::from_le_bytes(chunk)) * SCALE).clamp(-1.0, 1.0);
                         peak = peak.max(s.abs());
-                        out_buf.extend_from_slice(&s.to_le_bytes());
+                        mono_buf.push(s);
                     }
                 } else {
                     for &frame in in_buf[..want].as_chunks::<4>().0 {
@@ -1154,24 +1230,83 @@ fn try_stream_native_wav_16k_pcm16_to_file(
                         let s = ((f32::from(left) + f32::from(right)) * (0.5 * SCALE))
                             .clamp(-1.0, 1.0);
                         peak = peak.max(s.abs());
-                        out_buf.extend_from_slice(&s.to_le_bytes());
+                        mono_buf.push(s);
                     }
                 }
-                writer
-                    .write_all(&out_buf)
-                    .map_err(|e| AudioError::StorageIo(format!("failed writing PCM temp file: {e}")))?;
+
+                out_buf.clear();
+                if native_direct {
+                    for &s in &mono_buf {
+                        out_buf.extend_from_slice(&s.to_le_bytes());
+                    }
+                    written_samples += mono_buf.len();
+                } else {
+                    // Pure-Rust 16 kHz -> 24 kHz (2:3) linear upsampling for native 16 kHz WAVs
+                    // when VibeVoice runs in 24 kHz mode without requiring external ffmpeg.
+                    let mut idx = 0usize;
+                    if let Some(first) = odd_carry.take()
+                        && !mono_buf.is_empty()
+                    {
+                        let second = mono_buf[0];
+                        let p = prev_sample.unwrap_or(first);
+                        let y0 = (p * (1.0 / 3.0) + first * (2.0 / 3.0)).clamp(-1.0, 1.0);
+                        let y1 = (first * (2.0 / 3.0) + second * (1.0 / 3.0)).clamp(-1.0, 1.0);
+                        let y2 = second.clamp(-1.0, 1.0);
+                        for y in [y0, y1, y2] {
+                            out_buf.extend_from_slice(&y.to_le_bytes());
+                        }
+                        written_samples += 3;
+                        prev_sample = Some(second);
+                        idx = 1;
+                    }
+                    while idx + 1 < mono_buf.len() {
+                        let a = mono_buf[idx];
+                        let b = mono_buf[idx + 1];
+                        let p = prev_sample.unwrap_or(a);
+                        let y0 = (p * (1.0 / 3.0) + a * (2.0 / 3.0)).clamp(-1.0, 1.0);
+                        let y1 = (a * (2.0 / 3.0) + b * (1.0 / 3.0)).clamp(-1.0, 1.0);
+                        let y2 = b.clamp(-1.0, 1.0);
+                        for y in [y0, y1, y2] {
+                            out_buf.extend_from_slice(&y.to_le_bytes());
+                        }
+                        written_samples += 3;
+                        prev_sample = Some(b);
+                        idx += 2;
+                    }
+                    if idx < mono_buf.len() {
+                        odd_carry = Some(mono_buf[idx]);
+                    }
+                }
+                if !out_buf.is_empty() {
+                    writer.write_all(&out_buf).map_err(|e| {
+                        AudioError::StorageIo(format!("failed writing PCM temp file: {e}"))
+                    })?;
+                }
                 remaining -= want;
+            }
+            if let Some(last) = odd_carry.take() {
+                let p = prev_sample.unwrap_or(last);
+                let y0 = (p * (1.0 / 3.0) + last * (2.0 / 3.0)).clamp(-1.0, 1.0);
+                let y1 = last.clamp(-1.0, 1.0);
+                out_buf.clear();
+                out_buf.extend_from_slice(&y0.to_le_bytes());
+                out_buf.extend_from_slice(&y1.to_le_bytes());
+                writer.write_all(&out_buf).map_err(|e| {
+                    AudioError::StorageIo(format!("failed writing PCM temp file: {e}"))
+                })?;
+                written_samples += 2;
             }
             writer
                 .flush()
                 .map_err(|e| AudioError::StorageIo(format!("failed flushing PCM temp file: {e}")))?;
             cleanup.disarm();
 
-            let duration_sec = n_frames as f64 / f64::from(TARGET_SAMPLE_RATE);
+            let duration_sec = written_samples as f64 / f64::from(target_sample_rate);
             let is_silent = !peak.is_finite() || peak < SILENCE_PEAK_THRESHOLD;
             return Ok(Some(DecodedPcmFile {
                 path: dest_pcm_path.to_path_buf(),
-                sample_count: n_frames,
+                sample_rate: target_sample_rate,
+                sample_count: written_samples,
                 duration_sec,
                 peak,
                 is_silent,
@@ -1224,15 +1359,17 @@ impl Drop for ChildReapGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn decode_via_ffmpeg_to_file_async(
     src_path: &Path,
     dest_pcm_path: &Path,
+    target_sample_rate: u32,
     ffmpeg_bin: &str,
     max_samples: usize,
     cancel: &AtomicBool,
     decode_timeout: Duration,
 ) -> Result<DecodedPcmFile, AudioError> {
-    let mut child = spawn_ffmpeg_pcm_child(src_path, ffmpeg_bin)?;
+    let mut child = spawn_ffmpeg_pcm_child_at_rate(src_path, ffmpeg_bin, target_sample_rate)?;
     let mut stdout = child
         .stdout
         .take()
@@ -1296,7 +1433,7 @@ async fn decode_via_ffmpeg_to_file_async(
             let (chunks, rem) = slice.as_chunks::<4>();
             if sample_count.saturating_add(chunks.len()) > max_samples {
                 return Err(AudioError::PayloadTooLarge(format!(
-                    "decoded audio exceeds maximum ({max_samples} samples @ 16 kHz)"
+                    "decoded audio exceeds maximum ({max_samples} samples @ {target_sample_rate} Hz)"
                 )));
             }
             for &b in chunks {
@@ -1353,10 +1490,11 @@ async fn decode_via_ffmpeg_to_file_async(
             ));
         }
 
-        let duration_sec = sample_count as f64 / f64::from(TARGET_SAMPLE_RATE);
+        let duration_sec = sample_count as f64 / f64::from(target_sample_rate);
         let is_silent = !all_finite || !peak.is_finite() || peak < SILENCE_PEAK_THRESHOLD;
         Ok(DecodedPcmFile {
             path: dest_pcm_path.to_path_buf(),
+            sample_rate: target_sample_rate,
             sample_count,
             duration_sec,
             peak: if all_finite { peak } else { f32::NAN },
@@ -1849,6 +1987,14 @@ fn spawn_ffmpeg_pcm_child(
     path: &Path,
     ffmpeg_bin: &str,
 ) -> Result<tokio::process::Child, AudioError> {
+    spawn_ffmpeg_pcm_child_at_rate(path, ffmpeg_bin, TARGET_SAMPLE_RATE)
+}
+
+fn spawn_ffmpeg_pcm_child_at_rate(
+    path: &Path,
+    ffmpeg_bin: &str,
+    target_sample_rate: u32,
+) -> Result<tokio::process::Child, AudioError> {
     tokio::process::Command::new(ffmpeg_bin)
         .arg("-nostdin")
         .arg("-hide_banner")
@@ -1862,7 +2008,7 @@ fn spawn_ffmpeg_pcm_child(
         .arg("-ac")
         .arg("1")
         .arg("-ar")
-        .arg("16000")
+        .arg(target_sample_rate.to_string())
         .arg("-f")
         .arg("f32le")
         .arg("-acodec")
@@ -1876,13 +2022,126 @@ fn spawn_ffmpeg_pcm_child(
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 AudioError::DecoderUnavailable(format!(
-                    "ffmpeg binary {:?} not found; required for compressed or non-16kHz audio",
+                    "ffmpeg binary {:?} not found; required for compressed or non-{target_sample_rate}Hz audio",
                     ffmpeg_bin
                 ))
             } else {
                 AudioError::DecoderUnavailable(format!("failed to invoke ffmpeg: {e}"))
             }
         })
+}
+
+/// Anti-aliased streaming 24 kHz -> 16 kHz (3:2) mono f32le PCM downsampler used when
+/// VibeVoice runs at native 24 kHz and Qwen3-ForcedAligner subsequently requires 16 kHz PCM.
+/// Uses a Hann-windowed sinc low-pass kernel (fc = 7.2 kHz < 8 kHz Nyquist) in bounded RAM.
+pub fn resample_pcm_f32_file_24k_to_16k(
+    src_24k: &Path,
+    sample_count_24k: usize,
+    dst_16k: &Path,
+    cancel: &AtomicBool,
+    shutdown: &AtomicBool,
+) -> Result<usize, AudioError> {
+    if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+        return Err(AudioError::Cancelled);
+    }
+    if sample_count_24k == 0 {
+        return Ok(0);
+    }
+
+    const HALF_TAPS: isize = 7; // 15-tap kernel covering [-7..=7]
+    const FC: f64 = 0.30; // 7.2 kHz / 24 kHz cutoff
+    let build_kernel = |phase: f64| -> Vec<f32> {
+        let mut weights = Vec::with_capacity((HALF_TAPS * 2 + 1) as usize);
+        let mut sum = 0.0_f64;
+        let radius = HALF_TAPS as f64 + 1.0;
+        for k in -HALF_TAPS..=HALF_TAPS {
+            let x = (k as f64) - phase;
+            let sinc = if x.abs() < 1e-9 {
+                2.0 * FC
+            } else {
+                (2.0 * std::f64::consts::PI * FC * x).sin() / (std::f64::consts::PI * x)
+            };
+            let w_pos = (x + radius) / (2.0 * radius);
+            let hann = if (0.0..=1.0).contains(&w_pos) {
+                0.5 * (1.0 - (2.0 * std::f64::consts::PI * w_pos).cos())
+            } else {
+                0.0
+            };
+            let val = sinc * hann;
+            weights.push(val);
+            sum += val;
+        }
+        let inv = if sum.abs() > 1e-12 { 1.0 / sum } else { 1.0 };
+        weights.into_iter().map(|v| (v * inv) as f32).collect()
+    };
+    let k_even = build_kernel(0.0); // evaluates at integer position i
+    let k_odd = build_kernel(0.5); // evaluates at half-integer position i + 1.5 (centered on i+1 with +0.5)
+
+    let out_count = (sample_count_24k.saturating_mul(2)) / 3;
+    if out_count == 0 {
+        return Ok(0);
+    }
+
+    let out_f = open_private_file_create(dst_16k, false)
+        .map_err(|e| AudioError::StorageIo(format!("failed creating 16k align PCM file: {e}")))?;
+    let mut cleanup = FileCleanupGuard::new(dst_16k.to_path_buf());
+    let mut writer = BufWriter::with_capacity(128 * 1024, out_f);
+
+    const CHUNK_OUT_PAIRS: usize = 8192; // 16,384 output samples (24,576 input samples) per block
+    let halo = HALF_TAPS as usize + 2;
+    let mut out_bytes = Vec::with_capacity(CHUNK_OUT_PAIRS * 2 * 4);
+    let mut written = 0usize;
+
+    let mut out_idx = 0usize;
+    while out_idx < out_count {
+        if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+            return Err(AudioError::Cancelled);
+        }
+        let block_out_end = (out_idx + CHUNK_OUT_PAIRS * 2).min(out_count);
+        let first_in = (out_idx / 2) * 3;
+        let last_in = ((block_out_end - 1) / 2) * 3 + 2;
+        let read_start = first_in.saturating_sub(halo);
+        let read_end = (last_in + halo + 1).min(sample_count_24k);
+
+        let chunk = read_pcm_f32_range(src_24k, read_start, read_end)
+            .map_err(|e| AudioError::StorageIo(format!("failed reading 24k PCM for aligner: {e}")))?;
+        let sample_at = |pos: isize| -> f32 {
+            let clamped = pos.clamp(0, (sample_count_24k - 1) as isize) as usize;
+            chunk[clamped.saturating_sub(read_start).min(chunk.len() - 1)]
+        };
+
+        out_bytes.clear();
+        for o in out_idx..block_out_end {
+            let pair = (o / 2) as isize;
+            let (center, kernel) = if o % 2 == 0 {
+                (pair * 3, &k_even)
+            } else {
+                (pair * 3 + 1, &k_odd)
+            };
+            let mut acc = 0.0_f32;
+            for (ti, &w) in kernel.iter().enumerate() {
+                let offset = ti as isize - HALF_TAPS;
+                acc += w * sample_at(center + offset);
+            }
+            let clamped = if acc.is_finite() {
+                acc.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            out_bytes.extend_from_slice(&clamped.to_le_bytes());
+            written += 1;
+        }
+        writer
+            .write_all(&out_bytes)
+            .map_err(|e| AudioError::StorageIo(format!("failed writing 16k align PCM file: {e}")))?;
+        out_idx = block_out_end;
+    }
+
+    writer
+        .flush()
+        .map_err(|e| AudioError::StorageIo(format!("failed flushing 16k align PCM file: {e}")))?;
+    cleanup.disarm();
+    Ok(written)
 }
 
 fn spawn_stderr_collector(
@@ -1909,8 +2168,8 @@ fn spawn_stderr_collector(
     })
 }
 
-/// Helper used by tests and benchmarks to write a standard 16 kHz mono 16-bit PCM WAV.
-pub fn write_pcm16_mono_wav_16k(path: &Path, samples: &[i16]) -> std::io::Result<()> {
+/// Helper used by tests and benchmarks to write a standard mono 16-bit PCM WAV at `sample_rate`.
+pub fn write_pcm16_mono_wav(path: &Path, sample_rate: u32, samples: &[i16]) -> std::io::Result<()> {
     use std::io::Write;
     let data_bytes = (samples.len() * 2) as u32;
     let riff_size = 36u32.saturating_add(data_bytes);
@@ -1922,8 +2181,8 @@ pub fn write_pcm16_mono_wav_16k(path: &Path, samples: &[i16]) -> std::io::Result
     f.write_all(&16u32.to_le_bytes())?;
     f.write_all(&1u16.to_le_bytes())?; // PCM
     f.write_all(&1u16.to_le_bytes())?; // mono
-    f.write_all(&TARGET_SAMPLE_RATE.to_le_bytes())?;
-    f.write_all(&(TARGET_SAMPLE_RATE * 2).to_le_bytes())?; // byte rate
+    f.write_all(&sample_rate.to_le_bytes())?;
+    f.write_all(&(sample_rate * 2).to_le_bytes())?; // byte rate
     f.write_all(&2u16.to_le_bytes())?; // block align
     f.write_all(&16u16.to_le_bytes())?; // bits per sample
     f.write_all(b"data")?;
@@ -1934,6 +2193,11 @@ pub fn write_pcm16_mono_wav_16k(path: &Path, samples: &[i16]) -> std::io::Result
     }
     f.write_all(&raw)?;
     Ok(())
+}
+
+/// Helper used by tests and benchmarks to write a standard 16 kHz mono 16-bit PCM WAV.
+pub fn write_pcm16_mono_wav_16k(path: &Path, samples: &[i16]) -> std::io::Result<()> {
+    write_pcm16_mono_wav(path, TARGET_SAMPLE_RATE, samples)
 }
 
 #[cfg(test)]
@@ -2163,5 +2427,82 @@ mod tests {
         assert_eq!(ranges[0], (0, 24_000));
         assert_eq!(ranges[1], (16_000, 24_000));
         assert_eq!(ranges[2], (32_000, 24_000));
+    }
+
+    #[tokio::test]
+    async fn native_24k_decode_and_24k_to_16k_resampler_preserve_duration_and_bandlimit() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav24 = dir.path().join("tone24k.wav");
+        // 1.5s @ 24 kHz = 36,000 samples: 440 Hz tone + 10 kHz tone
+        let n24 = 36_000usize;
+        let samples_24k: Vec<i16> = (0..n24)
+            .map(|i| {
+                let t = i as f64 / f64::from(VIBEVOICE_SAMPLE_RATE);
+                let s = 0.4 * (2.0 * std::f64::consts::PI * 440.0 * t).sin();
+                (s * 32767.0) as i16
+            })
+            .collect();
+        write_pcm16_mono_wav(&wav24, VIBEVOICE_SAMPLE_RATE, &samples_24k).unwrap();
+
+        let pcm24_path = dir.path().join("pcm24.f32");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shutdown = AtomicBool::new(false);
+        let decoded24 = decode_audio_mono_to_file_async(
+            &wav24,
+            MediaFormat::Wav,
+            &pcm24_path,
+            VIBEVOICE_SAMPLE_RATE,
+            "/no/ffmpeg",
+            &cancel,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(decoded24.sample_rate, VIBEVOICE_SAMPLE_RATE);
+        assert_eq!(decoded24.sample_count, n24);
+        assert!((decoded24.duration_sec - 1.5).abs() < 1e-6);
+        assert!(!decoded24.is_silent);
+
+        // Downsample 24 kHz -> 16 kHz for Qwen3-ForcedAligner:
+        let pcm16_path = dir.path().join("align16.f32");
+        let n16 = resample_pcm_f32_file_24k_to_16k(
+            &pcm24_path,
+            decoded24.sample_count,
+            &pcm16_path,
+            &cancel,
+            &shutdown,
+        )
+        .unwrap();
+        assert_eq!(n16, 24_000, "1.5s @ 16 kHz must be 24,000 samples");
+        let out16 = read_pcm_f32_file(&pcm16_path, Some(n16)).unwrap();
+        let rms16 = (out16.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>()
+            / out16.len() as f64)
+            .sqrt();
+        assert!(
+            rms16 > 0.25 && rms16 < 0.35,
+            "440 Hz tone RMS after 24k->16k downsample should stay ~0.283, got {rms16}"
+        );
+
+        // Verify pure-Rust 16 kHz WAV -> 24 kHz decode works without ffmpeg too:
+        let wav16 = dir.path().join("tone16k.wav");
+        let s16: Vec<i16> = (0..16_000)
+            .map(|i| if (i / 20) % 2 == 0 { 4000 } else { -4000 })
+            .collect();
+        write_pcm16_mono_wav_16k(&wav16, &s16).unwrap();
+        let up24_path = dir.path().join("up24.f32");
+        let dec_up = decode_audio_mono_to_file_async(
+            &wav16,
+            MediaFormat::Wav,
+            &up24_path,
+            VIBEVOICE_SAMPLE_RATE,
+            "/no/ffmpeg",
+            &cancel,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dec_up.sample_rate, VIBEVOICE_SAMPLE_RATE);
+        assert_eq!(dec_up.sample_count, 24_000);
+        assert!((dec_up.duration_sec - 1.0).abs() < 1e-6);
     }
 }

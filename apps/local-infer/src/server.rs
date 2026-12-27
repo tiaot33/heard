@@ -556,6 +556,7 @@ pub struct AppState {
     pub max_upload_bytes: u64,
     pub upload_timeout: Duration,
     pub ffmpeg_bin: String,
+    pub is_vibevoice_backend: bool,
     pub limiter: Arc<FifoLimiter>,
     pub shutdown_flag: Arc<AtomicBool>,
     pub engine: Arc<dyn InferenceService>,
@@ -584,6 +585,7 @@ impl AppState {
             max_upload_bytes: cfg.server.max_upload_bytes,
             upload_timeout: Duration::from_secs(cfg.server.upload_timeout_sec),
             ffmpeg_bin: cfg.server.ffmpeg_bin.clone(),
+            is_vibevoice_backend: cfg.models.is_vibevoice_backend(),
             limiter: FifoLimiter::new(1, cfg.server.max_queue_size),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             engine,
@@ -1101,13 +1103,21 @@ async fn handle_transcriptions(
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel_flag));
 
-    // Decode directly to private PCM `.f32` file so parent holds ~64 KiB RAM instead of a full Vec<f32>.
+    // Decode directly to private PCM `.f32` file at the backend's native sample rate
+    // (24 kHz for VibeVoice, 16 kHz for 16 kHz backends) so parent holds ~64 KiB RAM
+    // and VibeVoice never suffers a 16 kHz -> 24 kHz double-resampling bottleneck.
     let pcm_path = req_temp_dir.path().join("pcm.f32");
+    let decode_sample_rate = if state.is_vibevoice_backend {
+        audio::VIBEVOICE_SAMPLE_RATE
+    } else {
+        audio::TARGET_SAMPLE_RATE
+    };
     let decode_res = {
-        let decode_fut = audio::decode_audio_16k_mono_to_file_async(
+        let decode_fut = audio::decode_audio_mono_to_file_async(
             &parsed.file_path,
             parsed.media_format,
             &pcm_path,
+            decode_sample_rate,
             &state.ffmpeg_bin,
             &cancel_flag,
             state.upload_timeout,
@@ -1150,6 +1160,7 @@ async fn handle_transcriptions(
     let audio_dur = decoded_file.duration_sec;
     let resp_fmt = parsed.response_format;
     let pcm_file_opt = (!decoded_file.is_silent).then_some(decoded_file.path);
+    let sample_rate = decoded_file.sample_rate;
     let sample_count = decoded_file.sample_count;
     let decoded_audio = DecodedAudio {
         samples: Vec::new(),
@@ -1163,6 +1174,7 @@ async fn handle_transcriptions(
     let mut gpu_rx = state.engine.transcribe(TranscribeJob {
         audio: decoded_audio,
         pcm_file: pcm_file_opt,
+        sample_rate,
         sample_count,
         format: resp_fmt,
         language: parsed.language,

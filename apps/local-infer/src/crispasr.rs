@@ -242,12 +242,32 @@ pub fn run_command_cancellable(
     })
 }
 
-/// Writes a bounded sample slice `[start_sample, end_sample)` from a 16 kHz mono f32le PCM file
-/// into a standard 16 kHz mono PCM16 WAV file (pure Rust, zero `ffmpeg`, zero silence splicing).
-pub fn write_pcm_f32_range_as_wav_16k(
+// Conservative generation token cap for VibeVoice-ASR CLI (`-n`):
+// Fast Mandarin/English speech (~3–3.5 tokens/s) plus VibeVoice JSON turn/timestamp
+// framing (~1–1.5 tokens/s) fits comfortably within ~5 tokens/s while preventing
+// noisy segments from looping for thousands of tokens (upstream default ~8 * sec).
+pub const VIBEVOICE_MAX_TOKENS_PER_SEC: f64 = 5.0;
+pub const VIBEVOICE_MIN_MAX_NEW_TOKENS: usize = 256;
+pub const VIBEVOICE_MAX_NEW_TOKENS_CEILING: usize = 4096;
+
+pub fn compute_vibevoice_max_new_tokens(duration_sec: f64) -> usize {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return VIBEVOICE_MIN_MAX_NEW_TOKENS;
+    }
+    let scaled = (duration_sec * VIBEVOICE_MAX_TOKENS_PER_SEC).ceil();
+    if !scaled.is_finite() || scaled <= 0.0 {
+        return VIBEVOICE_MIN_MAX_NEW_TOKENS;
+    }
+    (scaled as usize).clamp(VIBEVOICE_MIN_MAX_NEW_TOKENS, VIBEVOICE_MAX_NEW_TOKENS_CEILING)
+}
+
+/// Writes a bounded sample slice `[start_sample, end_sample)` from a mono f32le PCM file
+/// into a standard mono PCM16 WAV file at `sample_rate` Hz (pure Rust, zero `ffmpeg`, zero silence splicing).
+pub fn write_pcm_f32_range_as_wav(
     pcm_file: &Path,
     start_sample: usize,
     end_sample: usize,
+    sample_rate: u32,
     wav_out: &Path,
 ) -> Result<usize, EngineError> {
     if end_sample <= start_sample {
@@ -257,16 +277,38 @@ pub fn write_pcm_f32_range_as_wav_16k(
     }
     let samples = audio::read_pcm_f32_range(pcm_file, start_sample, end_sample)
         .map_err(|e| EngineError::Internal(format!("failed reading PCM slice: {e}")))?;
-    write_f32_slice_as_wav_16k(&samples, wav_out)?;
+    write_f32_slice_as_wav(&samples, sample_rate, wav_out)?;
     Ok(samples.len())
 }
 
+/// Writes a bounded sample slice `[start_sample, end_sample)` from a 16 kHz mono f32le PCM file
+/// into a standard 16 kHz mono PCM16 WAV file (pure Rust, zero `ffmpeg`, zero silence splicing).
+pub fn write_pcm_f32_range_as_wav_16k(
+    pcm_file: &Path,
+    start_sample: usize,
+    end_sample: usize,
+    wav_out: &Path,
+) -> Result<usize, EngineError> {
+    write_pcm_f32_range_as_wav(pcm_file, start_sample, end_sample, TARGET_SAMPLE_RATE, wav_out)
+}
+
 pub fn write_f32_slice_as_wav_16k(samples: &[f32], wav_out: &Path) -> Result<(), EngineError> {
+    write_f32_slice_as_wav(samples, TARGET_SAMPLE_RATE, wav_out)
+}
+
+pub fn write_f32_slice_as_wav(
+    samples: &[f32],
+    sample_rate: u32,
+    wav_out: &Path,
+) -> Result<(), EngineError> {
     let data_bytes = u32::try_from(samples.len().saturating_mul(2))
         .map_err(|_| EngineError::Internal("WAV slice exceeds 4 GiB RIFF limit".to_owned()))?;
     let riff_size = 36u32
         .checked_add(data_bytes)
         .ok_or_else(|| EngineError::Internal("WAV RIFF header overflow".to_owned()))?;
+    let byte_rate = sample_rate
+        .checked_mul(2)
+        .ok_or_else(|| EngineError::Internal("WAV byte rate overflow".to_owned()))?;
 
     let f = File::create(wav_out)
         .map_err(|e| EngineError::Internal(format!("failed creating temp WAV: {e}")))?;
@@ -278,8 +320,8 @@ pub fn write_f32_slice_as_wav_16k(samples: &[f32], wav_out: &Path) -> Result<(),
         .and_then(|_| w.write_all(&16u32.to_le_bytes()))
         .and_then(|_| w.write_all(&1u16.to_le_bytes())) // PCM
         .and_then(|_| w.write_all(&1u16.to_le_bytes())) // mono
-        .and_then(|_| w.write_all(&TARGET_SAMPLE_RATE.to_le_bytes()))
-        .and_then(|_| w.write_all(&(TARGET_SAMPLE_RATE * 2).to_le_bytes()))
+        .and_then(|_| w.write_all(&sample_rate.to_le_bytes()))
+        .and_then(|_| w.write_all(&byte_rate.to_le_bytes()))
         .and_then(|_| w.write_all(&2u16.to_le_bytes())) // block align
         .and_then(|_| w.write_all(&16u16.to_le_bytes())) // bits per sample
         .and_then(|_| w.write_all(b"data"))
@@ -455,14 +497,15 @@ fn server_seg_to_raw(seg: ServerJsonSegment) -> RawCrispAsrSegment {
     }
 }
 
-/// Runs `crispasr` in CLI mode for `vibevoice` (24 kHz native decode, `--lid-backend off`,
-/// `--chunk-seconds 0`, `--context <hotwords>`, zero `-am`).
+/// Runs `crispasr` in CLI mode for `vibevoice` (24 kHz native WAV input, `--lid-backend off`,
+/// `--chunk-seconds 0`, `-n <max_new_tokens>`, `--context <hotwords>`, zero `-am`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_vibevoice_cli(
     crispasr_bin: &Path,
     backend: &str,
     model_path: &Path,
     wav_path: &Path,
+    duration_sec: f64,
     work_dir: &Path,
     hotwords: &[String],
     threads: i32,
@@ -471,6 +514,7 @@ pub fn run_vibevoice_cli(
 ) -> Result<Vec<RawCrispAsrSegment>, EngineError> {
     let out_prefix = work_dir.join(format!("vv-{}", Uuid::new_v4().simple()));
     let out_json = PathBuf::from(format!("{}.json", out_prefix.display()));
+    let max_new_tokens = compute_vibevoice_max_new_tokens(duration_sec);
 
     let mut cmd = Command::new(crispasr_bin);
     cmd.arg("--backend")
@@ -483,6 +527,8 @@ pub fn run_vibevoice_cli(
         .arg("off")
         .arg("--chunk-seconds")
         .arg("0")
+        .arg("-n")
+        .arg(max_new_tokens.to_string())
         .arg("-oj")
         .arg("-of")
         .arg(&out_prefix);
@@ -1757,6 +1803,101 @@ exit 0
         assert!(
             !proxy_hits.load(Ordering::Acquire),
             "mock proxy must never be contacted"
+        );
+    }
+
+    #[test]
+    fn vibevoice_max_new_tokens_bounds_and_scaling() {
+        // Non-finite, zero, negative, and short clips clamp to safe floor (256).
+        assert_eq!(compute_vibevoice_max_new_tokens(0.0), VIBEVOICE_MIN_MAX_NEW_TOKENS);
+        assert_eq!(compute_vibevoice_max_new_tokens(-10.0), VIBEVOICE_MIN_MAX_NEW_TOKENS);
+        assert_eq!(compute_vibevoice_max_new_tokens(f64::NAN), VIBEVOICE_MIN_MAX_NEW_TOKENS);
+        assert_eq!(compute_vibevoice_max_new_tokens(f64::INFINITY), VIBEVOICE_MIN_MAX_NEW_TOKENS);
+        assert_eq!(compute_vibevoice_max_new_tokens(5.0), 256);
+        assert_eq!(compute_vibevoice_max_new_tokens(51.2), 256);
+
+        // Normal speech windows scale conservatively at 5 tokens/sec.
+        assert_eq!(compute_vibevoice_max_new_tokens(60.0), 300);
+        assert_eq!(compute_vibevoice_max_new_tokens(600.0), 3000);
+        assert_eq!(compute_vibevoice_max_new_tokens(720.0), 3600);
+
+        // Long recordings clamp at hard ceiling (4096) to bound repetition loops.
+        assert_eq!(compute_vibevoice_max_new_tokens(900.0), VIBEVOICE_MAX_NEW_TOKENS_CEILING);
+        assert_eq!(compute_vibevoice_max_new_tokens(3600.0), VIBEVOICE_MAX_NEW_TOKENS_CEILING);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_vibevoice_cli_passes_max_new_tokens_and_24khz_wav_header() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("fake-vv.sh");
+        let args_log = dir.path().join("args.log");
+        let rate_log = dir.path().join("wav_rate.log");
+
+        let script = format!(
+            r#"#!/bin/sh
+OUT_PREFIX=""
+WAV_FILE=""
+echo "$@" > "{args_log}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -of) OUT_PREFIX="$2"; shift 2 ;;
+    -f) WAV_FILE="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+# Read 4-byte little-endian WAV sample rate at byte offset 24 via od
+od -An -j24 -N4 -tu4 "$WAV_FILE" | tr -d ' \n' > "{rate_log}"
+cat > "${{OUT_PREFIX}}.json" <<'EOF'
+{{"transcription":[{{"offsets":{{"from":0,"to":2000}},"speaker":"(Speaker 0)","text":"hello 24k"}}]}}
+EOF
+exit 0
+"#,
+            args_log = args_log.display(),
+            rate_log = rate_log.display(),
+        );
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_model = dir.path().join("vibevoice-asr-q8_0.gguf");
+        fs::write(&fake_model, b"GGUF").unwrap();
+
+        let pcm24 = dir.path().join("pcm24.f32");
+        audio::write_pcm_f32_file(&pcm24, &vec![0.1_f32; 24_000 * 2]).unwrap();
+        let wav24 = dir.path().join("input.wav");
+        write_pcm_f32_range_as_wav(&pcm24, 0, 48_000, audio::VIBEVOICE_SAMPLE_RATE, &wav24)
+            .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let shutdown = AtomicBool::new(false);
+        let segs = run_vibevoice_cli(
+            &fake_bin,
+            "vibevoice",
+            &fake_model,
+            &wav24,
+            600.0,
+            dir.path(),
+            &["CoreAudio".to_owned()],
+            0,
+            &cancel,
+            &shutdown,
+        )
+        .unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "hello 24k");
+
+        let recorded_args = fs::read_to_string(&args_log).unwrap();
+        assert!(
+            recorded_args.contains("-n 3000"),
+            "expected `-n 3000` for 600s audio, got: {recorded_args}"
+        );
+        let recorded_rate = fs::read_to_string(&rate_log).unwrap();
+        assert_eq!(
+            recorded_rate.trim(),
+            "24000",
+            "expected 24000 Hz WAV header passed to run_vibevoice_cli, got {recorded_rate:?}"
         );
     }
 }

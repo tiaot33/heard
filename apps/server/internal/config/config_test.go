@@ -1401,3 +1401,66 @@ correction:
 			cfg.RawCorrectionBaseURL, cfg.RawCorrectionAPIKey, cfg.RawCorrectionModel)
 	}
 }
+
+func TestLocalInferMaxWindowDefaultsAndOverrides(t *testing.T) {
+	// 1. Default is 10m (both via Load and zero-value EffectiveLocalInferMaxWindow).
+	var zeroCfg Config
+	if DefaultLocalInferMaxWindow != 10*time.Minute {
+		t.Fatalf("DefaultLocalInferMaxWindow = %v, want 10m", DefaultLocalInferMaxWindow)
+	}
+	if got := zeroCfg.EffectiveLocalInferMaxWindow(); got != DefaultLocalInferMaxWindow {
+		t.Fatalf("zeroCfg.EffectiveLocalInferMaxWindow() = %v, want 10m", got)
+	}
+	defCfg, err := Load(nil, nil)
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if defCfg.LocalInferMaxWindow != 10*time.Minute || defCfg.EffectiveLocalInferMaxWindow() != 10*time.Minute {
+		t.Fatalf("default LocalInferMaxWindow = %v, want 10m", defCfg.LocalInferMaxWindow)
+	}
+
+	// 2. YAML override -> env override -> CLI flag override precedence.
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(yamlPath, []byte("local_infer:\n  max_window: \"12m\"\n"), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	yamlCfg, err := Load([]string{"--config", yamlPath}, nil)
+	if err != nil {
+		t.Fatalf("Load yaml: %v", err)
+	}
+	if yamlCfg.EffectiveLocalInferMaxWindow() != 12*time.Minute {
+		t.Fatalf("yaml LocalInferMaxWindow = %v, want 12m", yamlCfg.EffectiveLocalInferMaxWindow())
+	}
+
+	envCfg, err := Load([]string{"--config", yamlPath}, func(k string) string {
+		if k == "HEARD_LOCAL_INFER_MAX_WINDOW" {
+			return "11m"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("Load env: %v", err)
+	}
+	if envCfg.EffectiveLocalInferMaxWindow() != 11*time.Minute {
+		t.Fatalf("env LocalInferMaxWindow = %v, want 11m", envCfg.EffectiveLocalInferMaxWindow())
+	}
+
+	flagCfg, err := Load([]string{"--config", yamlPath, "--local-infer-max-window", "8m"}, func(k string) string {
+		if k == "HEARD_LOCAL_INFER_MAX_WINDOW" {
+			return "11m"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("Load flag: %v", err)
+	}
+	if flagCfg.EffectiveLocalInferMaxWindow() != 8*time.Minute {
+		t.Fatalf("flag LocalInferMaxWindow = %v, want 8m", flagCfg.EffectiveLocalInferMaxWindow())
+	}
+
+	// 3. Negative duration rejected.
+	if _, err := Load([]string{"--local-infer-max-window", "-1m"}, nil); err == nil {
+		t.Fatal("expected negative --local-infer-max-window to fail validation")
+	}
+}

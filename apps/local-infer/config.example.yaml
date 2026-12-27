@@ -50,15 +50,19 @@ auth:
 #   crispasr_bin: "/usr/local/bin/crispasr"
 #   auto_download: true
 #   # Model downloads read standard HF_ENDPOINT (default https://huggingface.co) and optional HF_TOKEN from env.
+#   # Mirror HTTP 429 rate-limits automatically back off and retry (honoring Retry-After); if a mirror
+#   # (e.g. hf-mirror.com) keeps throttling, unset HF_ENDPOINT to fall back to direct huggingface.co.
 #
 #   # CrispASR ASR backend:
-#   #   - "vibevoice" (default): runs via CLI subprocess (24 kHz native decode; avoids v0.8.61 --server 16k->24k bug)
+#   #   - "vibevoice" (default): runs via CLI subprocess with 24 kHz native WAV input (avoids v0.8.61 --server 16k->24k bug)
 #   #   - 16 kHz backends (e.g. "qwen3", "qwen3-1.7b", "firered-asr", "parakeet"): runs via managed `crispasr --server`
 #   backend: "vibevoice"
 #   # CPU worker threads passed to CrispASR (0 = runtime default).
 #   threads: 0
 #
-#   # Default MIT VibeVoice-ASR GGUF (Q4_K_M ~4.59 GB default; set model_file: "vibevoice-asr-q8_0.gguf" for ~9.01 GB Q8_0):
+#   # Default MIT VibeVoice-ASR GGUF — Apple Silicon Metal measured tier recommendations:
+#   #   - 16 GB unified memory: "vibevoice-asr-q4_k.gguf" (~4.59 GB, default safe baseline)
+#   #   - >=32 GB unified memory: "vibevoice-asr-q8_0.gguf" (~9.01 GB, ~2x faster on Metal & higher accuracy)
 #   model_repo: "cstr/vibevoice-asr-GGUF"
 #   model_file: "vibevoice-asr-q4_k.gguf"
 #   model_path: "/optional/local/override/vibevoice-asr-q4_k.gguf"

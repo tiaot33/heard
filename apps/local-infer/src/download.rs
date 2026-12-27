@@ -16,6 +16,9 @@ use crate::config::{DEFAULT_CRISPASR_VERSION, ModelsConfig};
 pub const DEFAULT_CRISPASR_RELEASE_BASE_URL: &str =
     "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61";
 const MIN_VALID_GGUF_BYTES: u64 = 64;
+const HTTP_429_MAX_RETRIES: usize = 3;
+const HTTP_429_BASE_BACKOFF: Duration = Duration::from_secs(2);
+const HTTP_429_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 pub enum DownloadError {
@@ -823,6 +826,72 @@ fn build_http_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(cfg)
 }
 
+fn parse_retry_after_seconds(raw: &str, max_backoff: Duration) -> Option<Duration> {
+    let secs = raw.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs).min(max_backoff))
+}
+
+fn compute_429_backoff(
+    retry_after_header: Option<&str>,
+    attempt: usize,
+    base_backoff: Duration,
+    max_backoff: Duration,
+) -> Duration {
+    if let Some(raw) = retry_after_header
+        && let Some(parsed) = parse_retry_after_seconds(raw, max_backoff)
+    {
+        return parsed;
+    }
+    let shift = u32::try_from(attempt.min(10)).unwrap_or(10);
+    let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    base_backoff.saturating_mul(factor).min(max_backoff)
+}
+
+fn is_hf_mirror_url(url: &str) -> bool {
+    let after_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    let host_port = after_scheme.split('/').next().unwrap_or("");
+    let host = host_port
+        .split('@')
+        .next_back()
+        .unwrap_or(host_port)
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !host.is_empty() && host != "huggingface.co" && !host.ends_with(".huggingface.co")
+}
+
+fn format_429_exhausted_reason(url: &str, max_retries: usize) -> String {
+    if is_hf_mirror_url(url) {
+        format!(
+            "HTTP 429 Too Many Requests from mirror after {max_retries} retries (rate-limited, e.g. hf-mirror.com). Wait and retry, set HF_TOKEN, or unset HF_ENDPOINT (or set HF_ENDPOINT=https://huggingface.co) to fall back to direct HuggingFace download."
+        )
+    } else {
+        format!(
+            "HTTP 429 Too Many Requests after {max_retries} retries (rate-limited). Wait and retry or set HF_TOKEN to raise rate limits."
+        )
+    }
+}
+
+fn sleep_with_cancel(delay: Duration, cancel: Option<&AtomicBool>) -> bool {
+    if delay.is_zero() {
+        return !cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    }
+    let start = std::time::Instant::now();
+    let step = Duration::from_millis(50);
+    while start.elapsed() < delay {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return false;
+        }
+        let remain = delay.saturating_sub(start.elapsed());
+        std::thread::sleep(remain.min(step));
+    }
+    !cancel.is_some_and(|c| c.load(Ordering::Acquire))
+}
+
 pub fn download_gguf_plain_http(url: &str, dest_path: &Path) -> Result<u64, DownloadError> {
     download_file_plain_http(url, dest_path, "GGUF", validate_gguf_file, None)
 }
@@ -833,6 +902,32 @@ pub fn download_file_plain_http<F>(
     kind_label: &str,
     validator: F,
     cancel: Option<&AtomicBool>,
+) -> Result<u64, DownloadError>
+where
+    F: Fn(&Path) -> Result<u64, String>,
+{
+    download_file_plain_http_with_retry(
+        url,
+        dest_path,
+        kind_label,
+        validator,
+        cancel,
+        HTTP_429_MAX_RETRIES,
+        HTTP_429_BASE_BACKOFF,
+        HTTP_429_MAX_BACKOFF,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_file_plain_http_with_retry<F>(
+    url: &str,
+    dest_path: &Path,
+    kind_label: &str,
+    validator: F,
+    cancel: Option<&AtomicBool>,
+    max_429_retries: usize,
+    base_backoff: Duration,
+    max_backoff: Duration,
 ) -> Result<u64, DownloadError>
 where
     F: Fn(&Path) -> Result<u64, String>,
@@ -862,28 +957,68 @@ where
     );
 
     let agent = build_http_agent();
-    let mut req = agent.get(url).header(
-        "User-Agent",
-        concat!("heard-local-infer/", env!("CARGO_PKG_VERSION")),
-    );
-    if let Ok(token) = env::var("HF_TOKEN")
-        && !token.trim().is_empty()
-    {
-        req = req.header("Authorization", &format!("Bearer {}", token.trim()));
-    }
+    let hf_token = env::var("HF_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
-    let resp = req.call().map_err(|e| DownloadError::Http {
-        url: url.to_owned(),
-        reason: e.to_string(),
-    })?;
+    let mut attempt = 0usize;
+    let resp = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(DownloadError::Cancelled {
+                url: url.to_owned(),
+            });
+        }
+        let mut req = agent.get(url).header(
+            "User-Agent",
+            concat!("heard-local-infer/", env!("CARGO_PKG_VERSION")),
+        );
+        if let Some(ref token) = hf_token {
+            req = req.header("Authorization", &format!("Bearer {token}"));
+        }
 
-    let status = resp.status().as_u16();
-    if status != 200 {
-        return Err(DownloadError::Http {
+        let resp = req.call().map_err(|e| DownloadError::Http {
             url: url.to_owned(),
-            reason: format!("expected HTTP 200 OK for full file download, got {status}"),
-        });
-    }
+            reason: e.to_string(),
+        })?;
+
+        let status = resp.status().as_u16();
+        if status == 429 {
+            if attempt >= max_429_retries {
+                return Err(DownloadError::Http {
+                    url: url.to_owned(),
+                    reason: format_429_exhausted_reason(url, max_429_retries),
+                });
+            }
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok());
+            let delay = compute_429_backoff(retry_after, attempt, base_backoff, max_backoff);
+            tracing::warn!(
+                url,
+                attempt = attempt + 1,
+                max_retries = max_429_retries,
+                backoff_ms = delay.as_millis() as u64,
+                "HTTP 429 rate-limited during model download; backing off before retry (tip: unset HF_ENDPOINT to fall back to direct huggingface.co if mirror keeps throttling)"
+            );
+            drop(resp);
+            if !sleep_with_cancel(delay, cancel) {
+                return Err(DownloadError::Cancelled {
+                    url: url.to_owned(),
+                });
+            }
+            attempt += 1;
+            continue;
+        }
+        if status != 200 {
+            return Err(DownloadError::Http {
+                url: url.to_owned(),
+                reason: format!("expected HTTP 200 OK for full file download, got {status}"),
+            });
+        }
+        break resp;
+    };
     if resp.headers().contains_key("content-range") {
         return Err(DownloadError::Integrity {
             url: url.to_owned(),
@@ -1476,5 +1611,166 @@ mod tests {
         std::os::unix::fs::symlink("libggml.so.0.9.0", valid_root.join("lib/libggml.so")).unwrap();
         verify_extracted_tree_within_root(&valid_root, "http://test/valid.tgz")
             .expect("same-dir versioned library symlink must be accepted");
+    }
+
+    #[test]
+    fn retries_http_429_with_retry_after_and_exponential_backoff_then_succeeds() {
+        let payload = fake_gguf_payload(96);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let payload_clone = payload.clone();
+        let srv = thread::spawn(move || {
+            for attempt in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                match attempt {
+                    0 => {
+                        let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        stream.write_all(resp.as_bytes()).unwrap();
+                    }
+                    1 => {
+                        let resp = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        stream.write_all(resp.as_bytes()).unwrap();
+                    }
+                    _ => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_clone.len()
+                        );
+                        stream.write_all(hdr.as_bytes()).unwrap();
+                        stream.write_all(&payload_clone).unwrap();
+                    }
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("retried.gguf");
+        let written = download_file_plain_http_with_retry(
+            &format!("http://{addr}/org/model/resolve/main/retried.gguf"),
+            &dest,
+            "GGUF",
+            validate_gguf_file,
+            None,
+            3,
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn exhausted_http_429_returns_clear_mirror_fallback_guidance_and_respects_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("throttled.gguf");
+        let err = download_file_plain_http_with_retry(
+            &format!("http://{addr}/org/model/resolve/main/throttled.gguf"),
+            &dest,
+            "GGUF",
+            validate_gguf_file,
+            None,
+            2,
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("429"), "err={msg}");
+        assert!(msg.contains("HF_ENDPOINT"), "expected mirror fallback guidance, err={msg}");
+        assert!(msg.contains("huggingface.co"), "expected direct fallback URL, err={msg}");
+        assert!(!dest.exists());
+        srv.join().unwrap();
+
+        // Direct huggingface.co message mentions HF_TOKEN without telling user to unset mirror.
+        let direct_msg = format_429_exhausted_reason(
+            "https://huggingface.co/cstr/vibevoice-asr-GGUF/resolve/main/vibevoice-asr-q8_0.gguf",
+            3,
+        );
+        assert!(direct_msg.contains("429") && direct_msg.contains("HF_TOKEN"));
+        assert!(!direct_msg.contains("HF_ENDPOINT"));
+
+        // Mirror detection + Retry-After clamping.
+        assert!(is_hf_mirror_url("https://hf-mirror.com/cstr/vibevoice-asr-GGUF/resolve/main/a.gguf"));
+        assert!(!is_hf_mirror_url("https://huggingface.co/cstr/vibevoice-asr-GGUF/resolve/main/a.gguf"));
+        assert_eq!(
+            compute_429_backoff(Some("999"), 0, Duration::from_secs(2), Duration::from_secs(30)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            compute_429_backoff(None, 2, Duration::from_secs(2), Duration::from_secs(30)),
+            Duration::from_secs(8)
+        );
+
+        // Cancellation during 429 backoff aborts promptly with DownloadError::Cancelled.
+        let cancel_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cancel_addr = cancel_listener.local_addr().unwrap();
+        let cancel_srv = thread::spawn(move || {
+            let (mut stream, _) = cancel_listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        let cancel_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_bg = std::sync::Arc::clone(&cancel_flag);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let t0 = std::time::Instant::now();
+        let cancel_err = download_file_plain_http_with_retry(
+            &format!("http://{cancel_addr}/org/model/resolve/main/cancel.gguf"),
+            &dir.path().join("cancel.gguf"),
+            "GGUF",
+            validate_gguf_file,
+            Some(&cancel_flag),
+            3,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(cancel_err, DownloadError::Cancelled { .. }),
+            "expected Cancelled during 429 backoff, got {cancel_err:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "cancellation during 429 backoff must abort promptly"
+        );
+        cancel_srv.join().unwrap();
     }
 }
