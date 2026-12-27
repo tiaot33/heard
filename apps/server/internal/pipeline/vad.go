@@ -22,19 +22,108 @@ import (
 )
 
 const (
-	defaultVADMinGap             = 3 * time.Minute
-	defaultVADMaxEpisodeDuration = 45 * time.Minute
-	defaultVADSileroThreshold    = 0.5
-	defaultVADFFmpegNoiseDB      = -35.0
-	defaultFFmpegSilenceDuration = 1500 * time.Millisecond
-	minFFmpegSilenceDuration     = 100 * time.Millisecond
-	maxSileroStdoutBytes         = 16 << 20
-	maxVADStderrTailLines        = 20
-	defaultSileroVADTimeout      = 10 * time.Minute
-	defaultSileroVADWaitDelay    = 2 * time.Second
+	defaultVADMinGap                     = 3 * time.Minute
+	defaultVADMaxEpisodeDuration         = 45 * time.Minute
+	defaultVADSileroThreshold            = 0.5
+	defaultVADFFmpegNoiseDB              = -35.0
+	defaultVADNearfieldAbsDB             = -26.0
+	defaultVADNearfieldSNRDB             = 10.0
+	defaultVADNearfieldMinLoudDuration   = 400 * time.Millisecond
+	defaultVADNearfieldWindow            = 18 * time.Second
+	defaultVADNearfieldNoiseWindow       = 45 * time.Second
+	defaultOfflineBeanVADMinGap          = 75 * time.Second
+	defaultOfflineBeanVADMaxEpisodeDur   = 20 * time.Minute
+	defaultOfflineBeanVADMinSpeechDur    = 6 * time.Second
+	// Fixed conservative low-density secondary-split defaults (kept as defaults on VADConfig
+	// rather than extra CLI/env knobs; tune via VADConfig in code/tests if needed).
+	defaultVADLowDensityMinSpan        = 4 * time.Minute
+	defaultVADLowDensityMaxSpeechRatio = 0.15
+	defaultVADLowDensitySplitGap       = 25 * time.Second
+	defaultFFmpegSilenceDuration       = 1500 * time.Millisecond
+	minFFmpegSilenceDuration           = 100 * time.Millisecond
+	maxSileroStdoutBytes               = 16 << 20
+	maxVADStderrTailLines              = 20
+	defaultSileroVADTimeout            = 10 * time.Minute
+	defaultSileroVADWaitDelay          = 2 * time.Second
 )
 
 type SpeechSegment = db.SpeechSegment
+
+// VADSourceOverride overrides episode slicing thresholds for a specific source_type.
+type VADSourceOverride struct {
+	MinGap             *time.Duration
+	MaxEpisodeDuration *time.Duration
+	MinSpeechDuration  *time.Duration
+}
+
+// DefaultVADSourceOverrides returns built-in compact slicing overrides for all-day
+// single-track wearable recorders (`offline_bean`).
+func DefaultVADSourceOverrides() map[string]VADSourceOverride {
+	return map[string]VADSourceOverride{
+		"offline_bean": {
+			MinGap:             new(defaultOfflineBeanVADMinGap),
+			MaxEpisodeDuration: new(defaultOfflineBeanVADMaxEpisodeDur),
+			MinSpeechDuration:  new(defaultOfflineBeanVADMinSpeechDur),
+		},
+	}
+}
+
+// NearfieldConfig holds dual-threshold local-noise-floor SNR near-field parameters
+// forwarded to heard-onnx-helper when near-field filtering is active.
+// Set Configured=true when fields are explicitly populated (e.g. from config.Config)
+// so valid explicit zero values (AbsDB=0, SNRDB=0, MinLoudDuration=0, Window=0) are
+// preserved instead of replaced with defaults.
+type NearfieldConfig struct {
+	Configured      bool
+	AbsDB           float64
+	SNRDB           float64
+	MinLoudDuration time.Duration
+	Window          time.Duration
+	NoiseWindow     time.Duration
+}
+
+func normalizeNearfieldConfig(nc NearfieldConfig) NearfieldConfig {
+	if !nc.Configured {
+		if nc.AbsDB == 0 || math.IsNaN(nc.AbsDB) || math.IsInf(nc.AbsDB, 0) {
+			nc.AbsDB = defaultVADNearfieldAbsDB
+		}
+		if nc.SNRDB <= 0 || math.IsNaN(nc.SNRDB) || math.IsInf(nc.SNRDB, 0) {
+			nc.SNRDB = defaultVADNearfieldSNRDB
+		}
+		if nc.MinLoudDuration <= 0 {
+			nc.MinLoudDuration = defaultVADNearfieldMinLoudDuration
+		}
+		if nc.Window <= 0 {
+			nc.Window = defaultVADNearfieldWindow
+		}
+	} else {
+		if math.IsNaN(nc.AbsDB) || math.IsInf(nc.AbsDB, 0) || nc.AbsDB < -90 || nc.AbsDB > 0 {
+			nc.AbsDB = defaultVADNearfieldAbsDB
+		}
+		if math.IsNaN(nc.SNRDB) || math.IsInf(nc.SNRDB, 0) || nc.SNRDB < 0 || nc.SNRDB > 60 {
+			nc.SNRDB = defaultVADNearfieldSNRDB
+		}
+		if nc.MinLoudDuration < 0 {
+			nc.MinLoudDuration = defaultVADNearfieldMinLoudDuration
+		}
+		if nc.Window < 0 {
+			nc.Window = defaultVADNearfieldWindow
+		}
+	}
+	if nc.NoiseWindow <= 0 {
+		nc.NoiseWindow = defaultVADNearfieldNoiseWindow
+	}
+	nc.Configured = true
+	return nc
+}
+
+// VADResult carries detected speech segments plus optional near-field keep windows
+// returned by heard-onnx-helper when invoked with --nearfield-filter.
+type VADResult struct {
+	Segments            []SpeechSegment
+	NearfieldWindows    []SpeechSegment
+	HasNearfieldWindows bool
+}
 
 type EpisodeCandidate struct {
 	StartMs        int64
@@ -44,29 +133,49 @@ type EpisodeCandidate struct {
 }
 
 type VADConfig struct {
-	Mode                   string
-	SileroBin              string
-	SileroModel            string
-	SileroThreshold        float64
-	ONNXThreads            int
-	MinGap                 time.Duration
-	MaxEpisodeDuration     time.Duration
-	MinSpeechDuration      time.Duration
-	Padding                time.Duration
-	FFmpegNoiseDB          float64
-	NearfieldFilterSources []string
+	Mode                     string
+	SileroBin                string
+	SileroModel              string
+	SileroThreshold          float64
+	ONNXThreads              int
+	MinGap                   time.Duration
+	MaxEpisodeDuration       time.Duration
+	MinSpeechDuration        time.Duration
+	Padding                  time.Duration
+	FFmpegNoiseDB            float64
+	NearfieldFilterSources   []string
+	NearfieldConfigured      bool
+	NearfieldAbsDB           float64
+	NearfieldSNRDB           float64
+	NearfieldMinLoudDuration time.Duration
+	NearfieldWindow          time.Duration
+	NearfieldNoiseWindow     time.Duration
+	SourceOverrides          map[string]VADSourceOverride
+	LowDensityMinSpan        time.Duration
+	LowDensityMaxSpeechRatio float64
+	LowDensitySplitGap       time.Duration
 }
 
 func DefaultVADConfig() VADConfig {
 	return VADConfig{
-		Mode:               "auto",
-		SileroThreshold:    defaultVADSileroThreshold,
-		ONNXThreads:        1,
-		MinGap:             defaultVADMinGap,
-		MaxEpisodeDuration: defaultVADMaxEpisodeDuration,
-		MinSpeechDuration:  2 * time.Second,
-		Padding:            500 * time.Millisecond,
-		FFmpegNoiseDB:      defaultVADFFmpegNoiseDB,
+		Mode:                     "auto",
+		SileroThreshold:          defaultVADSileroThreshold,
+		ONNXThreads:              1,
+		MinGap:                   defaultVADMinGap,
+		MaxEpisodeDuration:       defaultVADMaxEpisodeDuration,
+		MinSpeechDuration:        2 * time.Second,
+		Padding:                  500 * time.Millisecond,
+		FFmpegNoiseDB:            defaultVADFFmpegNoiseDB,
+		NearfieldConfigured:      true,
+		NearfieldAbsDB:           defaultVADNearfieldAbsDB,
+		NearfieldSNRDB:           defaultVADNearfieldSNRDB,
+		NearfieldMinLoudDuration: defaultVADNearfieldMinLoudDuration,
+		NearfieldWindow:          defaultVADNearfieldWindow,
+		NearfieldNoiseWindow:     defaultVADNearfieldNoiseWindow,
+		SourceOverrides:          DefaultVADSourceOverrides(),
+		LowDensityMinSpan:        defaultVADLowDensityMinSpan,
+		LowDensityMaxSpeechRatio: defaultVADLowDensityMaxSpeechRatio,
+		LowDensitySplitGap:       defaultVADLowDensitySplitGap,
 	}
 }
 
@@ -99,7 +208,77 @@ func normalizeVADConfig(cfg VADConfig) VADConfig {
 		cfg.FFmpegNoiseDB = defaultVADFFmpegNoiseDB
 	}
 	cfg.NearfieldFilterSources = normalizeNearfieldSources(cfg.NearfieldFilterSources)
+	nf := normalizeNearfieldConfig(NearfieldConfig{
+		Configured:      cfg.NearfieldConfigured,
+		AbsDB:           cfg.NearfieldAbsDB,
+		SNRDB:           cfg.NearfieldSNRDB,
+		MinLoudDuration: cfg.NearfieldMinLoudDuration,
+		Window:          cfg.NearfieldWindow,
+		NoiseWindow:     cfg.NearfieldNoiseWindow,
+	})
+	cfg.NearfieldConfigured = nf.Configured
+	cfg.NearfieldAbsDB = nf.AbsDB
+	cfg.NearfieldSNRDB = nf.SNRDB
+	cfg.NearfieldMinLoudDuration = nf.MinLoudDuration
+	cfg.NearfieldWindow = nf.Window
+	cfg.NearfieldNoiseWindow = nf.NoiseWindow
+	if cfg.LowDensityMinSpan <= 0 {
+		cfg.LowDensityMinSpan = defaultVADLowDensityMinSpan
+	}
+	if cfg.LowDensityMaxSpeechRatio <= 0 || cfg.LowDensityMaxSpeechRatio >= 1 || math.IsNaN(cfg.LowDensityMaxSpeechRatio) || math.IsInf(cfg.LowDensityMaxSpeechRatio, 0) {
+		cfg.LowDensityMaxSpeechRatio = defaultVADLowDensityMaxSpeechRatio
+	}
+	if cfg.LowDensitySplitGap <= 0 {
+		cfg.LowDensitySplitGap = defaultVADLowDensitySplitGap
+	}
+	if len(cfg.SourceOverrides) > 0 {
+		norm := make(map[string]VADSourceOverride, len(cfg.SourceOverrides))
+		for k, ov := range cfg.SourceOverrides {
+			nk := strings.ToLower(strings.TrimSpace(k))
+			if nk == "" {
+				continue
+			}
+			norm[nk] = ov
+		}
+		cfg.SourceOverrides = norm
+	}
 	return cfg
+}
+
+// NearfieldConfig extracts normalized dual-threshold near-field parameters.
+func (cfg VADConfig) NearfieldConfig() NearfieldConfig {
+	return normalizeNearfieldConfig(NearfieldConfig{
+		Configured:      cfg.NearfieldConfigured,
+		AbsDB:           cfg.NearfieldAbsDB,
+		SNRDB:           cfg.NearfieldSNRDB,
+		MinLoudDuration: cfg.NearfieldMinLoudDuration,
+		Window:          cfg.NearfieldWindow,
+		NoiseWindow:     cfg.NearfieldNoiseWindow,
+	})
+}
+
+// ForSourceType returns a normalized VADConfig with any matching per-source
+// slicing overrides applied (trimmed, case-insensitive).
+func (cfg VADConfig) ForSourceType(sourceType string) VADConfig {
+	eff := normalizeVADConfig(cfg)
+	key := strings.ToLower(strings.TrimSpace(sourceType))
+	if key == "" || len(eff.SourceOverrides) == 0 {
+		return eff
+	}
+	ov, ok := eff.SourceOverrides[key]
+	if !ok {
+		return eff
+	}
+	if ov.MinGap != nil && *ov.MinGap > 0 {
+		eff.MinGap = *ov.MinGap
+	}
+	if ov.MaxEpisodeDuration != nil && *ov.MaxEpisodeDuration > 0 {
+		eff.MaxEpisodeDuration = *ov.MaxEpisodeDuration
+	}
+	if ov.MinSpeechDuration != nil && *ov.MinSpeechDuration >= 0 {
+		eff.MinSpeechDuration = *ov.MinSpeechDuration
+	}
+	return eff
 }
 
 func normalizeNearfieldSources(items []string) []string {
@@ -165,6 +344,13 @@ type VADDetector interface {
 	DetectSpeech(ctx context.Context, audioPath string, totalDurationMs int64) ([]SpeechSegment, error)
 }
 
+// NearfieldVADDetector is an optional extension implemented by detectors that can
+// return explicit near-field keep windows alongside detected speech segments.
+type NearfieldVADDetector interface {
+	VADDetector
+	DetectSpeechWithNearfield(ctx context.Context, audioPath string, totalDurationMs int64) (VADResult, error)
+}
+
 func computeFFmpegSilenceDuration(cfg VADConfig) time.Duration {
 	minPos := defaultFFmpegSilenceDuration
 	if cfg.MinGap > 0 && cfg.MinGap < minPos {
@@ -189,14 +375,30 @@ type fallbackVADDetector struct {
 }
 
 func (d *fallbackVADDetector) DetectSpeech(ctx context.Context, audioPath string, totalDurationMs int64) ([]SpeechSegment, error) {
-	segs, err := d.primary.DetectSpeech(ctx, audioPath, totalDurationMs)
-	if err == nil || ctx.Err() != nil {
-		return segs, err
+	res, err := d.DetectSpeechWithNearfield(ctx, audioPath, totalDurationMs)
+	return res.Segments, err
+}
+
+func (d *fallbackVADDetector) DetectSpeechWithNearfield(ctx context.Context, audioPath string, totalDurationMs int64) (VADResult, error) {
+	if nfDet, ok := d.primary.(NearfieldVADDetector); ok {
+		res, err := nfDet.DetectSpeechWithNearfield(ctx, audioPath, totalDurationMs)
+		if err == nil || ctx.Err() != nil {
+			return res, err
+		}
+		if d.logger != nil {
+			d.logger.Warn("silero VAD failed in auto mode; falling back to ffmpeg silencedetect", "err", err)
+		}
+	} else {
+		segs, err := d.primary.DetectSpeech(ctx, audioPath, totalDurationMs)
+		if err == nil || ctx.Err() != nil {
+			return VADResult{Segments: segs}, err
+		}
+		if d.logger != nil {
+			d.logger.Warn("silero VAD failed in auto mode; falling back to ffmpeg silencedetect", "err", err)
+		}
 	}
-	if d.logger != nil {
-		d.logger.Warn("silero VAD failed in auto mode; falling back to ffmpeg silencedetect", "err", err)
-	}
-	return d.fallback.DetectSpeech(ctx, audioPath, totalDurationMs)
+	segs, err := d.fallback.DetectSpeech(ctx, audioPath, totalDurationMs)
+	return VADResult{Segments: segs}, err
 }
 
 func NewVADDetector(cfg VADConfig, ffmpegBin string, loggers ...*slog.Logger) (VADDetector, error) {
@@ -224,6 +426,7 @@ func NewVADDetector(cfg VADConfig, ffmpegBin string, loggers ...*slog.Logger) (V
 						Model:     cfg.SileroModel,
 						Threshold: cfg.SileroThreshold,
 						Threads:   cfg.ONNXThreads,
+						Nearfield: cfg.NearfieldConfig(),
 					},
 					fallback: ffmpegDetector,
 					logger:   logger,
@@ -243,6 +446,7 @@ func NewVADDetector(cfg VADConfig, ffmpegBin string, loggers ...*slog.Logger) (V
 			Model:     cfg.SileroModel,
 			Threshold: cfg.SileroThreshold,
 			Threads:   cfg.ONNXThreads,
+			Nearfield: cfg.NearfieldConfig(),
 		}, nil
 	case "ffmpeg":
 		return ffmpegDetector, nil
@@ -261,6 +465,7 @@ type SileroCLIVAD struct {
 	Threshold float64
 	Threads   int
 	Timeout   time.Duration
+	Nearfield NearfieldConfig
 }
 
 func withONNXThreadEnv(base []string, threads int) []string {
@@ -301,9 +506,17 @@ func withONNXThreadEnv(base []string, threads int) []string {
 }
 
 func (v *SileroCLIVAD) DetectSpeech(ctx context.Context, audioPath string, totalDurationMs int64) ([]SpeechSegment, error) {
+	res, err := v.DetectSpeechWithNearfield(ctx, audioPath, totalDurationMs)
+	if err != nil {
+		return nil, err
+	}
+	return res.Segments, nil
+}
+
+func (v *SileroCLIVAD) DetectSpeechWithNearfield(ctx context.Context, audioPath string, totalDurationMs int64) (VADResult, error) {
 	bin := strings.TrimSpace(v.Bin)
 	if bin == "" {
-		return nil, permanentErrorf("silero VAD binary is not configured")
+		return VADResult{}, permanentErrorf("silero VAD binary is not configured")
 	}
 	threshold := v.Threshold
 	if threshold <= 0 || threshold >= 1 {
@@ -326,6 +539,17 @@ func (v *SileroCLIVAD) DetectSpeech(ctx context.Context, audioPath string, total
 		"--threshold", strconv.FormatFloat(threshold, 'f', -1, 64),
 		"--threads", strconv.Itoa(threads),
 	)
+	if VADNearfieldFilterFromContext(ctx) {
+		nf := normalizeNearfieldConfig(v.Nearfield)
+		args = append(args,
+			"--nearfield-filter",
+			"--nearfield-abs-db", strconv.FormatFloat(nf.AbsDB, 'f', -1, 64),
+			"--nearfield-snr-db", strconv.FormatFloat(nf.SNRDB, 'f', -1, 64),
+			"--nearfield-min-loud-ms", strconv.FormatInt(nf.MinLoudDuration.Milliseconds(), 10),
+			"--nearfield-window-sec", strconv.FormatFloat(nf.Window.Seconds(), 'f', -1, 64),
+			"--nearfield-noise-window-sec", strconv.FormatFloat(nf.NoiseWindow.Seconds(), 'f', -1, 64),
+		)
+	}
 
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	cmd.WaitDelay = defaultSileroVADWaitDelay
@@ -340,10 +564,10 @@ func (v *SileroCLIVAD) DetectSpeech(ctx context.Context, audioPath string, total
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, fmt.Errorf("silero VAD stdout pipe: %w", err)
+		return VADResult{}, fmt.Errorf("silero VAD stdout pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start silero VAD %q: %w", bin, err)
+		return VADResult{}, fmt.Errorf("start silero VAD %q: %w", bin, err)
 	}
 	stopPipeClose := context.AfterFunc(runCtx, func() {
 		_ = stdoutPipe.Close()
@@ -357,25 +581,25 @@ func (v *SileroCLIVAD) DetectSpeech(ctx context.Context, audioPath string, total
 		}
 		_ = stdoutPipe.Close()
 		_ = cmd.Wait()
-		return nil, fmt.Errorf("silero VAD output exceeds %d bytes limit", maxSileroStdoutBytes)
+		return VADResult{}, fmt.Errorf("silero VAD output exceeds %d bytes limit", maxSileroStdoutBytes)
 	}
 	waitErr := cmd.Wait()
 	if runCtx.Err() != nil {
-		return nil, fmt.Errorf("silero VAD canceled: %w", runCtx.Err())
+		return VADResult{}, fmt.Errorf("silero VAD canceled: %w", runCtx.Err())
 	}
 	if readErr != nil {
-		return nil, fmt.Errorf("read silero VAD output: %w", readErr)
+		return VADResult{}, fmt.Errorf("read silero VAD output: %w", readErr)
 	}
 	if waitErr != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
-			return nil, fmt.Errorf("silero VAD failed: %w: %s", waitErr, msg)
+			return VADResult{}, fmt.Errorf("silero VAD failed: %w: %s", waitErr, msg)
 		}
-		return nil, fmt.Errorf("silero VAD failed: %w", waitErr)
+		return VADResult{}, fmt.Errorf("silero VAD failed: %w", waitErr)
 	}
 	_, _ = stdout.Write(raw)
 
-	return parseSileroVADOutput(stdout.Bytes(), totalDurationMs)
+	return parseSileroVADResult(stdout.Bytes(), totalDurationMs)
 }
 
 type rawSileroSegment struct {
@@ -385,36 +609,7 @@ type rawSileroSegment struct {
 	End     *float64 `json:"end"`
 }
 
-func parseSileroVADOutput(raw []byte, totalDurationMs int64) ([]SpeechSegment, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil, nil
-	}
-
-	var items []rawSileroSegment
-	switch trimmed[0] {
-	case '[':
-		if err := json.Unmarshal(trimmed, &items); err != nil {
-			return nil, fmt.Errorf("decode silero VAD segment array: %w", err)
-		}
-	case '{':
-		var env struct {
-			Segments jsontext.Value `json:"segments"`
-		}
-		if err := json.Unmarshal(trimmed, &env); err != nil {
-			return nil, fmt.Errorf("decode silero VAD object: %w", err)
-		}
-		segRaw := bytes.TrimSpace(env.Segments)
-		if len(segRaw) == 0 || segRaw[0] != '[' {
-			return nil, fmt.Errorf("silero VAD object output missing required \"segments\" array")
-		}
-		if err := json.Unmarshal(segRaw, &items); err != nil {
-			return nil, fmt.Errorf("decode silero VAD segments array: %w", err)
-		}
-	default:
-		return nil, fmt.Errorf("unexpected silero VAD JSON output")
-	}
-
+func decodeRawSileroSegments(items []rawSileroSegment, totalDurationMs int64, label string) ([]SpeechSegment, error) {
 	out := make([]SpeechSegment, 0, len(items))
 	for i, it := range items {
 		var startMs, endMs int64
@@ -424,12 +619,12 @@ func parseSileroVADOutput(raw []byte, totalDurationMs int64) ([]SpeechSegment, e
 			endMs = *it.EndMs
 		case it.Start != nil && it.End != nil:
 			if math.IsNaN(*it.Start) || math.IsInf(*it.Start, 0) || math.IsNaN(*it.End) || math.IsInf(*it.End, 0) {
-				return nil, fmt.Errorf("silero VAD segment %d contains non-finite bounds", i)
+				return nil, fmt.Errorf("silero VAD %s %d contains non-finite bounds", label, i)
 			}
 			startMs = int64(math.Round(*it.Start * 1000))
 			endMs = int64(math.Round(*it.End * 1000))
 		default:
-			return nil, fmt.Errorf("silero VAD segment %d missing required start/end bounds", i)
+			return nil, fmt.Errorf("silero VAD %s %d missing required start/end bounds", label, i)
 		}
 		if startMs < 0 {
 			startMs = 0
@@ -443,6 +638,77 @@ func parseSileroVADOutput(raw []byte, totalDurationMs int64) ([]SpeechSegment, e
 		out = append(out, SpeechSegment{StartMs: startMs, EndMs: endMs})
 	}
 	return out, nil
+}
+
+func parseSileroVADOutput(raw []byte, totalDurationMs int64) ([]SpeechSegment, error) {
+	res, err := parseSileroVADResult(raw, totalDurationMs)
+	if err != nil {
+		return nil, err
+	}
+	return res.Segments, nil
+}
+
+func parseSileroVADResult(raw []byte, totalDurationMs int64) (VADResult, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return VADResult{}, nil
+	}
+
+	var (
+		items        []rawSileroSegment
+		nfItems      []rawSileroSegment
+		hasNFWindows bool
+	)
+	switch trimmed[0] {
+	case '[':
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return VADResult{}, fmt.Errorf("decode silero VAD segment array: %w", err)
+		}
+	case '{':
+		var env struct {
+			Segments         jsontext.Value `json:"segments"`
+			NearfieldWindows jsontext.Value `json:"nearfield_windows"`
+		}
+		if err := json.Unmarshal(trimmed, &env); err != nil {
+			return VADResult{}, fmt.Errorf("decode silero VAD object: %w", err)
+		}
+		segRaw := bytes.TrimSpace(env.Segments)
+		if len(segRaw) == 0 || segRaw[0] != '[' {
+			return VADResult{}, fmt.Errorf("silero VAD object output missing required \"segments\" array")
+		}
+		if err := json.Unmarshal(segRaw, &items); err != nil {
+			return VADResult{}, fmt.Errorf("decode silero VAD segments array: %w", err)
+		}
+		nfRaw := bytes.TrimSpace(env.NearfieldWindows)
+		if len(nfRaw) > 0 && !bytes.Equal(nfRaw, []byte("null")) {
+			if nfRaw[0] != '[' {
+				return VADResult{}, fmt.Errorf("silero VAD \"nearfield_windows\" must be an array")
+			}
+			if err := json.Unmarshal(nfRaw, &nfItems); err != nil {
+				return VADResult{}, fmt.Errorf("decode silero VAD nearfield_windows array: %w", err)
+			}
+			hasNFWindows = true
+		}
+	default:
+		return VADResult{}, fmt.Errorf("unexpected silero VAD JSON output")
+	}
+
+	segs, err := decodeRawSileroSegments(items, totalDurationMs, "segment")
+	if err != nil {
+		return VADResult{}, err
+	}
+	var nfWins []SpeechSegment
+	if hasNFWindows {
+		nfWins, err = decodeRawSileroSegments(nfItems, totalDurationMs, "nearfield_window")
+		if err != nil {
+			return VADResult{}, err
+		}
+	}
+	return VADResult{
+		Segments:            segs,
+		NearfieldWindows:    nfWins,
+		HasNearfieldWindows: hasNFWindows,
+	}, nil
 }
 
 type FFmpegSilenceVAD struct {
@@ -665,9 +931,20 @@ func BuildEpisodes(speech []SpeechSegment, totalDurationMs int64, cfg VADConfig)
 	}
 	groups = append(groups, cur)
 
-	var bounded [][]SpeechSegment
+	lowDensityMinSpanMs := cfg.LowDensityMinSpan.Milliseconds()
+	lowDensityMaxRatio := cfg.LowDensityMaxSpeechRatio
+	lowDensitySplitGapMs := cfg.LowDensitySplitGap.Milliseconds()
+
+	var preSplit [][]SpeechSegment
 	for _, g := range groups {
-		bounded = append(bounded, splitGroupByMaxDuration(g, maxEpMs)...)
+		preSplit = append(preSplit, splitLowDensityGroup(g, lowDensityMinSpanMs, lowDensityMaxRatio, lowDensitySplitGapMs)...)
+	}
+
+	var bounded [][]SpeechSegment
+	for _, g := range preSplit {
+		for _, sub := range splitGroupByMaxDuration(g, maxEpMs) {
+			bounded = append(bounded, splitLowDensityGroup(sub, lowDensityMinSpanMs, lowDensityMaxRatio, lowDensitySplitGapMs)...)
+		}
 	}
 
 	type keptGroup struct {
@@ -798,6 +1075,39 @@ func splitGroupByMaxDuration(segs []SpeechSegment, maxEpMs int64) [][]SpeechSegm
 		out = append(out, left)
 		rem = right
 	}
+	return out
+}
+
+// splitLowDensityGroup breaks up sparse, long-spanning candidate groups (for example,
+// cafeteria ambient bursts bridged by a wide min_gap) by re-splitting with tightGapMs
+// whenever spanMs > minSpanMs and activeMs / spanMs < maxRatio.
+func splitLowDensityGroup(segs []SpeechSegment, minSpanMs int64, maxRatio float64, tightGapMs int64) [][]SpeechSegment {
+	if len(segs) <= 1 || minSpanMs <= 0 || maxRatio <= 0 || tightGapMs <= 0 {
+		return [][]SpeechSegment{segs}
+	}
+	spanMs := segs[len(segs)-1].EndMs - segs[0].StartMs
+	if spanMs <= minSpanMs {
+		return [][]SpeechSegment{segs}
+	}
+	var activeMs int64
+	for _, seg := range segs {
+		activeMs += seg.EndMs - seg.StartMs
+	}
+	if float64(activeMs)/float64(spanMs) >= maxRatio {
+		return [][]SpeechSegment{segs}
+	}
+
+	var out [][]SpeechSegment
+	cur := []SpeechSegment{segs[0]}
+	for _, seg := range segs[1:] {
+		if seg.StartMs-cur[len(cur)-1].EndMs >= tightGapMs {
+			out = append(out, cur)
+			cur = []SpeechSegment{seg}
+		} else {
+			cur = append(cur, seg)
+		}
+	}
+	out = append(out, cur)
 	return out
 }
 

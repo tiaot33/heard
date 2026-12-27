@@ -48,19 +48,25 @@ def enforce_thread_env(threads: int) -> None:
 _enforce_thread_env = enforce_thread_env
 
 
-def _write_segments_json_stream(segments: Iterable[Any], out: TextIO) -> None:
-    started = False
+def _write_segments_json_stream(
+    segments: Iterable[Any],
+    out: TextIO,
+    nearfield_windows: list[Any] | None = None,
+) -> None:
+    out.write('{"segments":[')
+    first = True
     for seg in segments:
-        if not started:
-            out.write('{"segments":[')
-            started = True
-        else:
+        if not first:
             out.write(",")
+        first = False
         out.write(f'{{"start_ms":{int(seg.start_ms)},"end_ms":{int(seg.end_ms)}}}')
-    if started:
-        out.write("]}\n")
-    else:
-        out.write('{"segments":[]}\n')
+    if nearfield_windows is not None:
+        out.write('],"nearfield_windows":[')
+        for idx, win in enumerate(nearfield_windows):
+            if idx > 0:
+                out.write(",")
+            out.write(f'{{"start_ms":{int(win.start_ms)},"end_ms":{int(win.end_ms)}}}')
+    out.write("]}\n")
 
 
 def run_vad_command(args: argparse.Namespace) -> int:
@@ -68,8 +74,27 @@ def run_vad_command(args: argparse.Namespace) -> int:
     enforce_thread_env(threads)
     from .audio import iter_audio_16k_mono_chunks
     from .embed import build_vad_runner
+    from .vad import NearfieldConfig
 
     runner = build_vad_runner(args.model, threads=threads)
+    if args.nearfield_filter:
+        nf_cfg = NearfieldConfig(
+            abs_db=args.nearfield_abs_db,
+            snr_db=args.nearfield_snr_db,
+            min_loud_ms=args.nearfield_min_loud_ms,
+            window_sec=args.nearfield_window_sec,
+            noise_window_sec=args.nearfield_noise_window_sec,
+        ).normalized()
+        nf_windows: list[Any] = []
+        segments = runner.iter_detect_stream(
+            iter_audio_16k_mono_chunks(args.input),
+            threshold=args.threshold,
+            nearfield=nf_cfg,
+            nearfield_windows_out=nf_windows,
+        )
+        _write_segments_json_stream(segments, sys.stdout, nearfield_windows=nf_windows)
+        return 0
+
     stream_fn = getattr(runner, "iter_detect_stream", runner.detect_stream)
     segments = stream_fn(
         iter_audio_16k_mono_chunks(args.input),
@@ -137,6 +162,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_vad.add_argument("--model", default="", help="Path to silero_vad.onnx (required)")
     p_vad.add_argument("--threshold", type=float, default=0.5, help="Speech probability threshold")
     p_vad.add_argument("--threads", type=int, default=None, help="ONNX intra-op threads (default: HEARD_ONNX_THREADS or 1)")
+    p_vad.add_argument(
+        "--nearfield-filter",
+        action="store_true",
+        help="Enable streaming local-noise-floor relative-SNR near-field filtering",
+    )
+    p_vad.add_argument(
+        "--nearfield-abs-db",
+        type=float,
+        default=-26.0,
+        help="Absolute p90 loudness threshold in dBFS for near-field anchors (default: -26.0)",
+    )
+    p_vad.add_argument(
+        "--nearfield-snr-db",
+        type=float,
+        default=10.0,
+        help="Minimum relative SNR (p90_db - local noise_floor_db) in dB for near-field anchors (default: 10.0)",
+    )
+    p_vad.add_argument(
+        "--nearfield-min-loud-ms",
+        type=int,
+        default=400,
+        help="Minimum sustained duration in ms meeting dual threshold for near-field anchors (default: 400)",
+    )
+    p_vad.add_argument(
+        "--nearfield-window-sec",
+        type=float,
+        default=18.0,
+        help="Half-width keep window in seconds around each near-field anchor (default: 18.0)",
+    )
+    p_vad.add_argument(
+        "--nearfield-noise-window-sec",
+        type=float,
+        default=45.0,
+        help="Sliding window length in seconds for local p20 noise floor estimation (default: 45.0)",
+    )
     p_vad.set_defaults(func=run_vad_command)
 
     p_embed = sub.add_parser("embed", help="Batch-extract speaker embeddings from a manifest JSON")

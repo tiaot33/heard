@@ -788,24 +788,46 @@ func buildManagedLocalInferMonitor(cfg config.Config, logger *slog.Logger) *prov
 	})
 }
 
+func buildPipelineVADConfig(cfg config.Config, resolvedONNX config.ResolvedONNX) pipeline.VADConfig {
+	var overrides map[string]pipeline.VADSourceOverride
+	if len(cfg.VADSourceOverrides) > 0 {
+		overrides = make(map[string]pipeline.VADSourceOverride, len(cfg.VADSourceOverrides))
+		for k, ov := range cfg.VADSourceOverrides {
+			overrides[k] = pipeline.VADSourceOverride{
+				MinGap:             ov.MinGap,
+				MaxEpisodeDuration: ov.MaxEpisodeDuration,
+				MinSpeechDuration:  ov.MinSpeechDuration,
+			}
+		}
+	}
+	return pipeline.VADConfig{
+		Mode:                     cfg.VADMode,
+		SileroBin:                resolvedONNX.Bin,
+		SileroModel:              resolvedONNX.VADModel,
+		SileroThreshold:          cfg.VADSileroThreshold,
+		ONNXThreads:              resolvedONNX.Threads,
+		MinGap:                   cfg.VADMinGap,
+		MaxEpisodeDuration:       cfg.VADMaxEpisodeDuration,
+		MinSpeechDuration:        cfg.VADMinSpeechDuration,
+		Padding:                  cfg.VADPadding,
+		FFmpegNoiseDB:            cfg.VADFFmpegNoiseDB,
+		NearfieldFilterSources:   cfg.VADNearfieldFilterSources,
+		NearfieldConfigured:      true,
+		NearfieldAbsDB:           cfg.VADNearfieldAbsDB,
+		NearfieldSNRDB:           cfg.VADNearfieldSNRDB,
+		NearfieldMinLoudDuration: cfg.VADNearfieldMinLoudDuration,
+		NearfieldWindow:          cfg.VADNearfieldWindow,
+		NearfieldNoiseWindow:     cfg.VADNearfieldNoiseWindow,
+		SourceOverrides:          overrides,
+	}
+}
+
 func buildRuntimeProviders(
 	cfg config.Config,
 	resolvedONNX config.ResolvedONNX,
 	localInferMonitor *provider.LocalInferMonitor,
 ) (pipeline.RuntimeProviders, string, bool, error) {
-	vadCfg := pipeline.VADConfig{
-		Mode:                   cfg.VADMode,
-		SileroBin:              resolvedONNX.Bin,
-		SileroModel:            resolvedONNX.VADModel,
-		SileroThreshold:        cfg.VADSileroThreshold,
-		ONNXThreads:            resolvedONNX.Threads,
-		MinGap:                 cfg.VADMinGap,
-		MaxEpisodeDuration:     cfg.VADMaxEpisodeDuration,
-		MinSpeechDuration:      cfg.VADMinSpeechDuration,
-		Padding:                cfg.VADPadding,
-		FFmpegNoiseDB:          cfg.VADFFmpegNoiseDB,
-		NearfieldFilterSources: cfg.VADNearfieldFilterSources,
-	}
+	vadCfg := buildPipelineVADConfig(cfg, resolvedONNX)
 
 	var (
 		llmClient *provider.OpenAICompatLLM
@@ -997,19 +1019,7 @@ func buildPipelineWorkerWithDeps(
 	localInferMonitor *provider.LocalInferMonitor,
 	logger *slog.Logger,
 ) (*pipeline.Worker, error) {
-	vadCfg := pipeline.VADConfig{
-		Mode:                   cfg.VADMode,
-		SileroBin:              resolvedONNX.Bin,
-		SileroModel:            resolvedONNX.VADModel,
-		SileroThreshold:        cfg.VADSileroThreshold,
-		ONNXThreads:            resolvedONNX.Threads,
-		MinGap:                 cfg.VADMinGap,
-		MaxEpisodeDuration:     cfg.VADMaxEpisodeDuration,
-		MinSpeechDuration:      cfg.VADMinSpeechDuration,
-		Padding:                cfg.VADPadding,
-		FFmpegNoiseDB:          cfg.VADFFmpegNoiseDB,
-		NearfieldFilterSources: cfg.VADNearfieldFilterSources,
-	}
+	vadCfg := buildPipelineVADConfig(cfg, resolvedONNX)
 
 	vpCfg := buildWorkerVoiceprintConfig(cfg, vpResolved, vpThresholds)
 

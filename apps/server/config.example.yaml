@@ -157,8 +157,19 @@ embedding:
 #   min_speech_duration: "2s"
 #   padding: "500ms"
 #   ffmpeg_noise_db: -35
-#   # 保留给外部兼容转写端点的近场过滤来源列表（默认空；当前 local_infer 已去 ONNX 化，不再接收 nearfield_filter）
+#   # Server 侧局部底噪相对 SNR 近场过滤来源列表（默认空；对列表内单轨源如 offline_bean 统一生效于全 ASR 后端）
 #   nearfield_filter_sources: []
+#   nearfield_abs_db: -26
+#   nearfield_snr_db: 10
+#   nearfield_min_loud_duration: "400ms"
+#   nearfield_window: "18s"
+#   nearfield_noise_window: "45s"
+#   # 按 source_type 覆盖切场参数（内置 offline_bean 紧凑默认 75s / 20m / 6s；manual_import 沿用全局宽松默认）
+#   source_overrides:
+#     offline_bean:
+#       min_gap: "75s"
+#       max_episode_duration: "20m"
+#       min_speech_duration: "6s"
 
 # voiceprint:
 #   # auto（默认：探测到本地 onnx-helper+声纹模型，或显式配置外部 HTTP Sidecar endpoint 时自动启用）| cli | http | disabled

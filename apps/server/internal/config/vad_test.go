@@ -218,3 +218,126 @@ vad:
 		t.Fatalf("explicit empty CLI flag should clear sources, got %v", clearedCfg.VADNearfieldFilterSources)
 	}
 }
+
+func TestVADNearfieldParamsAndSourceOverrides(t *testing.T) {
+	baseEnv := map[string]string{"HEARD_AUTH_TOKEN": "tok"}
+	defCfg, err := LoadLookup(nil, mapLookup(baseEnv))
+	if err != nil {
+		t.Fatalf("LoadLookup defaults: %v", err)
+	}
+	if defCfg.VADNearfieldAbsDB != DefaultVADNearfieldAbsDB ||
+		defCfg.VADNearfieldSNRDB != DefaultVADNearfieldSNRDB ||
+		defCfg.VADNearfieldMinLoudDuration != DefaultVADNearfieldMinLoudDuration ||
+		defCfg.VADNearfieldWindow != DefaultVADNearfieldWindow ||
+		defCfg.VADNearfieldNoiseWindow != DefaultVADNearfieldNoiseWindow {
+		t.Fatalf("unexpected nearfield defaults: abs=%v snr=%v loud=%v win=%v noise=%v",
+			defCfg.VADNearfieldAbsDB, defCfg.VADNearfieldSNRDB, defCfg.VADNearfieldMinLoudDuration,
+			defCfg.VADNearfieldWindow, defCfg.VADNearfieldNoiseWindow)
+	}
+	beanOv, ok := defCfg.VADSourceOverrides["offline_bean"]
+	if !ok || beanOv.MinGap == nil || *beanOv.MinGap != DefaultOfflineBeanVADMinGap ||
+		beanOv.MaxEpisodeDuration == nil || *beanOv.MaxEpisodeDuration != DefaultOfflineBeanVADMaxEpisodeDuration ||
+		beanOv.MinSpeechDuration == nil || *beanOv.MinSpeechDuration != DefaultOfflineBeanVADMinSpeechDuration {
+		t.Fatalf("unexpected default offline_bean override: %+v", beanOv)
+	}
+
+	dir := t.TempDir()
+	yamlPath := writeTestConfigFile(t, dir, "config.yaml", `
+server:
+  auth_token: "yaml-tok"
+vad:
+  nearfield_abs_db: -25.5
+  nearfield_snr_db: 11.5
+  nearfield_min_loud_duration: "500ms"
+  nearfield_window: "20s"
+  nearfield_noise_window: "60s"
+  source_overrides:
+    OFFLINE_BEAN:
+      min_gap: "90s"
+    manual_import:
+      min_gap: "4m"
+      max_episode_duration: "40m"
+      min_speech_duration: "3s"
+`, 0o600)
+
+	yamlCfg, err := LoadLookup([]string{"--config", yamlPath}, mapLookup(map[string]string{
+		"HEARD_VAD_NEARFIELD_SNR_DB": "12",
+	}))
+	if err != nil {
+		t.Fatalf("LoadLookup yaml+env: %v", err)
+	}
+	if yamlCfg.VADNearfieldAbsDB != -25.5 ||
+		yamlCfg.VADNearfieldSNRDB != 12.0 ||
+		yamlCfg.VADNearfieldMinLoudDuration != 500*time.Millisecond ||
+		yamlCfg.VADNearfieldWindow != 20*time.Second ||
+		yamlCfg.VADNearfieldNoiseWindow != 60*time.Second {
+		t.Fatalf("unexpected layered nearfield params: abs=%v snr=%v loud=%v win=%v noise=%v",
+			yamlCfg.VADNearfieldAbsDB, yamlCfg.VADNearfieldSNRDB, yamlCfg.VADNearfieldMinLoudDuration,
+			yamlCfg.VADNearfieldWindow, yamlCfg.VADNearfieldNoiseWindow)
+	}
+	// Partial override on offline_bean merges with built-in defaults.
+	beanMerged := yamlCfg.VADSourceOverrides["offline_bean"]
+	if beanMerged.MinGap == nil || *beanMerged.MinGap != 90*time.Second ||
+		beanMerged.MaxEpisodeDuration == nil || *beanMerged.MaxEpisodeDuration != DefaultOfflineBeanVADMaxEpisodeDuration ||
+		beanMerged.MinSpeechDuration == nil || *beanMerged.MinSpeechDuration != DefaultOfflineBeanVADMinSpeechDuration {
+		t.Fatalf("partial offline_bean override merge failed: %+v", beanMerged)
+	}
+	manualOv := yamlCfg.VADSourceOverrides["manual_import"]
+	if manualOv.MinGap == nil || *manualOv.MinGap != 4*time.Minute ||
+		manualOv.MaxEpisodeDuration == nil || *manualOv.MaxEpisodeDuration != 40*time.Minute ||
+		manualOv.MinSpeechDuration == nil || *manualOv.MinSpeechDuration != 3*time.Second {
+		t.Fatalf("manual_import override failed: %+v", manualOv)
+	}
+
+	// CLI flags override env/yaml.
+	cliCfg, err := LoadLookup([]string{
+		"--config", yamlPath,
+		"--vad-nearfield-window", "15s",
+		"--vad-nearfield-abs-db", "-28",
+	}, mapLookup(map[string]string{
+		"HEARD_VAD_NEARFIELD_WINDOW": "25s",
+	}))
+	if err != nil {
+		t.Fatalf("LoadLookup cli: %v", err)
+	}
+	if cliCfg.VADNearfieldWindow != 15*time.Second || cliCfg.VADNearfieldAbsDB != -28 {
+		t.Fatalf("CLI nearfield overrides failed: win=%v abs=%v", cliCfg.VADNearfieldWindow, cliCfg.VADNearfieldAbsDB)
+	}
+
+	// Validation rejections.
+	invalidCases := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"abs_too_high", map[string]string{"HEARD_VAD_NEARFIELD_ABS_DB": "1"}, "HEARD_VAD_NEARFIELD_ABS_DB"},
+		{"snr_negative", map[string]string{"HEARD_VAD_NEARFIELD_SNR_DB": "-1"}, "HEARD_VAD_NEARFIELD_SNR_DB"},
+		{"loud_negative", map[string]string{"HEARD_VAD_NEARFIELD_MIN_LOUD_DURATION": "-10ms"}, "HEARD_VAD_NEARFIELD_MIN_LOUD_DURATION"},
+		{"window_too_big", map[string]string{"HEARD_VAD_NEARFIELD_WINDOW": "10m"}, "HEARD_VAD_NEARFIELD_WINDOW"},
+		{"noise_win_too_small", map[string]string{"HEARD_VAD_NEARFIELD_NOISE_WINDOW": "1s"}, "HEARD_VAD_NEARFIELD_NOISE_WINDOW"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			merged := map[string]string{"HEARD_AUTH_TOKEN": "tok"}
+			for k, v := range tc.env {
+				merged[k] = v
+			}
+			_, err := LoadLookup(nil, mapLookup(merged))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	badOverridePath := writeTestConfigFile(t, dir, "bad_override.yaml", `
+server:
+  auth_token: "yaml-tok"
+vad:
+  source_overrides:
+    offline_bean:
+      min_gap: "0s"
+`, 0o600)
+	if _, err := LoadLookup([]string{"--config", badOverridePath}, mapLookup(nil)); err == nil || !strings.Contains(err.Error(), "vad.source_overrides.offline_bean.min_gap") {
+		t.Fatalf("expected source_overrides validation error, got %v", err)
+	}
+}

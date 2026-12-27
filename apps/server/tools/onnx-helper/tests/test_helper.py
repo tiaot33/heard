@@ -1535,3 +1535,305 @@ def test_threads_propagation_via_flag_and_env_for_vad_embed_serve(
     assert cli_main(["serve", "--model", "m.onnx", "--vad-model", "v.onnx"]) == 0
     assert serve_embed_seen == [2]
     assert serve_vad_seen == [2]
+
+
+def test_nearfield_snr_suppresses_steady_cafeteria_and_keeps_nearfield_speech() -> None:
+    from heard_onnx_helper.vad import (
+        NearfieldConfig,
+        SILERO_FRAME_MS,
+        segments_from_frame_probs_nearfield,
+    )
+
+    frame_ms = SILERO_FRAME_MS
+    frames_per_sec = int(round(1000.0 / frame_ms))
+
+    # 1. Steady cafeteria ambient noise (-14 dBFS) with distant chatter peaks at -10 dBFS (SNR = +4 dB < +10 dB).
+    total_sec = 40
+    n_frames = total_sec * frames_per_sec
+    probs = np.full((n_frames,), 0.05, dtype=np.float32)
+    dbs = np.full((n_frames,), -14.0, dtype=np.float32)
+    # Two distant speech bursts at 8..11s and 24..27s (-10 dBFS, would pass old absolute -24 dBFS threshold).
+    for s_sec, e_sec in ((8, 11), (24, 27)):
+        s_i, e_i = s_sec * frames_per_sec, e_sec * frames_per_sec
+        probs[s_i:e_i] = 0.9
+        dbs[s_i:e_i] = -10.0
+
+    cafeteria_only = segments_from_frame_probs_nearfield(
+        probs,
+        dbs,
+        frame_ms=frame_ms,
+        total_ms=total_sec * 1000,
+        nearfield=NearfieldConfig(abs_db=-26.0, snr_db=10.0, min_loud_ms=400, window_sec=18.0, noise_window_sec=45.0),
+    )
+    assert cafeteria_only.segments == [], f"expected cafeteria noise suppressed, got {cafeteria_only.segments}"
+    assert cafeteria_only.nearfield_windows == []
+
+    # 2. Same cafeteria (-14 dBFS) + wearer speaks close to mic (-2 dBFS, SNR = +12 dB >= +10 dB) for 1.5s at 15..16.5s.
+    probs2 = probs.copy()
+    dbs2 = dbs.copy()
+    s_nf, e_nf = int(15 * frames_per_sec), int(16.5 * frames_per_sec)
+    probs2[s_nf:e_nf] = 0.95
+    dbs2[s_nf:e_nf] = -2.0
+
+    cafeteria_with_near = segments_from_frame_probs_nearfield(
+        probs2,
+        dbs2,
+        frame_ms=frame_ms,
+        total_ms=total_sec * 1000,
+        nearfield=NearfieldConfig(abs_db=-26.0, snr_db=10.0, min_loud_ms=400, window_sec=18.0, noise_window_sec=45.0),
+    )
+    assert len(cafeteria_with_near.nearfield_windows) == 1
+    assert any(seg.start_ms <= 15_500 and seg.end_ms >= 16_000 for seg in cafeteria_with_near.segments)
+
+
+def test_nearfield_tight_window_abs_threshold_and_min_loud_duration() -> None:
+    from heard_onnx_helper.vad import (
+        NearfieldConfig,
+        SILERO_FRAME_MS,
+        segments_from_frame_probs_nearfield,
+    )
+
+    frame_ms = SILERO_FRAME_MS
+    frames_per_sec = int(round(1000.0 / frame_ms))
+    total_sec = 90
+    n_frames = total_sec * frames_per_sec
+    probs = np.full((n_frames,), 0.02, dtype=np.float32)
+    dbs = np.full((n_frames,), -55.0, dtype=np.float32)
+
+    def _mark(start_s: float, end_s: float, db: float) -> None:
+        s_i = int(round(start_s * frames_per_sec))
+        e_i = int(round(end_s * frames_per_sec))
+        probs[s_i:e_i] = 0.92
+        dbs[s_i:e_i] = db
+
+    # 1. Near-field anchor at 10..12s (-20 dBFS, 2000ms >= 400ms, SNR +35dB).
+    _mark(10.0, 12.0, -20.0)
+    # 2. Softer conversation partner at 24..26s (-31 dBFS, 12s after anchor -> inside +/-18s keep window).
+    _mark(24.0, 26.0, -31.0)
+    # 3. Distant chatter at 42..44s (-31 dBFS, 30s after anchor -> outside +/-18s window, would have survived +/-45s).
+    _mark(42.0, 44.0, -31.0)
+    # 4. Brief loud cough/click at 70..70.25s (-12 dBFS, 250ms < 400ms -> NOT an anchor).
+    _mark(70.0, 70.25, -12.0)
+
+    res = segments_from_frame_probs_nearfield(
+        probs,
+        dbs,
+        frame_ms=frame_ms,
+        total_ms=total_sec * 1000,
+        nearfield=NearfieldConfig(abs_db=-26.0, snr_db=10.0, min_loud_ms=400, window_sec=18.0, noise_window_sec=45.0),
+    )
+    assert len(res.nearfield_windows) == 1
+    w = res.nearfield_windows[0]
+    assert w.start_ms == 0
+    assert 29_500 <= w.end_ms <= 30_600, f"unexpected tight window end: {w}"
+    # Anchor (10..12s) and partner (24..26s) kept; 42..44s distant chatter and 70s short cough dropped.
+    assert len(res.segments) == 2, f"expected 2 kept segments, got {res.segments}"
+    assert res.segments[0].start_ms <= 10_200 and res.segments[0].end_ms >= 11_800
+    assert res.segments[1].start_ms <= 24_200 and res.segments[1].end_ms >= 25_800
+
+
+def test_nearfield_streaming_o1_incremental_emission_and_cli_compat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from heard_onnx_helper.vad import NearfieldConfig
+
+    sr = TARGET_SAMPLE_RATE
+    # Build 120s stream: quiet office (-55 dBFS) + anchor at 5..7s (-14 dBFS) + distant chatter at 90..92s (-32 dBFS).
+    # Note: 0.2 amplitude sine RMS ~ 0.141 -> -17 dBFS; 0.002 -> -54 dBFS; 0.035 -> -32 dBFS.
+    t1 = np.linspace(0.0, 1.0, sr, endpoint=False, dtype=np.float32)
+    quiet_1s = (0.002 * np.sin(2.0 * np.pi * 200.0 * t1)).astype(np.float32)
+    near_1s = (0.20 * np.sin(2.0 * np.pi * 440.0 * t1)).astype(np.float32)
+    far_1s = (0.030 * np.sin(2.0 * np.pi * 440.0 * t1)).astype(np.float32)
+
+    blocks: list[np.ndarray] = []
+    for sec in range(120):
+        if sec in (5, 6):
+            blocks.append(near_1s)
+        elif sec in (90, 91):
+            blocks.append(far_1s)
+        else:
+            blocks.append(quiet_1s)
+
+    pulled = 0
+
+    def _tracked_blocks():
+        nonlocal pulled
+        for blk in blocks:
+            pulled += 1
+            yield blk
+
+    vad = EnergyVAD()
+    windows_out = []
+    gen = vad.iter_detect_stream(
+        _tracked_blocks(),
+        threshold=0.5,
+        nearfield=NearfieldConfig(abs_db=-26.0, snr_db=10.0, min_loud_ms=400, window_sec=18.0, noise_window_sec=45.0),
+        nearfield_windows_out=windows_out,
+    )
+    first_seg = next(gen)
+    # Streaming O(1) guarantee: anchor at 5..7s must be emitted well before consuming all 120 blocks!
+    assert pulled < len(blocks), f"expected incremental nearfield emission before EOF, pulled={pulled}/{len(blocks)}"
+    rest = list(gen)
+    kept = [first_seg, *rest]
+    assert len(kept) == 1, f"expected only near-field anchor kept, got {kept}"
+    assert kept[0].start_ms <= 5_200 and kept[0].end_ms >= 6_800
+    assert len(windows_out) == 1
+    assert windows_out[0].start_ms == 0 and windows_out[0].end_ms < 26_000
+
+    # CLI backward compatibility: default (without --nearfield-filter) emits ONLY {"segments": [...]} with both segments.
+    wav_path = tmp_path / "near_and_far.wav"
+    wav_path.write_bytes(_wav_bytes(np.concatenate(blocks)))
+    monkeypatch.setattr("heard_onnx_helper.embed.build_vad_runner", lambda _p, threads=1: EnergyVAD())
+
+    assert cli_main(["vad", "--input", str(wav_path), "--model", "mock.onnx"]) == 0
+    plain_out = json.loads(capsys.readouterr().out)
+    assert set(plain_out.keys()) == {"segments"}
+    assert len(plain_out["segments"]) == 2
+
+    # CLI with --nearfield-filter (including direct `--input ...` shorthand) emits filtered segments + nearfield_windows.
+    assert (
+        cli_main(
+            [
+                "--input",
+                str(wav_path),
+                "--model",
+                "mock.onnx",
+                "--nearfield-filter",
+                "--nearfield-abs-db",
+                "-26",
+                "--nearfield-snr-db",
+                "10",
+                "--nearfield-min-loud-ms",
+                "400",
+                "--nearfield-window-sec",
+                "18",
+                "--nearfield-noise-window-sec",
+                "45",
+            ]
+        )
+        == 0
+    )
+    nf_out = json.loads(capsys.readouterr().out)
+    assert set(nf_out.keys()) == {"segments", "nearfield_windows"}
+    assert len(nf_out["segments"]) == 1
+    assert len(nf_out["nearfield_windows"]) == 1
+    assert nf_out["segments"][0]["start_ms"] <= 5_200
+    assert nf_out["nearfield_windows"][0]["end_ms"] < 26_000
+
+
+def test_nearfield_sustained_monologue_and_high_speech_ratio_short_clip_preserved() -> None:
+    """Regression for P1-1: sustained near-field speech must not raise its own p20 noise floor."""
+    from heard_onnx_helper.vad import (
+        NearfieldConfig,
+        SILERO_FRAME_MS,
+        segments_from_frame_probs_nearfield,
+    )
+
+    frame_ms = SILERO_FRAME_MS
+    fps = int(round(1000.0 / frame_ms))
+    nf_cfg = NearfieldConfig(abs_db=-26.0, snr_db=10.0, min_loud_ms=400, window_sec=18.0, noise_window_sec=45.0)
+
+    # 1. 140s clip: 0..10s quiet (-55 dBFS), 10..100s continuous near-field monologue (-20 dBFS), 100..140s quiet.
+    s_idx = lambda sec: int(round(sec * 1000.0 / frame_ms))
+    n140 = s_idx(140)
+    probs140 = np.full((n140,), 0.02, dtype=np.float32)
+    dbs140 = np.full((n140,), -55.0, dtype=np.float32)
+    probs140[s_idx(10) : s_idx(100)] = 0.92
+    dbs140[s_idx(10) : s_idx(100)] = -20.0
+
+    res140 = segments_from_frame_probs_nearfield(probs140, dbs140, frame_ms=frame_ms, total_ms=140_000, nearfield=nf_cfg)
+    assert len(res140.segments) == 1, f"expected 90s continuous monologue preserved, got {res140}"
+    assert res140.segments[0].start_ms <= 10_200 and res140.segments[0].end_ms >= 99_800
+    assert len(res140.nearfield_windows) == 1
+
+    # 2. Short 10s clip with 90% speech (0..9s at -20 dBFS, 9..10s at -55 dBFS).
+    n10 = 10 * fps
+    probs10 = np.full((n10,), 0.02, dtype=np.float32)
+    dbs10 = np.full((n10,), -55.0, dtype=np.float32)
+    probs10[0 : 9 * fps] = 0.92
+    dbs10[0 : 9 * fps] = -20.0
+    res10 = segments_from_frame_probs_nearfield(probs10, dbs10, frame_ms=frame_ms, total_ms=10_000, nearfield=nf_cfg)
+    assert len(res10.segments) == 1, f"expected 90%-speech short clip preserved, got {res10}"
+
+    # 3. Cold-start 100% speech clip: near-field (-20 dBFS) kept via absolute fallback, distant (-32 dBFS) rejected.
+    probs_all = np.full((n10,), 0.92, dtype=np.float32)
+    res_cold_near = segments_from_frame_probs_nearfield(
+        probs_all, np.full((n10,), -20.0, dtype=np.float32), frame_ms=frame_ms, total_ms=10_000, nearfield=nf_cfg
+    )
+    assert len(res_cold_near.segments) == 1
+    res_cold_far = segments_from_frame_probs_nearfield(
+        probs_all, np.full((n10,), -32.0, dtype=np.float32), frame_ms=frame_ms, total_ms=10_000, nearfield=nf_cfg
+    )
+    assert res_cold_far.segments == []
+
+
+def test_nearfield_requires_contiguous_min_loud_ms_not_scattered_spikes() -> None:
+    """Regression for P2-3: scattered 128ms loud transients must not accumulate to 400ms."""
+    from heard_onnx_helper.vad import (
+        NearfieldConfig,
+        SILERO_FRAME_MS,
+        segments_from_frame_probs_nearfield,
+    )
+
+    frame_ms = SILERO_FRAME_MS
+    fps = int(round(1000.0 / frame_ms))
+    nf_cfg = NearfieldConfig(abs_db=-26.0, snr_db=10.0, min_loud_ms=400, window_sec=18.0, noise_window_sec=45.0)
+
+    n_frames = 20 * fps
+    probs = np.full((n_frames,), 0.02, dtype=np.float32)
+    dbs = np.full((n_frames,), -55.0, dtype=np.float32)
+    # 4s speech segment at 5..9s (124 frames) with -30 dBFS base + four scattered 128ms (4-frame) -12 dBFS spikes
+    # (16 frames = 12.9% >= p90 and 512ms total >= 400ms cumulatively, yet max contiguous run is only 128ms < 400ms).
+    probs[5 * fps : 9 * fps] = 0.9
+    dbs[5 * fps : 9 * fps] = -30.0
+    for offset in (10, 40, 70, 100):
+        s = 5 * fps + offset
+        dbs[s : s + 4] = -12.0  # 4 * 32ms = 128ms each
+
+    res_scattered = segments_from_frame_probs_nearfield(
+        probs, dbs, frame_ms=frame_ms, total_ms=20_000, nearfield=nf_cfg
+    )
+    assert res_scattered.segments == [], f"scattered 128ms spikes should not trigger 400ms anchor: {res_scattered}"
+    assert res_scattered.nearfield_windows == []
+
+    # Contrast: a single contiguous 448ms (14-frame, 11.3% >= p90) -20 dBFS burst inside the same 4s segment DOES trigger anchor.
+    dbs_cont = np.full((n_frames,), -55.0, dtype=np.float32)
+    dbs_cont[5 * fps : 9 * fps] = -30.0
+    s_cont = 6 * fps
+    dbs_cont[s_cont : s_cont + 14] = -20.0
+    res_cont = segments_from_frame_probs_nearfield(
+        probs, dbs_cont, frame_ms=frame_ms, total_ms=20_000, nearfield=nf_cfg
+    )
+    assert len(res_cont.segments) == 1
+    assert len(res_cont.nearfield_windows) == 1
+
+
+def test_nearfield_eof_pending_segments_trim_stale_pre_transition_noise_floor() -> None:
+    """Regression for P2-4: EOF segments after quiet->cafeteria transition use local [mid-W/2, total]."""
+    from heard_onnx_helper.vad import (
+        NearfieldConfig,
+        SILERO_FRAME_MS,
+        segments_from_frame_probs_nearfield,
+    )
+
+    frame_ms = SILERO_FRAME_MS
+    fps = int(round(1000.0 / frame_ms))
+    nf_cfg = NearfieldConfig(abs_db=-26.0, snr_db=10.0, min_loud_ms=400, window_sec=18.0, noise_window_sec=45.0)
+
+    # 0..20s quiet office (-55 dBFS), 20..45s cafeteria (-14 dBFS), 42..44s distant cafeteria voice (-10 dBFS).
+    n_frames = 45 * fps
+    probs = np.full((n_frames,), 0.02, dtype=np.float32)
+    dbs = np.full((n_frames,), -55.0, dtype=np.float32)
+    dbs[20 * fps :] = -14.0
+    probs[42 * fps : 44 * fps] = 0.9
+    dbs[42 * fps : 44 * fps] = -10.0
+
+    res_far = segments_from_frame_probs_nearfield(probs, dbs, frame_ms=frame_ms, total_ms=45_000, nearfield=nf_cfg)
+    assert res_far.segments == [], f"EOF distant cafeteria voice must be suppressed, got {res_far}"
+
+    # Contrast: near-field voice (-2 dBFS, SNR +12 dB over -14 dBFS cafeteria) at 42..44s IS kept.
+    dbs_near = dbs.copy()
+    dbs_near[42 * fps : 44 * fps] = -2.0
+    res_near = segments_from_frame_probs_nearfield(
+        probs, dbs_near, frame_ms=frame_ms, total_ms=45_000, nearfield=nf_cfg
+    )
+    assert len(res_near.segments) == 1
+    assert res_near.segments[0].start_ms <= 42_200 and res_near.segments[0].end_ms >= 43_800
