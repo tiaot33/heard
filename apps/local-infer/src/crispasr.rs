@@ -299,8 +299,13 @@ fn looks_like_repetition_loop(segments: &[RawCrispAsrSegment]) -> bool {
     const TAIL_REPEAT_WINDOW: usize = 4;
     if segments.len() >= TAIL_REPEAT_WINDOW {
         let tail = &segments[segments.len() - TAIL_REPEAT_WINDOW..];
-        let first = tail[0].text.trim();
-        if !first.is_empty() && tail.iter().all(|s| s.text.trim() == first) {
+        let first_text = tail[0].text.trim();
+        let first_speaker = tail[0].speaker.as_deref().map(str::trim);
+        if !first_text.is_empty()
+            && tail.iter().all(|s| {
+                s.text.trim() == first_text && s.speaker.as_deref().map(str::trim) == first_speaker
+            })
+        {
             return true;
         }
     }
@@ -2211,6 +2216,80 @@ exit 0
             rep_calls,
             vec!["256"],
             "repetition loop must fail closed without wasting an expanded retry"
+        );
+
+        // 4. Four different speakers giving the same short acknowledgement ("同意。") at cap
+        // must NOT be mistaken for a repetition loop and must get the single 1.5x recovery retry.
+        let ack_bin = dir.path().join("vv-multi-ack.sh");
+        let ack_calls = dir.path().join("multi_ack_calls.log");
+        fs::write(
+            &ack_bin,
+            format!(
+                r#"#!/bin/sh
+OUT_PREFIX=""
+N_VAL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -of) OUT_PREFIX="$2"; shift 2 ;;
+    -n) N_VAL="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+echo "$N_VAL" >> "{ack_calls}"
+if [ "$N_VAL" -le 4800 ]; then
+  echo "vibevoice: generated 4801 tokens" >&2
+  cat > "${{OUT_PREFIX}}.json" <<'EOF'
+{{"transcription":[
+  {{"offsets":{{"from":500000,"to":502000}},"speaker":"(Speaker 0)","text":"同意。"}},
+  {{"offsets":{{"from":502000,"to":504000}},"speaker":"(Speaker 1)","text":"同意。"}},
+  {{"offsets":{{"from":504000,"to":506000}},"speaker":"(Speaker 2)","text":"同意。"}},
+  {{"offsets":{{"from":506000,"to":508000}},"speaker":"(Speaker 3)","text":"同意。"}}
+]}}
+EOF
+else
+  echo "vibevoice: generated 5100 tokens" >&2
+  cat > "${{OUT_PREFIX}}.json" <<'EOF'
+{{"transcription":[
+  {{"offsets":{{"from":500000,"to":502000}},"speaker":"(Speaker 0)","text":"同意。"}},
+  {{"offsets":{{"from":502000,"to":504000}},"speaker":"(Speaker 1)","text":"同意。"}},
+  {{"offsets":{{"from":504000,"to":506000}},"speaker":"(Speaker 2)","text":"同意。"}},
+  {{"offsets":{{"from":506000,"to":508000}},"speaker":"(Speaker 3)","text":"同意。"}},
+  {{"offsets":{{"from":508000,"to":595000}},"speaker":"(Speaker 0)","text":"那我们按这个方案推进。"}}
+]}}
+EOF
+fi
+exit 0
+"#,
+                ack_calls = ack_calls.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&ack_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ack_segs = run_vibevoice_cli(
+            &ack_bin,
+            "vibevoice",
+            &fake_model,
+            &wav24,
+            600.0,
+            dir.path(),
+            &[],
+            0,
+            &cancel,
+            &shutdown,
+        )
+        .unwrap();
+        assert_eq!(ack_segs.len(), 5);
+        assert_eq!(ack_segs[4].text, "那我们按这个方案推进。");
+        let ack_call_list: Vec<String> = fs::read_to_string(&ack_calls)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            ack_call_list,
+            vec!["4800", "7200"],
+            "distinct-speaker short acknowledgements must receive the single 1.5x recovery retry"
         );
     }
 }
