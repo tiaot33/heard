@@ -484,15 +484,16 @@ func fitGlossaryToTenths(glossary []provider.GlossaryEntry, maxWindowTokens int,
 }
 
 type correctionSpan struct {
-	editID       int
-	start        int
-	end          int
-	from         string
-	to           string
-	fromRunes    int
-	toRunes      int
-	changedRunes int
-	hardSpeech   bool
+	editID            int
+	start             int
+	end               int
+	from              string
+	to                string
+	fromRunes         int
+	toRunes           int
+	changedRunes      int
+	hardSpeech        bool
+	touchesHardSpeech bool
 }
 
 func ApplySparseCorrections(window []db.TranscriptSegment, edits []provider.CorrectionEdit) (applied map[int]string, rejected int) {
@@ -530,10 +531,6 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 			rejected++
 			continue
 		}
-		if !audioAttached && containsHardSpeechPlaceholder(edit.From) {
-			rejected++
-			continue
-		}
 		hardSpeech := audioAttached && isHardSpeechPlaceholder(edit.From)
 		fromRunes := utf8.RuneCountInString(edit.From)
 		toRunes := utf8.RuneCountInString(edit.To)
@@ -560,6 +557,20 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 			rejected++
 			continue
 		}
+		hardSpeechRanges := findHardSpeechByteRanges(segText)
+		touchesHardSpeech := hardSpeech || containsHardSpeechPlaceholder(edit.From)
+		if !touchesHardSpeech && len(hardSpeechRanges) > 0 {
+			for _, pos := range starts {
+				if overlapsAnyByteRange(pos, pos+len(edit.From), hardSpeechRanges) {
+					touchesHardSpeech = true
+					break
+				}
+			}
+		}
+		if !audioAttached && touchesHardSpeech {
+			rejected++
+			continue
+		}
 		if hardSpeech && len(starts) != 1 {
 			rejected++
 			continue
@@ -579,15 +590,16 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 
 		for _, pos := range starts {
 			bySeq[edit.Seq] = append(bySeq[edit.Seq], correctionSpan{
-				editID:       editID,
-				start:        pos,
-				end:          pos + len(edit.From),
-				from:         edit.From,
-				to:           edit.To,
-				fromRunes:    fromRunes,
-				toRunes:      toRunes,
-				changedRunes: changedRunes,
-				hardSpeech:   hardSpeech,
+				editID:            editID,
+				start:             pos,
+				end:               pos + len(edit.From),
+				from:              edit.From,
+				to:                edit.To,
+				fromRunes:         fromRunes,
+				toRunes:           toRunes,
+				changedRunes:      changedRunes,
+				hardSpeech:        hardSpeech,
+				touchesHardSpeech: touchesHardSpeech,
 			})
 		}
 	}
@@ -676,7 +688,7 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 				continue
 			}
 			recordedEdit[sp.editID] = true
-			if sp.hardSpeech || containsHardSpeechPlaceholder(sp.from) {
+			if sp.touchesHardSpeech {
 				continue
 			}
 			normFrom := strings.TrimSpace(sp.from)
@@ -696,12 +708,54 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 	return applied, confirmed, rejected
 }
 
+const hardSpeechPlaceholderLower = "[hard speech]"
+
 func isHardSpeechPlaceholder(s string) bool {
-	return strings.EqualFold(strings.TrimSpace(s), "[hard speech]")
+	return equalFoldASCII(strings.TrimSpace(s), hardSpeechPlaceholderLower)
 }
 
 func containsHardSpeechPlaceholder(s string) bool {
-	return strings.Contains(strings.ToLower(s), "[hard speech]")
+	return len(findHardSpeechByteRanges(s)) > 0
+}
+
+func equalFoldASCII(s, lowerASCII string) bool {
+	if len(s) != len(lowerASCII) {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerASCII[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func findHardSpeechByteRanges(s string) [][2]int {
+	const n = len(hardSpeechPlaceholderLower)
+	if len(s) < n {
+		return nil
+	}
+	var ranges [][2]int
+	for i := 0; i <= len(s)-n; i++ {
+		if s[i] == '[' && equalFoldASCII(s[i:i+n], hardSpeechPlaceholderLower) {
+			ranges = append(ranges, [2]int{i, i + n})
+			i += n - 1
+		}
+	}
+	return ranges
+}
+
+func overlapsAnyByteRange(start, end int, ranges [][2]int) bool {
+	for _, r := range ranges {
+		if start < r[1] && end > r[0] {
+			return true
+		}
+	}
+	return false
 }
 
 func introducesSpeakerOrSeqPrefix(from, to string, windowSpeakers map[string]struct{}) bool {

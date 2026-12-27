@@ -21,6 +21,7 @@ type VoiceprintConfig struct {
 	Mode                 string
 	ModelID              string
 	ModelIDFunc          func() string
+	StatusFunc           func() (enabled bool, modelID string)
 	Extractor            voiceprint.Extractor
 	Thresholds           voiceprint.MatchThresholds
 	MaxSamplesPerSpeaker int
@@ -77,19 +78,32 @@ func (st voiceprintState) maxSamplesPerSpeaker() int {
 	return voiceprint.DefaultMaxPerSpk
 }
 
-func (s *Service) voiceprintConfig() VoiceprintConfig {
-	s.vpMu.RLock()
-	cfg := s.vp
-	s.vpMu.RUnlock()
-	return cfg
-}
-
-// voiceprintSnapshot captures a consistent (enabled, modelID, cfg) tuple under
-// s.vpMu.RLock() so callers never observe enabled=true with an empty model_id
-// across a concurrent LocalInferMonitor.Reconfigure or UpdateVoiceprint hot-swap.
+// voiceprintSnapshot captures a consistent (enabled, modelID, cfg) tuple while
+// holding s.vpMu.RLock() so UpdateVoiceprint cannot interleave with dynamic status
+// evaluation, and StatusFunc reads monitor.Status() once. Lock order is strictly
+// s.vpMu -> monitor.mu (LocalInferMonitor never acquires s.vpMu).
 func (s *Service) voiceprintSnapshot() voiceprintState {
-	vp := s.voiceprintConfig()
+	s.vpMu.RLock()
+	defer s.vpMu.RUnlock()
+
+	vp := s.vp
 	staticModelID := strings.TrimSpace(vp.ModelID)
+	if vp.StatusFunc != nil {
+		enabled, dynModelID := vp.StatusFunc()
+		modelID := cmp.Or(strings.TrimSpace(dynModelID), staticModelID)
+		if modelID == "" {
+			enabled = false
+		}
+		if !enabled && staticModelID == "" {
+			modelID = ""
+		}
+		return voiceprintState{
+			cfg:     vp,
+			enabled: enabled,
+			modelID: modelID,
+		}
+	}
+
 	modelID := staticModelID
 	if vp.ModelIDFunc != nil {
 		if id := strings.TrimSpace(vp.ModelIDFunc()); id != "" {
