@@ -708,12 +708,29 @@ func (w *Worker) runSliceJob(ctx context.Context, rt *workerRuntime, job db.Job)
 		return err
 	}
 	vadCtx := ctx
-	if sliceVADCfg.ShouldNearfieldFilter(raw.SourceType) {
+	nearfieldRequested := sliceVADCfg.ShouldNearfieldFilter(raw.SourceType)
+	if nearfieldRequested {
 		vadCtx = WithVADNearfieldFilter(ctx, true)
 	}
-	speechSegs, err := detector.DetectSpeech(vadCtx, audioPath, totalDurMs)
-	if err != nil {
-		return fmt.Errorf("detect speech for raw recording %s: %w", raw.ID, err)
+	var (
+		speechSegs        []SpeechSegment
+		nearfieldVerified bool
+	)
+	if nfDet, ok := detector.(NearfieldVADDetector); ok {
+		vadRes, detErr := nfDet.DetectSpeechWithNearfield(vadCtx, audioPath, totalDurMs)
+		if detErr != nil {
+			return fmt.Errorf("detect speech for raw recording %s: %w", raw.ID, detErr)
+		}
+		speechSegs = vadRes.Segments
+		nearfieldVerified = nearfieldRequested && vadRes.HasNearfieldWindows
+	} else {
+		speechSegs, err = detector.DetectSpeech(vadCtx, audioPath, totalDurMs)
+		if err != nil {
+			return fmt.Errorf("detect speech for raw recording %s: %w", raw.ID, err)
+		}
+		if _, isFFmpeg := detector.(*FFmpegSilenceVAD); !isFFmpeg {
+			nearfieldVerified = nearfieldRequested
+		}
 	}
 
 	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "slicing", w.now()); err != nil {
@@ -732,13 +749,9 @@ func (w *Worker) runSliceJob(ctx context.Context, rt *workerRuntime, job db.Job)
 	for _, ep := range episodes {
 		epStart := rawStart.Add(time.Duration(ep.StartMs) * time.Millisecond)
 		epEnd := rawStart.Add(time.Duration(ep.EndMs) * time.Millisecond)
-		var activeSpansJSON string
-		if len(ep.ActiveSpans) > 0 {
-			b, err := json.Marshal(ep.ActiveSpans)
-			if err != nil {
-				return fmt.Errorf("marshal active spans: %w", err)
-			}
-			activeSpansJSON = string(b)
+		activeSpansJSON, err := encodeSliceActiveSpansJSON(ep.ActiveSpans, nearfieldVerified)
+		if err != nil {
+			return fmt.Errorf("marshal active spans: %w", err)
 		}
 		title := ""
 		if len(episodes) == 1 && strings.TrimSpace(raw.TitleHint) != "" {
@@ -944,11 +957,11 @@ func (w *Worker) runPipeline(ctx context.Context, rt *workerRuntime, job db.Job)
 				previewSegments := NormalizeMixedSegments(job.SessionID, rawSegs, nowStr)
 				isEmptyTranscript, emptyReason := ClassifyEmptyTranscript(previewSegments)
 				if isEmptyTranscript {
-					cleaned, cleanupErr := w.tryCleanupEmptySession(ctx, job, sess, asset, emptyReason, true)
+					cleanupRes, cleanupErr := w.tryCleanupEmptySession(ctx, job, sess, asset, emptyReason, true, "")
 					if cleanupErr != nil {
 						return cleanupErr
 					}
-					if cleaned {
+					if cleanupRes.Deleted {
 						return nil
 					}
 				} else {
@@ -985,12 +998,19 @@ func (w *Worker) runPipeline(ctx context.Context, rt *workerRuntime, job db.Job)
 
 	if snap.AllPrimaryDone {
 		if isEmpty, reason := ClassifyEmptyTranscript(snap.Segments); isEmpty {
-			cleaned, cleanupErr := w.tryCleanupEmptySession(ctx, job, snap.Session, asset, reason, false)
+			cleanupRes, cleanupErr := w.tryCleanupEmptySession(ctx, job, snap.Session, asset, reason, false, snap.SnapshotHash)
 			if cleanupErr != nil {
 				return cleanupErr
 			}
-			if cleaned {
+			if cleanupRes.Deleted {
 				return nil
+			}
+			if cleanupRes.SkippedReason == "snapshot_stale" {
+				snap, err = w.store.LoadSessionTranscriptForFinalize(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, requireCorrection, w.now())
+				if err != nil {
+					return err
+				}
+				job.SessionID = snap.Session.ID
 			}
 		}
 	}

@@ -231,6 +231,13 @@ func TestClassifyEmptyTranscriptBoundaries(t *testing.T) {
 		{"see_tomorrow", makeSegs("明天见")},
 		{"received", makeSegs("收到")},
 		{"good_de", makeSegs("好的")},
+		{"hao_ba", makeSegs("好吧")},
+		{"xing_a", makeSegs("行啊")},
+		{"shi_ba", makeSegs("是吧")},
+		{"hao_a", makeSegs("好啊")},
+		{"xing_ba", makeSegs("行吧")},
+		{"dui_a", makeSegs("对啊")},
+		{"shi_de", makeSegs("是的")},
 		{"agree_with_filler", makeSegs("嗯，同意")},
 		{"english_ok", makeSegs("OK")},
 		{"english_hello", makeSegs("Hello")},
@@ -551,5 +558,260 @@ func TestWorkerPostASRNearfieldFilterAndAutoCleanupEndToEnd(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dataDir, filepath.FromSlash(emptyAsset.StoragePath))); err != nil {
 		t.Fatalf("expected independent upload archive preserved on disk: %v", err)
+	}
+}
+
+func TestSileroCLIVADPreservesExplicitZeroNearfieldConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fixture")
+	}
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	captureFile := filepath.Join(tmpDir, "zero_args.txt")
+	script := filepath.Join(tmpDir, "fake-helper-zero.sh")
+	body := `#!/bin/sh
+echo "$@" > "` + captureFile + `"
+echo '{"segments":[{"start_ms":500,"end_ms":1500}],"nearfield_windows":[{"start_ms":500,"end_ms":1500}]}'
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	det, err := NewVADDetector(VADConfig{
+		Mode:                     "silero",
+		SileroBin:                script,
+		NearfieldConfigured:      true,
+		NearfieldAbsDB:           0,
+		NearfieldSNRDB:           0,
+		NearfieldMinLoudDuration: 0,
+		NearfieldWindow:          0,
+		NearfieldNoiseWindow:     30 * time.Second,
+	}, "ffmpeg")
+	if err != nil {
+		t.Fatalf("NewVADDetector: %v", err)
+	}
+	if _, err := det.DetectSpeech(WithVADNearfieldFilter(ctx, true), "/tmp/test.wav", 5_000); err != nil {
+		t.Fatalf("DetectSpeech: %v", err)
+	}
+	rawArgs, _ := os.ReadFile(captureFile)
+	gotArgs := string(rawArgs)
+	for _, want := range []string{
+		"--nearfield-filter",
+		"--nearfield-abs-db 0",
+		"--nearfield-snr-db 0",
+		"--nearfield-min-loud-ms 0",
+		"--nearfield-window-sec 0",
+		"--nearfield-noise-window-sec 30",
+	} {
+		if !strings.Contains(gotArgs, want) {
+			t.Fatalf("explicit zero nearfield config lost: missing %q in %q", want, gotArgs)
+		}
+	}
+}
+
+func TestWorkerFFmpegFallbackSliceFailsOpenPostASR(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "ffmpeg_fallback.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger, ingest.WithContinuousAudio(ingest.ContinuousAudioConfig{
+		Enabled:     true,
+		MinDuration: 10 * time.Second,
+	}))
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	// Build a 12s WAV with tone at 1..3s and silence at 3..12s.
+	wavPath := filepath.Join(t.TempDir(), "ffmpeg_mode.wav")
+	synthesizeMonoPatternWAV(t, wavPath, 16000, []struct {
+		durSec float64
+		freqHz float64
+	}{
+		{1.0, 0},
+		{2.0, 440},
+		{9.0, 0},
+	})
+	wavBytes, _ := os.ReadFile(wavPath)
+	wavSum := sha256.Sum256(wavBytes)
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	if _, err := ingSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "offline_bean",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		StartedAt:     t0.Format(time.RFC3339),
+		EndedAt:       t0.Add(12 * time.Second).Format(time.RFC3339),
+		DurationMs:    new(int64(12_000)),
+		SHA256:        hex.EncodeToString(wavSum[:]),
+	}, "ffmpeg_mode.wav", bytes.NewReader(wavBytes)); err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+
+	// Mode="ffmpeg" has no Silero near-field VAD; ActiveSpansJSON must NOT be trusted as a
+	// near-field mask, so post-ASR must fail open and keep soft ASR speech even outside FFmpeg spans.
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		DataDir:   dataDir,
+		FFmpegBin: "ffmpeg",
+		VAD: VADConfig{
+			Mode:                   "ffmpeg",
+			MinGap:                 3 * time.Second,
+			MinSpeechDuration:      1 * time.Second,
+			Padding:                500 * time.Millisecond,
+			NearfieldFilterSources: []string{"offline_bean"},
+		},
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return []provider.ASRSegment{
+				{StartMs: 200, EndMs: 1200, Speaker: "spk_0", Text: "主发言"},
+				{StartMs: 9000, EndMs: 10500, Speaker: "spk_1", Text: "轻声补充说明"},
+			}, nil
+		}},
+		Logger: logger,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	for range 10 {
+		ok, err := worker.ProcessNext(ctx)
+		if err != nil {
+			t.Fatalf("ProcessNext: %v", err)
+		}
+		if !ok {
+			break
+		}
+	}
+
+	var sessID, activeJSON string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT session_id, active_spans_json FROM audio_assets LIMIT 1`).Scan(&sessID, &activeJSON); err != nil {
+		t.Fatalf("query sliced asset: %v", err)
+	}
+	if strings.Contains(activeJSON, `"nearfield":true`) {
+		t.Fatalf("ffmpeg-mode slice must NOT tag active_spans_json with nearfield=true: %s", activeJSON)
+	}
+	segs, err := store.ListTranscriptSegments(ctx, sessID)
+	if err != nil {
+		t.Fatalf("ListTranscriptSegments: %v", err)
+	}
+	if len(segs) != 2 || segs[1].Text != "轻声补充说明" {
+		t.Fatalf("expected fail-open in ffmpeg mode to keep all ASR segments, got %+v", segs)
+	}
+}
+
+func TestWorkerConcurrentMultiChunkCleanupPreservesFreshTranscript(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "concurrent_cleanup.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	mkMono := func(name string, freq float64) ([]byte, string) {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), name)
+		synthesizeMonoPatternWAV(t, p, 16000, []struct {
+			durSec float64
+			freqHz float64
+		}{{2.0, freq}})
+		b, _ := os.ReadFile(p)
+		s := sha256.Sum256(b)
+		return b, hex.EncodeToString(s[:])
+	}
+	b0, sha0 := mkMono("c0.wav", 440)
+	b1, sha1 := mkMono("c1.wav", 520)
+
+	t0 := time.Date(2026, 12, 28, 13, 0, 0, 0, time.UTC)
+	ing0, err := ingSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion:   ingest.SchemaVersion,
+		SessionClientID: "cli-race-1",
+		ChunkIndex:      new(0),
+		IsFinalChunk:    new(false),
+		SourceType:      "manual_import",
+		ChannelLayout:   "mono_mixed",
+		Codec:           "wav",
+		StartedAt:       t0.Format(time.RFC3339),
+		EndedAt:         t0.Add(2 * time.Second).Format(time.RFC3339),
+		DurationMs:      new(int64(2000)),
+		SHA256:          sha0,
+	}, "c0.wav", bytes.NewReader(b0))
+	if err != nil {
+		t.Fatalf("ingest c0: %v", err)
+	}
+	_, err = ingSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion:   ingest.SchemaVersion,
+		SessionClientID: "cli-race-1",
+		ChunkIndex:      new(1),
+		IsFinalChunk:    new(true),
+		SourceType:      "manual_import",
+		ChannelLayout:   "mono_mixed",
+		Codec:           "wav",
+		StartedAt:       t0.Add(2 * time.Second).Format(time.RFC3339),
+		EndedAt:         t0.Add(4 * time.Second).Format(time.RFC3339),
+		DurationMs:      new(int64(2000)),
+		SHA256:          sha1,
+	}, "c1.wav", bytes.NewReader(b1))
+	if err != nil {
+		t.Fatalf("ingest c1: %v", err)
+	}
+
+	var calls atomic.Int32
+	worker, err := NewWorker(WorkerConfig{
+		Store:        store,
+		DataDir:      dataDir,
+		FFmpegBin:    "ffmpeg",
+		Workers:      2,
+		PollInterval: 20 * time.Millisecond,
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			if calls.Add(1) == 1 {
+				// Chunk 0 returns empty transcript.
+				return nil, nil
+			}
+			// Chunk 1 returns real transcript.
+			return []provider.ASRSegment{
+				{StartMs: 100, EndMs: 1500, Speaker: "spk_0", Text: "下周二上线发布"},
+			}, nil
+		}},
+		Logger: logger,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	go worker.Run(runCtx)
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		sess, err := store.GetSession(ctx, ing0.SessionID)
+		if err == nil && sess.Status == "done" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cancel()
+
+	sess, err := store.GetSession(ctx, ing0.SessionID)
+	if err != nil || sess.Status != "done" {
+		t.Fatalf("expected multi-chunk session done and preserved, got sess=%+v err=%v", sess, err)
+	}
+	segs, err := store.ListTranscriptSegments(ctx, ing0.SessionID)
+	if err != nil || len(segs) != 1 || segs[0].Text != "下周二上线发布" {
+		t.Fatalf("expected real chunk 1 transcript preserved, got segs=%+v err=%v", segs, err)
 	}
 }

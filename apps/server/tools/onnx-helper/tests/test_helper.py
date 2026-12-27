@@ -1717,3 +1717,123 @@ def test_nearfield_streaming_o1_incremental_emission_and_cli_compat(tmp_path: Pa
     assert len(nf_out["nearfield_windows"]) == 1
     assert nf_out["segments"][0]["start_ms"] <= 5_200
     assert nf_out["nearfield_windows"][0]["end_ms"] < 26_000
+
+
+def test_nearfield_sustained_monologue_and_high_speech_ratio_short_clip_preserved() -> None:
+    """Regression for P1-1: sustained near-field speech must not raise its own p20 noise floor."""
+    from heard_onnx_helper.vad import (
+        NearfieldConfig,
+        SILERO_FRAME_MS,
+        segments_from_frame_probs_nearfield,
+    )
+
+    frame_ms = SILERO_FRAME_MS
+    fps = int(round(1000.0 / frame_ms))
+    nf_cfg = NearfieldConfig(abs_db=-26.0, snr_db=10.0, min_loud_ms=400, window_sec=18.0, noise_window_sec=45.0)
+
+    # 1. 140s clip: 0..10s quiet (-55 dBFS), 10..100s continuous near-field monologue (-20 dBFS), 100..140s quiet.
+    s_idx = lambda sec: int(round(sec * 1000.0 / frame_ms))
+    n140 = s_idx(140)
+    probs140 = np.full((n140,), 0.02, dtype=np.float32)
+    dbs140 = np.full((n140,), -55.0, dtype=np.float32)
+    probs140[s_idx(10) : s_idx(100)] = 0.92
+    dbs140[s_idx(10) : s_idx(100)] = -20.0
+
+    res140 = segments_from_frame_probs_nearfield(probs140, dbs140, frame_ms=frame_ms, total_ms=140_000, nearfield=nf_cfg)
+    assert len(res140.segments) == 1, f"expected 90s continuous monologue preserved, got {res140}"
+    assert res140.segments[0].start_ms <= 10_200 and res140.segments[0].end_ms >= 99_800
+    assert len(res140.nearfield_windows) == 1
+
+    # 2. Short 10s clip with 90% speech (0..9s at -20 dBFS, 9..10s at -55 dBFS).
+    n10 = 10 * fps
+    probs10 = np.full((n10,), 0.02, dtype=np.float32)
+    dbs10 = np.full((n10,), -55.0, dtype=np.float32)
+    probs10[0 : 9 * fps] = 0.92
+    dbs10[0 : 9 * fps] = -20.0
+    res10 = segments_from_frame_probs_nearfield(probs10, dbs10, frame_ms=frame_ms, total_ms=10_000, nearfield=nf_cfg)
+    assert len(res10.segments) == 1, f"expected 90%-speech short clip preserved, got {res10}"
+
+    # 3. Cold-start 100% speech clip: near-field (-20 dBFS) kept via absolute fallback, distant (-32 dBFS) rejected.
+    probs_all = np.full((n10,), 0.92, dtype=np.float32)
+    res_cold_near = segments_from_frame_probs_nearfield(
+        probs_all, np.full((n10,), -20.0, dtype=np.float32), frame_ms=frame_ms, total_ms=10_000, nearfield=nf_cfg
+    )
+    assert len(res_cold_near.segments) == 1
+    res_cold_far = segments_from_frame_probs_nearfield(
+        probs_all, np.full((n10,), -32.0, dtype=np.float32), frame_ms=frame_ms, total_ms=10_000, nearfield=nf_cfg
+    )
+    assert res_cold_far.segments == []
+
+
+def test_nearfield_requires_contiguous_min_loud_ms_not_scattered_spikes() -> None:
+    """Regression for P2-3: scattered 128ms loud transients must not accumulate to 400ms."""
+    from heard_onnx_helper.vad import (
+        NearfieldConfig,
+        SILERO_FRAME_MS,
+        segments_from_frame_probs_nearfield,
+    )
+
+    frame_ms = SILERO_FRAME_MS
+    fps = int(round(1000.0 / frame_ms))
+    nf_cfg = NearfieldConfig(abs_db=-26.0, snr_db=10.0, min_loud_ms=400, window_sec=18.0, noise_window_sec=45.0)
+
+    n_frames = 20 * fps
+    probs = np.full((n_frames,), 0.02, dtype=np.float32)
+    dbs = np.full((n_frames,), -55.0, dtype=np.float32)
+    # 4s speech segment at 5..9s (124 frames) with -30 dBFS base + four scattered 128ms (4-frame) -12 dBFS spikes
+    # (16 frames = 12.9% >= p90 and 512ms total >= 400ms cumulatively, yet max contiguous run is only 128ms < 400ms).
+    probs[5 * fps : 9 * fps] = 0.9
+    dbs[5 * fps : 9 * fps] = -30.0
+    for offset in (10, 40, 70, 100):
+        s = 5 * fps + offset
+        dbs[s : s + 4] = -12.0  # 4 * 32ms = 128ms each
+
+    res_scattered = segments_from_frame_probs_nearfield(
+        probs, dbs, frame_ms=frame_ms, total_ms=20_000, nearfield=nf_cfg
+    )
+    assert res_scattered.segments == [], f"scattered 128ms spikes should not trigger 400ms anchor: {res_scattered}"
+    assert res_scattered.nearfield_windows == []
+
+    # Contrast: a single contiguous 448ms (14-frame, 11.3% >= p90) -20 dBFS burst inside the same 4s segment DOES trigger anchor.
+    dbs_cont = np.full((n_frames,), -55.0, dtype=np.float32)
+    dbs_cont[5 * fps : 9 * fps] = -30.0
+    s_cont = 6 * fps
+    dbs_cont[s_cont : s_cont + 14] = -20.0
+    res_cont = segments_from_frame_probs_nearfield(
+        probs, dbs_cont, frame_ms=frame_ms, total_ms=20_000, nearfield=nf_cfg
+    )
+    assert len(res_cont.segments) == 1
+    assert len(res_cont.nearfield_windows) == 1
+
+
+def test_nearfield_eof_pending_segments_trim_stale_pre_transition_noise_floor() -> None:
+    """Regression for P2-4: EOF segments after quiet->cafeteria transition use local [mid-W/2, total]."""
+    from heard_onnx_helper.vad import (
+        NearfieldConfig,
+        SILERO_FRAME_MS,
+        segments_from_frame_probs_nearfield,
+    )
+
+    frame_ms = SILERO_FRAME_MS
+    fps = int(round(1000.0 / frame_ms))
+    nf_cfg = NearfieldConfig(abs_db=-26.0, snr_db=10.0, min_loud_ms=400, window_sec=18.0, noise_window_sec=45.0)
+
+    # 0..20s quiet office (-55 dBFS), 20..45s cafeteria (-14 dBFS), 42..44s distant cafeteria voice (-10 dBFS).
+    n_frames = 45 * fps
+    probs = np.full((n_frames,), 0.02, dtype=np.float32)
+    dbs = np.full((n_frames,), -55.0, dtype=np.float32)
+    dbs[20 * fps :] = -14.0
+    probs[42 * fps : 44 * fps] = 0.9
+    dbs[42 * fps : 44 * fps] = -10.0
+
+    res_far = segments_from_frame_probs_nearfield(probs, dbs, frame_ms=frame_ms, total_ms=45_000, nearfield=nf_cfg)
+    assert res_far.segments == [], f"EOF distant cafeteria voice must be suppressed, got {res_far}"
+
+    # Contrast: near-field voice (-2 dBFS, SNR +12 dB over -14 dBFS cafeteria) at 42..44s IS kept.
+    dbs_near = dbs.copy()
+    dbs_near[42 * fps : 44 * fps] = -2.0
+    res_near = segments_from_frame_probs_nearfield(
+        probs, dbs_near, frame_ms=frame_ms, total_ms=45_000, nearfield=nf_cfg
+    )
+    assert len(res_near.segments) == 1
+    assert res_near.segments[0].start_ms <= 42_200 and res_near.segments[0].end_ms >= 43_800

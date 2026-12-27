@@ -30,6 +30,7 @@ _DB_HIST_MIN = -120.0
 _DB_HIST_STEP = 0.5
 _DB_HIST_BINS = 241  # [-120.0, 0.0] dBFS inclusive at 0.5 dB resolution
 _NOISE_FLOOR_CLAMP_MIN_DB = -90.0
+_MIN_TRUSTED_NONSPEECH_FRAMES = 10  # ~320 ms at 32 ms/frame
 
 
 @dataclass(frozen=True)
@@ -134,18 +135,6 @@ def _hist_percentile(hist: list[int], total: int, pct: float) -> float:
     return 0.0
 
 
-def _hist_count_ge_db(hist: list[int], thresh_db: float) -> int:
-    if not math.isfinite(thresh_db):
-        return 0
-    # Use ceiling to the nearest 0.5 dB bin with a tiny epsilon so exact bin hits count.
-    start_bin = int(math.ceil((thresh_db - _DB_HIST_MIN - 1e-9) / _DB_HIST_STEP))
-    if start_bin <= 0:
-        return sum(hist)
-    if start_bin >= _DB_HIST_BINS:
-        return 0
-    return sum(hist[start_bin:])
-
-
 class VADRunner(Protocol):
     def detect(self, waveform: np.ndarray, threshold: float = 0.5) -> list[SpeechSegment]: ...
     def iter_detect_stream(
@@ -154,6 +143,44 @@ class VADRunner(Protocol):
     def detect_stream(
         self, chunk_iter: Iterable[np.ndarray], threshold: float = 0.5
     ) -> list[SpeechSegment]: ...
+
+
+@dataclass
+class _SegmentEnergyStats:
+    hist: list[int]
+    count: int
+    # Exact max over all length-K contiguous frame windows of min(window_db), where
+    # K = ceil(min_loud_ms / frame_ms). A contiguous run of >= min_loud_ms frames all
+    # >= T exists iff max_run_min_db >= T (O(1) memory for arbitrary segment lengths).
+    max_run_min_db: float
+
+
+class _SegmentRunTracker:
+    """Tracks per-segment 0.5 dB histogram + exact length-K contiguous-loudness statistic in O(1) memory."""
+
+    def __init__(self, run_frames: int) -> None:
+        self.hist = [0] * _DB_HIST_BINS
+        self.count = 0
+        self._run_frames = max(0, int(run_frames))
+        self._win: deque[float] = deque(maxlen=max(1, self._run_frames)) if self._run_frames > 0 else deque()
+        self.max_run_min_db = 0.0 if self._run_frames == 0 else _DB_HIST_MIN
+
+    def add_frame(self, frame_db: float, frame_db_bin: int) -> None:
+        self.hist[frame_db_bin] += 1
+        self.count += 1
+        if self._run_frames > 0:
+            self._win.append(frame_db)
+            if len(self._win) == self._run_frames:
+                win_min = min(self._win)
+                if win_min > self.max_run_min_db:
+                    self.max_run_min_db = win_min
+
+    def snapshot(self) -> _SegmentEnergyStats:
+        return _SegmentEnergyStats(
+            hist=self.hist,
+            count=self.count,
+            max_run_min_db=self.max_run_min_db,
+        )
 
 
 class _SegmentStreamAccumulator:
@@ -175,6 +202,7 @@ class _SegmentStreamAccumulator:
         min_silence_ms: int = DEFAULT_VAD_MIN_SILENCE_MS,
         pad_ms: int = DEFAULT_VAD_PAD_MS,
         track_energy: bool = False,
+        min_loud_frames: int = 0,
     ) -> None:
         self._frame_ms = float(frame_ms)
         th = float(threshold)
@@ -186,6 +214,7 @@ class _SegmentStreamAccumulator:
         self._min_silence_ms = max(0, int(min_silence_ms))
         self._pad_ms = max(0, int(pad_ms))
         self._track_energy = bool(track_energy)
+        self._min_loud_frames = max(0, int(min_loud_frames))
 
         self._frame_idx = 0
         self._triggered = False
@@ -194,38 +223,40 @@ class _SegmentStreamAccumulator:
         self._prev_raw: tuple[int, int] | None = None
         self._prev_start_ms = 0
 
-        self._cur_hist: list[int] | None = None
-        self._cur_hist_count = 0
-        self._sil_hist: list[int] | None = None
-        self._sil_hist_count = 0
-        self._prev_hist: list[int] | None = None
-        self._prev_hist_count = 0
-        self.last_emitted_hists: list[tuple[list[int], int]] = []
+        self._cur_energy: _SegmentRunTracker | None = None
+        self._sil_frames: list[tuple[float, int]] = []
+        self._prev_energy: _SegmentEnergyStats | None = None
+        self.last_emitted_energy: list[_SegmentEnergyStats] = []
 
-    def _reset_active_hist(self) -> None:
-        self._cur_hist = None
-        self._cur_hist_count = 0
-        self._sil_hist = None
-        self._sil_hist_count = 0
+    def _reset_active_energy(self) -> None:
+        self._cur_energy = None
+        self._sil_frames = []
 
     def _emit_segment(
-        self, start_ms: int, end_ms: int, hist: list[int] | None, count: int
+        self, start_ms: int, end_ms: int, energy: _SegmentEnergyStats | None
     ) -> Iterator[SpeechSegment]:
         if end_ms > start_ms:
             if self._track_energy:
-                self.last_emitted_hists.append((hist if hist is not None else [0] * _DB_HIST_BINS, count))
+                self.last_emitted_energy.append(
+                    energy
+                    if energy is not None
+                    else _SegmentEnergyStats(
+                        hist=[0] * _DB_HIST_BINS,
+                        count=0,
+                        max_run_min_db=0.0 if self._min_loud_frames == 0 else _DB_HIST_MIN,
+                    )
+                )
             yield SpeechSegment(start_ms, end_ms)
 
     def _accept_raw(
-        self, raw_s: int, raw_e: int, hist: list[int] | None, count: int
+        self, raw_s: int, raw_e: int, energy: _SegmentEnergyStats | None
     ) -> Iterator[SpeechSegment]:
         if raw_e <= raw_s:
             return
         if self._prev_raw is None:
             self._prev_start_ms = max(0, raw_s - self._pad_ms)
             self._prev_raw = (raw_s, raw_e)
-            self._prev_hist = hist
-            self._prev_hist_count = count
+            self._prev_energy = energy
             return
 
         _, prev_e = self._prev_raw
@@ -233,17 +264,21 @@ class _SegmentStreamAccumulator:
         if silence < 2 * self._pad_ms:
             half = max(0, silence // 2)
             prev_end = prev_e + half
-            yield from self._emit_segment(self._prev_start_ms, prev_end, self._prev_hist, self._prev_hist_count)
+            yield from self._emit_segment(self._prev_start_ms, prev_end, self._prev_energy)
             self._prev_start_ms = max(0, raw_s - half)
         else:
             prev_end = prev_e + self._pad_ms
-            yield from self._emit_segment(self._prev_start_ms, prev_end, self._prev_hist, self._prev_hist_count)
+            yield from self._emit_segment(self._prev_start_ms, prev_end, self._prev_energy)
             self._prev_start_ms = max(0, raw_s - self._pad_ms)
         self._prev_raw = (raw_s, raw_e)
-        self._prev_hist = hist
-        self._prev_hist_count = count
+        self._prev_energy = energy
 
-    def feed(self, prob: float, frame_db_bin: int | None = None) -> Iterator[SpeechSegment]:
+    def feed(
+        self,
+        prob: float,
+        frame_db: float | None = None,
+        frame_db_bin: int | None = None,
+    ) -> Iterator[SpeechSegment]:
         cur_ms = self._frame_idx * self._frame_ms
         self._frame_idx += 1
 
@@ -253,15 +288,12 @@ class _SegmentStreamAccumulator:
         # Speech returns after a pending silence start: reset silence timer.
         if prob >= self._threshold and self._temp_end_ms is not None:
             self._temp_end_ms = None
-            if self._track_energy and self._sil_hist is not None and self._sil_hist_count > 0:
-                if self._cur_hist is None:
-                    self._cur_hist = [0] * _DB_HIST_BINS
-                for i, c in enumerate(self._sil_hist):
-                    if c:
-                        self._cur_hist[i] += c
-                self._cur_hist_count += self._sil_hist_count
-                self._sil_hist = None
-                self._sil_hist_count = 0
+            if self._track_energy and self._sil_frames:
+                if self._cur_energy is None:
+                    self._cur_energy = _SegmentRunTracker(self._min_loud_frames)
+                for s_db, s_bin in self._sil_frames:
+                    self._cur_energy.add_frame(s_db, s_bin)
+                self._sil_frames = []
 
         # Start of speech.
         if prob >= self._threshold and not self._triggered:
@@ -269,27 +301,20 @@ class _SegmentStreamAccumulator:
             self._cur_start_ms = cur_ms
             self._temp_end_ms = None
             if self._track_energy:
-                self._cur_hist = [0] * _DB_HIST_BINS
-                self._cur_hist_count = 0
-                self._sil_hist = None
-                self._sil_hist_count = 0
-                if frame_db_bin is not None:
-                    self._cur_hist[frame_db_bin] += 1
-                    self._cur_hist_count += 1
+                self._cur_energy = _SegmentRunTracker(self._min_loud_frames)
+                self._sil_frames = []
+                if frame_db is not None and frame_db_bin is not None:
+                    self._cur_energy.add_frame(frame_db, frame_db_bin)
             return
 
         # Record energy for frames inside an active candidate speech segment.
-        if self._triggered and self._track_energy and frame_db_bin is not None:
+        if self._triggered and self._track_energy and frame_db is not None and frame_db_bin is not None:
             if prob < self._neg_threshold or self._temp_end_ms is not None:
-                if self._sil_hist is None:
-                    self._sil_hist = [0] * _DB_HIST_BINS
-                self._sil_hist[frame_db_bin] += 1
-                self._sil_hist_count += 1
+                self._sil_frames.append((frame_db, frame_db_bin))
             else:
-                if self._cur_hist is None:
-                    self._cur_hist = [0] * _DB_HIST_BINS
-                self._cur_hist[frame_db_bin] += 1
-                self._cur_hist_count += 1
+                if self._cur_energy is None:
+                    self._cur_energy = _SegmentRunTracker(self._min_loud_frames)
+                self._cur_energy.add_frame(frame_db, frame_db_bin)
 
         # Silence while in speech.
         if prob < self._neg_threshold and self._triggered:
@@ -298,13 +323,12 @@ class _SegmentStreamAccumulator:
             if cur_ms - self._temp_end_ms >= self._min_silence_ms:
                 raw_s = int(round(self._cur_start_ms))
                 raw_e = int(round(self._temp_end_ms))
-                seg_hist = self._cur_hist
-                seg_count = self._cur_hist_count
+                seg_energy = self._cur_energy.snapshot() if self._cur_energy is not None else None
                 self._triggered = False
                 self._temp_end_ms = None
-                self._reset_active_hist()
+                self._reset_active_energy()
                 if raw_e - raw_s > self._min_speech_ms:
-                    yield from self._accept_raw(raw_s, raw_e, seg_hist, seg_count)
+                    yield from self._accept_raw(raw_s, raw_e, seg_energy)
 
         # Incrementally emit the buffered previous segment once no future segment can fall within
         # 2 * pad_ms of its unpadded end (preserves exact symmetric padding with O(1) memory).
@@ -314,61 +338,60 @@ class _SegmentStreamAccumulator:
             and cur_ms >= self._prev_raw[1] + 2 * self._pad_ms
         ):
             prev_end = self._prev_raw[1] + self._pad_ms
-            prev_hist = self._prev_hist
-            prev_count = self._prev_hist_count
+            prev_energy = self._prev_energy
             self._prev_raw = None
-            self._prev_hist = None
-            self._prev_hist_count = 0
-            yield from self._emit_segment(self._prev_start_ms, prev_end, prev_hist, prev_count)
+            self._prev_energy = None
+            yield from self._emit_segment(self._prev_start_ms, prev_end, prev_energy)
 
     def finalize(self, total_ms: int) -> Iterator[SpeechSegment]:
         if total_ms <= 0 or self._frame_idx == 0:
             self._triggered = False
             self._temp_end_ms = None
             self._prev_raw = None
-            self._prev_hist = None
-            self._prev_hist_count = 0
-            self._reset_active_hist()
+            self._prev_energy = None
+            self._reset_active_energy()
             return
         if self._triggered:
             raw_s = int(round(self._cur_start_ms))
             raw_e = int(total_ms)
-            seg_hist = self._cur_hist
-            seg_count = self._cur_hist_count
+            seg_energy = self._cur_energy.snapshot() if self._cur_energy is not None else None
             self._triggered = False
             self._temp_end_ms = None
-            self._reset_active_hist()
+            self._reset_active_energy()
             if raw_e - raw_s > self._min_speech_ms:
-                yield from self._accept_raw(raw_s, raw_e, seg_hist, seg_count)
+                yield from self._accept_raw(raw_s, raw_e, seg_energy)
 
         if self._prev_raw is not None:
             _, prev_e = self._prev_raw
             end_ms = min(int(total_ms), prev_e + self._pad_ms)
             start_ms = min(self._prev_start_ms, end_ms)
-            prev_hist = self._prev_hist
-            prev_count = self._prev_hist_count
+            prev_energy = self._prev_energy
             self._prev_raw = None
-            self._prev_hist = None
-            self._prev_hist_count = 0
-            yield from self._emit_segment(start_ms, end_ms, prev_hist, prev_count)
+            self._prev_energy = None
+            yield from self._emit_segment(start_ms, end_ms, prev_energy)
 
 
 @dataclass
 class _PendingNearfieldSeg:
     seg: SpeechSegment
     mid_ms: float
-    hist: list[int]
-    count: int
+    energy: _SegmentEnergyStats
 
 
 class _NearfieldStreamFilter:
     """Streaming O(1)-memory local-noise-floor relative-SNR near-field filter.
 
-    Deliberate bound: tracks frame RMS dB in a fixed 0.5 dB histogram (241 bins) over a
-    bounded sliding noise window (`noise_window_sec`, default 45s) and buffers only
-    segments within the centered lookahead (`noise_window_sec/2`) plus backward anchor
-    propagation window (`window_sec`, default 18s). Re-evaluate only if sub-0.5 dB
-    resolution is ever needed.
+    Deliberate bounds:
+    - Estimates local noise floor `p20` strictly from non-speech frames (`prob < neg_threshold`)
+      within a bounded sliding window (`noise_window_sec`, default 45s) using a 0.5 dB histogram.
+      During long continuous speech where the window has fewer than `_MIN_TRUSTED_NONSPEECH_FRAMES`
+      non-speech frames, carries forward the most recent trusted ambient floor (or falls back to
+      absolute threshold on cold start with zero non-speech frames) so sustained near-field speech
+      never raises its own noise floor and vetoes itself.
+    - Verifies sustained `>= min_loud_ms` via exact contiguous length-K window-minimum tracking
+      so scattered short transients cannot accumulate into false anchors.
+    - At EOF, trims stale frames older than `mid_ms - noise_window_sec/2` per pending segment so
+      tail segments reflect their true local environment after acoustic transitions.
     """
 
     def __init__(
@@ -385,9 +408,17 @@ class _NearfieldStreamFilter:
         self._half_noise_ms = self._noise_window_ms * 0.5
         self._noise_cap = max(1, int(round(self._noise_window_ms / self._frame_ms)))
 
-        self._noise_ring: deque[int] = deque()
-        self._noise_hist = [0] * _DB_HIST_BINS
-        self._noise_total = 0
+        # Configure the accumulator's exact contiguous loud-run window length K.
+        if self._cfg.min_loud_ms <= 0:
+            self._acc._min_loud_frames = 0
+        else:
+            self._acc._min_loud_frames = max(1, int(math.ceil(self._cfg.min_loud_ms / self._frame_ms)))
+
+        # Bounded sliding ring of (frame_ms, db_bin, is_nonspeech).
+        self._noise_ring: deque[tuple[float, int, bool]] = deque()
+        self._nonspeech_hist = [0] * _DB_HIST_BINS
+        self._nonspeech_total = 0
+        self._last_trusted_noise_floor_db: float | None = None
 
         self._unevaluated: deque[_PendingNearfieldSeg] = deque()
         self._awaiting: deque[SpeechSegment] = deque()
@@ -398,9 +429,31 @@ class _NearfieldStreamFilter:
     def nearfield_windows(self) -> list[SpeechSegment]:
         return list(self._anchor_windows)
 
+    def _pop_oldest_noise_frame(self) -> None:
+        _, old_b, was_nonspeech = self._noise_ring[0]
+        if was_nonspeech and self._nonspeech_total == _MIN_TRUSTED_NONSPEECH_FRAMES:
+            # Snapshot the last trusted ambient floor right before non-speech coverage drops
+            # below threshold during a long continuous speech segment.
+            p20 = _hist_percentile(self._nonspeech_hist, self._nonspeech_total, 20.0)
+            self._last_trusted_noise_floor_db = max(_NOISE_FLOOR_CLAMP_MIN_DB, p20)
+        self._noise_ring.popleft()
+        if was_nonspeech:
+            self._nonspeech_hist[old_b] -= 1
+            self._nonspeech_total -= 1
+
     def _current_noise_floor_db(self) -> float:
-        p20 = _hist_percentile(self._noise_hist, self._noise_total, 20.0)
-        return max(_NOISE_FLOOR_CLAMP_MIN_DB, p20)
+        if self._nonspeech_total >= _MIN_TRUSTED_NONSPEECH_FRAMES:
+            p20 = _hist_percentile(self._nonspeech_hist, self._nonspeech_total, 20.0)
+            floor = max(_NOISE_FLOOR_CLAMP_MIN_DB, p20)
+            self._last_trusted_noise_floor_db = floor
+            return floor
+        if self._last_trusted_noise_floor_db is not None:
+            return self._last_trusted_noise_floor_db
+        if self._nonspeech_total > 0:
+            p20 = _hist_percentile(self._nonspeech_hist, self._nonspeech_total, 20.0)
+            return max(_NOISE_FLOOR_CLAMP_MIN_DB, p20)
+        # Cold-start clip with zero non-speech frames: degrade cleanly to absolute threshold.
+        return _NOISE_FLOOR_CLAMP_MIN_DB
 
     def _add_anchor_window(self, start_ms: int, end_ms: int) -> None:
         w_start = max(0, start_ms - self._window_ms)
@@ -418,9 +471,12 @@ class _NearfieldStreamFilter:
     def _evaluate_pending(self, ps: _PendingNearfieldSeg) -> None:
         noise_floor_db = self._current_noise_floor_db()
         eff_thresh = max(self._cfg.abs_db, noise_floor_db + self._cfg.snr_db)
-        p90_db = _hist_percentile(ps.hist, ps.count, 90.0)
-        loud_ms = _hist_count_ge_db(ps.hist, eff_thresh) * self._frame_ms
-        if ps.count > 0 and p90_db >= eff_thresh and loud_ms >= self._cfg.min_loud_ms:
+        p90_db = _hist_percentile(ps.energy.hist, ps.energy.count, 90.0)
+        sustained_ok = (
+            self._cfg.min_loud_ms <= 0
+            or ps.energy.max_run_min_db >= eff_thresh - 1e-9
+        )
+        if ps.energy.count > 0 and p90_db >= eff_thresh - 1e-9 and sustained_ok:
             self._add_anchor_window(ps.seg.start_ms, ps.seg.end_ms)
         self._awaiting.append(ps.seg)
 
@@ -451,30 +507,39 @@ class _NearfieldStreamFilter:
                 yield seg
 
     def _drain_acc_emitted(self, emitted: Iterable[SpeechSegment]) -> None:
-        hists = self._acc.last_emitted_hists
+        energies = self._acc.last_emitted_energy
         for seg in emitted:
-            hist, cnt = hists.pop(0) if hists else ([0] * _DB_HIST_BINS, 0)
+            energy = (
+                energies.pop(0)
+                if energies
+                else _SegmentEnergyStats(
+                    hist=[0] * _DB_HIST_BINS,
+                    count=0,
+                    max_run_min_db=0.0 if self._cfg.min_loud_ms <= 0 else _DB_HIST_MIN,
+                )
+            )
             self._unevaluated.append(
                 _PendingNearfieldSeg(
                     seg=seg,
                     mid_ms=0.5 * (seg.start_ms + seg.end_ms),
-                    hist=hist,
-                    count=cnt,
+                    energy=energy,
                 )
             )
 
     def feed_frame(self, prob: float, frame_db: float) -> Iterator[SpeechSegment]:
         b = _db_to_bin(frame_db)
-        if len(self._noise_ring) >= self._noise_cap:
-            old_b = self._noise_ring.popleft()
-            self._noise_hist[old_b] -= 1
-            self._noise_total -= 1
-        self._noise_ring.append(b)
-        self._noise_hist[b] += 1
-        self._noise_total += 1
-
         cur_ms = self._acc._frame_idx * self._frame_ms
-        self._drain_acc_emitted(self._acc.feed(prob, frame_db_bin=b))
+        clean_prob = float(prob) if math.isfinite(prob) else 0.0
+        is_nonspeech = clean_prob < self._acc._neg_threshold
+
+        if len(self._noise_ring) >= self._noise_cap:
+            self._pop_oldest_noise_frame()
+        self._noise_ring.append((cur_ms, b, is_nonspeech))
+        if is_nonspeech:
+            self._nonspeech_hist[b] += 1
+            self._nonspeech_total += 1
+
+        self._drain_acc_emitted(self._acc.feed(clean_prob, frame_db=frame_db, frame_db_bin=b))
 
         center_ms = cur_ms - self._half_noise_ms
         while self._unevaluated and self._unevaluated[0].mid_ms <= center_ms:
@@ -485,7 +550,13 @@ class _NearfieldStreamFilter:
     def finalize(self, total_ms: int) -> Iterator[SpeechSegment]:
         self._drain_acc_emitted(self._acc.finalize(total_ms))
         while self._unevaluated:
-            self._evaluate_pending(self._unevaluated.popleft())
+            ps = self._unevaluated.popleft()
+            # Trim stale frames older than [mid_ms - half_noise_ms, total_ms] so EOF segments
+            # use their true local ambient window instead of earlier environments.
+            win_start_ms = max(0.0, ps.mid_ms - self._half_noise_ms)
+            while self._noise_ring and self._noise_ring[0][0] < win_start_ms:
+                self._pop_oldest_noise_frame()
+            self._evaluate_pending(ps)
 
         if total_ms > 0 and self._anchor_windows:
             clamped: list[SpeechSegment] = []

@@ -70,7 +70,11 @@ func DefaultVADSourceOverrides() map[string]VADSourceOverride {
 
 // NearfieldConfig holds dual-threshold local-noise-floor SNR near-field parameters
 // forwarded to heard-onnx-helper when near-field filtering is active.
+// Set Configured=true when fields are explicitly populated (e.g. from config.Config)
+// so valid explicit zero values (AbsDB=0, SNRDB=0, MinLoudDuration=0, Window=0) are
+// preserved instead of replaced with defaults.
 type NearfieldConfig struct {
+	Configured      bool
 	AbsDB           float64
 	SNRDB           float64
 	MinLoudDuration time.Duration
@@ -79,21 +83,37 @@ type NearfieldConfig struct {
 }
 
 func normalizeNearfieldConfig(nc NearfieldConfig) NearfieldConfig {
-	if nc.AbsDB == 0 || math.IsNaN(nc.AbsDB) || math.IsInf(nc.AbsDB, 0) {
-		nc.AbsDB = defaultVADNearfieldAbsDB
-	}
-	if nc.SNRDB <= 0 || math.IsNaN(nc.SNRDB) || math.IsInf(nc.SNRDB, 0) {
-		nc.SNRDB = defaultVADNearfieldSNRDB
-	}
-	if nc.MinLoudDuration <= 0 {
-		nc.MinLoudDuration = defaultVADNearfieldMinLoudDuration
-	}
-	if nc.Window <= 0 {
-		nc.Window = defaultVADNearfieldWindow
+	if !nc.Configured {
+		if nc.AbsDB == 0 || math.IsNaN(nc.AbsDB) || math.IsInf(nc.AbsDB, 0) {
+			nc.AbsDB = defaultVADNearfieldAbsDB
+		}
+		if nc.SNRDB <= 0 || math.IsNaN(nc.SNRDB) || math.IsInf(nc.SNRDB, 0) {
+			nc.SNRDB = defaultVADNearfieldSNRDB
+		}
+		if nc.MinLoudDuration <= 0 {
+			nc.MinLoudDuration = defaultVADNearfieldMinLoudDuration
+		}
+		if nc.Window <= 0 {
+			nc.Window = defaultVADNearfieldWindow
+		}
+	} else {
+		if math.IsNaN(nc.AbsDB) || math.IsInf(nc.AbsDB, 0) || nc.AbsDB < -90 || nc.AbsDB > 0 {
+			nc.AbsDB = defaultVADNearfieldAbsDB
+		}
+		if math.IsNaN(nc.SNRDB) || math.IsInf(nc.SNRDB, 0) || nc.SNRDB < 0 || nc.SNRDB > 60 {
+			nc.SNRDB = defaultVADNearfieldSNRDB
+		}
+		if nc.MinLoudDuration < 0 {
+			nc.MinLoudDuration = defaultVADNearfieldMinLoudDuration
+		}
+		if nc.Window < 0 {
+			nc.Window = defaultVADNearfieldWindow
+		}
 	}
 	if nc.NoiseWindow <= 0 {
 		nc.NoiseWindow = defaultVADNearfieldNoiseWindow
 	}
+	nc.Configured = true
 	return nc
 }
 
@@ -124,6 +144,7 @@ type VADConfig struct {
 	Padding                  time.Duration
 	FFmpegNoiseDB            float64
 	NearfieldFilterSources   []string
+	NearfieldConfigured      bool
 	NearfieldAbsDB           float64
 	NearfieldSNRDB           float64
 	NearfieldMinLoudDuration time.Duration
@@ -145,6 +166,7 @@ func DefaultVADConfig() VADConfig {
 		MinSpeechDuration:        2 * time.Second,
 		Padding:                  500 * time.Millisecond,
 		FFmpegNoiseDB:            defaultVADFFmpegNoiseDB,
+		NearfieldConfigured:      true,
 		NearfieldAbsDB:           defaultVADNearfieldAbsDB,
 		NearfieldSNRDB:           defaultVADNearfieldSNRDB,
 		NearfieldMinLoudDuration: defaultVADNearfieldMinLoudDuration,
@@ -187,12 +209,14 @@ func normalizeVADConfig(cfg VADConfig) VADConfig {
 	}
 	cfg.NearfieldFilterSources = normalizeNearfieldSources(cfg.NearfieldFilterSources)
 	nf := normalizeNearfieldConfig(NearfieldConfig{
+		Configured:      cfg.NearfieldConfigured,
 		AbsDB:           cfg.NearfieldAbsDB,
 		SNRDB:           cfg.NearfieldSNRDB,
 		MinLoudDuration: cfg.NearfieldMinLoudDuration,
 		Window:          cfg.NearfieldWindow,
 		NoiseWindow:     cfg.NearfieldNoiseWindow,
 	})
+	cfg.NearfieldConfigured = nf.Configured
 	cfg.NearfieldAbsDB = nf.AbsDB
 	cfg.NearfieldSNRDB = nf.SNRDB
 	cfg.NearfieldMinLoudDuration = nf.MinLoudDuration
@@ -224,6 +248,7 @@ func normalizeVADConfig(cfg VADConfig) VADConfig {
 // NearfieldConfig extracts normalized dual-threshold near-field parameters.
 func (cfg VADConfig) NearfieldConfig() NearfieldConfig {
 	return normalizeNearfieldConfig(NearfieldConfig{
+		Configured:      cfg.NearfieldConfigured,
 		AbsDB:           cfg.NearfieldAbsDB,
 		SNRDB:           cfg.NearfieldSNRDB,
 		MinLoudDuration: cfg.NearfieldMinLoudDuration,

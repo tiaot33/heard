@@ -1803,3 +1803,26 @@ func TestBuildRuntimeProvidersLocalInferWindowDefaultsAndOverride(t *testing.T) 
 			rp2.SingleTrackMaxWindow, rp2.DualTrackMaxWindow)
 	}
 }
+
+func TestBuildPipelineVADConfigPreservesExplicitZeroNearfieldValues(t *testing.T) {
+	cfg, err := config.LoadLookup(nil, func(k string) (string, bool) {
+		m := map[string]string{
+			"HEARD_AUTH_TOKEN":                      "tok",
+			"HEARD_VAD_NEARFIELD_ABS_DB":            "0",
+			"HEARD_VAD_NEARFIELD_SNR_DB":            "0",
+			"HEARD_VAD_NEARFIELD_MIN_LOUD_DURATION": "0s",
+			"HEARD_VAD_NEARFIELD_WINDOW":            "0s",
+			"HEARD_VAD_NEARFIELD_NOISE_WINDOW":      "30s",
+		}
+		v, ok := m[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatalf("config.LoadLookup: %v", err)
+	}
+	vadCfg := buildPipelineVADConfig(cfg, config.ResolvedONNX{Bin: "/usr/local/bin/heard-onnx-helper", Threads: 1})
+	nf := vadCfg.NearfieldConfig()
+	if !nf.Configured || nf.AbsDB != 0 || nf.SNRDB != 0 || nf.MinLoudDuration != 0 || nf.Window != 0 || nf.NoiseWindow != 30*time.Second {
+		t.Fatalf("explicit zero nearfield config was overwritten: %+v", nf)
+	}
+}

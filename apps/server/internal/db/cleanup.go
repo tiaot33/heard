@@ -36,6 +36,7 @@ func (s *Store) CleanupEmptySession(
 	ctx context.Context,
 	jobID, leaseToken, sessionID, assetID string,
 	requireSingleAsset bool,
+	expectedSnapshotHash string,
 	now time.Time,
 ) (EmptySessionCleanupResult, error) {
 	enteredAt := time.Now()
@@ -82,16 +83,19 @@ func (s *Store) CleanupEmptySession(
 				res.SkippedReason = "multi_asset_session"
 				return nil
 			}
-		} else {
-			var pendingPrimary int
+			var existingSegs int
 			if err := tx.QueryRowContext(ctx, `
-				SELECT COUNT(*) FROM audio_assets
-				WHERE session_id = ? AND role = 'primary' AND asr_done = 0
-			`, activeSessionID).Scan(&pendingPrimary); err != nil {
-				return fmt.Errorf("count pending primary assets for %s: %w", activeSessionID, err)
+				SELECT COUNT(*) FROM transcript_segments WHERE session_id = ?
+			`, activeSessionID).Scan(&existingSegs); err != nil {
+				return fmt.Errorf("count existing transcript segments for %s: %w", activeSessionID, err)
 			}
-			if pendingPrimary > 0 {
-				res.SkippedReason = "pending_primary_assets"
+			if existingSegs > 0 {
+				res.SkippedReason = "snapshot_stale"
+				return nil
+			}
+		} else {
+			if expectedSnapshotHash == "" {
+				res.SkippedReason = "missing_snapshot_hash"
 				return nil
 			}
 			var finalCount int
@@ -103,6 +107,14 @@ func (s *Store) CleanupEmptySession(
 			}
 			if finalCount == 0 {
 				res.SkippedReason = "no_final_chunk"
+				return nil
+			}
+			allDone, _, currentHash, err := computeSessionSnapshotTx(ctx, tx, activeSessionID, false, owned.assetID)
+			if err != nil {
+				return err
+			}
+			if !allDone || currentHash != expectedSnapshotHash {
+				res.SkippedReason = "snapshot_stale"
 				return nil
 			}
 		}

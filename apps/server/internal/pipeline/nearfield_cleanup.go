@@ -83,18 +83,48 @@ func overlapsAnySpan(startMs, endMs int64, sortedMerged []SpeechSegment) bool {
 	return false
 }
 
+type nearfieldActiveSpansEnvelope struct {
+	Nearfield bool            `json:"nearfield"`
+	Spans     []SpeechSegment `json:"spans"`
+}
+
+// encodeSliceActiveSpansJSON serializes slice-time active speech spans. Only when
+// Silero near-field filtering actually ran during slice (nearfieldVerified=true) is
+// the payload wrapped with `"nearfield":true` so post-ASR filtering never mistakes
+// plain/FFmpeg-fallback spans for a near-field mask.
+func encodeSliceActiveSpansJSON(spans []SpeechSegment, nearfieldVerified bool) (string, error) {
+	if len(spans) == 0 {
+		return "", nil
+	}
+	if nearfieldVerified {
+		b, err := json.Marshal(nearfieldActiveSpansEnvelope{
+			Nearfield: true,
+			Spans:     spans,
+		})
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+	b, err := json.Marshal(spans)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 func parseEpisodeLocalKeepSpans(activeSpansJSON string, sourceOffsetMs, clipDurMs int64) ([]SpeechSegment, bool) {
 	trimmed := strings.TrimSpace(activeSpansJSON)
-	if trimmed == "" {
+	if trimmed == "" || trimmed[0] != '{' {
 		return nil, false
 	}
-	var raw []SpeechSegment
-	if err := json.Unmarshal([]byte(trimmed), &raw); err != nil || len(raw) == 0 {
+	var env nearfieldActiveSpansEnvelope
+	if err := json.Unmarshal([]byte(trimmed), &env); err != nil || !env.Nearfield || len(env.Spans) == 0 {
 		return nil, false
 	}
 	baseOffset := max(int64(0), sourceOffsetMs)
-	out := make([]SpeechSegment, 0, len(raw))
-	for _, sp := range raw {
+	out := make([]SpeechSegment, 0, len(env.Spans))
+	for _, sp := range env.Spans {
 		s := max(int64(0), sp.StartMs-baseOffset)
 		e := sp.EndMs - baseOffset
 		if clipDurMs > 0 {
@@ -337,8 +367,10 @@ var pureChineseFillerRunes = map[rune]struct{}{
 	'哼': {}, '呐': {}, '咦': {},
 }
 
-var chineseBackchannelAckRunes = map[rune]struct{}{
-	'对': {}, '是': {}, '好': {}, '行': {},
+// Conservative backchannel prefix runes allowed with '对' (e.g. "嗯对", "嗯对对", "哦对对").
+// Deliberately excludes meaningful response words like "好吧", "行啊", "是吧", "对啊".
+var backchannelDuiPrefixRunes = map[rune]struct{}{
+	'嗯': {}, '哦': {}, '噢': {}, '呃': {}, '额': {}, '唔': {},
 }
 
 var pureEnglishFillerWords = map[string]struct{}{
@@ -353,10 +385,11 @@ var pureEnglishFillerWords = map[string]struct{}{
 //  2. "placeholder_only": after stripping known non-speech placeholders, whitespace,
 //     and punctuation, zero meaningful characters remain.
 //  3. "trivial_filler": remaining content is <= 4 meaningful runes consisting solely of
-//     pure interjections/backchannel fillers (e.g. "嗯", "嗯，对，对", "啊", "哦", "呃"),
-//     or a 3-4 char single-character stutter repetition (e.g. "我我我"), or pure English
-//     non-lexical vocalizations (e.g. "uh", "hmm"). Meaningful short phrases ("你好",
-//     "谢谢", "开会了", "正常讨论", "OK", "Hello") are strictly preserved.
+//     pure interjections (e.g. "嗯", "啊", "哦", "呃", "诶"), pure backchannel "对"
+//     repetitions/prefixes (e.g. "嗯对对", "对对对"), a 3-4 char single-character
+//     stutter repetition (e.g. "我我我"), or pure English non-lexical vocalizations
+//     (e.g. "uh", "hmm"). Meaningful short replies ("好吧", "行啊", "是吧", "好的",
+//     "你好", "谢谢", "开会了", "正常讨论", "OK", "Hello") are strictly preserved.
 func ClassifyEmptyTranscript(segments []db.TranscriptSegment) (bool, string) {
 	if len(segments) == 0 {
 		return true, "no_segments"
@@ -416,23 +449,24 @@ func ClassifyEmptyTranscript(segments []db.TranscriptSegment) (bool, string) {
 	}
 
 	allFiller := true
-	allFillerOrAck := true
-	hasFiller := false
+	allBackchannelDui := true
+	duiCount := 0
+	hasDuiPrefix := false
 	allSame := true
 	firstRune := meaningfulRunes[0]
 	for _, r := range meaningfulRunes {
 		if r != firstRune {
 			allSame = false
 		}
-		_, isFiller := pureChineseFillerRunes[r]
-		_, isAck := chineseBackchannelAckRunes[r]
-		if !isFiller {
+		if _, isFiller := pureChineseFillerRunes[r]; !isFiller {
 			allFiller = false
-		} else {
-			hasFiller = true
 		}
-		if !isFiller && !isAck {
-			allFillerOrAck = false
+		if r == '对' {
+			duiCount++
+		} else if _, isPrefix := backchannelDuiPrefixRunes[r]; isPrefix {
+			hasDuiPrefix = true
+		} else {
+			allBackchannelDui = false
 		}
 	}
 
@@ -440,9 +474,8 @@ func ClassifyEmptyTranscript(segments []db.TranscriptSegment) (bool, string) {
 	if allFiller {
 		return true, "trivial_filler"
 	}
-	// Backchannel filler+ack (e.g. "嗯对对", "哦对", "对对对", "好好好"); single "好"/"对"
-	// alone is only treated as trivial when repeated (>= 2) or paired with a filler.
-	if allFillerOrAck && (hasFiller || len(meaningfulRunes) >= 2) {
+	// Backchannel "嗯对" / "嗯对对" / "对对" / "对对对" (excludes "好吧", "行啊", "是吧", "对啊").
+	if allBackchannelDui && duiCount > 0 && (hasDuiPrefix || duiCount >= 2) {
 		return true, "trivial_filler"
 	}
 	// 3-4 character single-rune stutter/hallucination (e.g. "我我我", "这这这");
@@ -460,13 +493,23 @@ func (w *Worker) tryCleanupEmptySession(
 	asset db.AudioAsset,
 	reason string,
 	requireSingleAsset bool,
-) (bool, error) {
-	res, err := w.store.CleanupEmptySession(ctx, job.ID, job.LeaseToken, sess.ID, asset.ID, requireSingleAsset, w.now())
+	expectedSnapshotHash string,
+) (db.EmptySessionCleanupResult, error) {
+	res, err := w.store.CleanupEmptySession(
+		ctx,
+		job.ID,
+		job.LeaseToken,
+		sess.ID,
+		asset.ID,
+		requireSingleAsset,
+		expectedSnapshotHash,
+		w.now(),
+	)
 	if err != nil {
-		return false, err
+		return db.EmptySessionCleanupResult{}, err
 	}
 	if !res.Deleted {
-		return false, nil
+		return res, nil
 	}
 	w.logger.Info("auto-cleaned empty or trivial-filler session",
 		"job_id", job.ID,
@@ -479,5 +522,5 @@ func (w *Worker) tryCleanupEmptySession(
 		"raw_recording_preserved", res.RawRecordingKept,
 		"archived_paths", res.ArchivedPaths,
 	)
-	return true, nil
+	return res, nil
 }

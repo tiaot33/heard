@@ -812,6 +812,7 @@ func buildPipelineVADConfig(cfg config.Config, resolvedONNX config.ResolvedONNX)
 		Padding:                  cfg.VADPadding,
 		FFmpegNoiseDB:            cfg.VADFFmpegNoiseDB,
 		NearfieldFilterSources:   cfg.VADNearfieldFilterSources,
+		NearfieldConfigured:      true,
 		NearfieldAbsDB:           cfg.VADNearfieldAbsDB,
 		NearfieldSNRDB:           cfg.VADNearfieldSNRDB,
 		NearfieldMinLoudDuration: cfg.VADNearfieldMinLoudDuration,
