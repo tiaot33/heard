@@ -2223,6 +2223,247 @@ body {
   font-weight: 600;
 }
 
+.retention-card {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.retention-guardrail-note {
+  margin: 0;
+  font-size: 13px;
+}
+
+.retention-schedule-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.retention-cron-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.retention-cron-field .input {
+  width: 150px;
+  min-height: 30px;
+  padding: 4px 8px;
+}
+
+.retention-meta-text {
+  font-size: 12px;
+}
+
+.retention-last-run {
+  font-size: 12px;
+}
+
+.retention-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.retention-block h4 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.retention-rules-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.retention-rule-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.retention-rule-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.retention-rule-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.retention-rule-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.retention-rule-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.retention-rule-expr-pill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.retention-checks-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 10px 0;
+}
+
+.retention-chip-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.retention-toggle-stack {
+  justify-content: center;
+  gap: 6px;
+}
+
+.retention-expr-details {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.retention-expr-details summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  user-select: none;
+}
+
+.retention-expr-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.retention-expr-vars {
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.retention-expr-status {
+  font-size: 12px;
+}
+
+.retention-expr-status.ok {
+  color: var(--success);
+  font-weight: 500;
+}
+
+.retention-expr-status.err {
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.retention-form-footer {
+  margin-top: 12px;
+}
+
+.retention-dry-run-panel {
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid #c5dafc;
+  background: #f5f9ff;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.retention-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.retention-kpi-box {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.retention-kpi-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.retention-kpi-value {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.retention-rule-matches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.retention-samples-wrap {
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+@media (max-width: 900px) {
+  .retention-checks-grid,
+  .retention-kpi-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 900px) {
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

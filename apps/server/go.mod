@@ -3,7 +3,9 @@ module github.com/tiaot33/heard/apps/server
 go 1.27.3
 
 require (
+	github.com/expr-lang/expr v1.18.2
 	github.com/modelcontextprotocol/go-sdk v1.9.1
+	github.com/robfig/cron/v3 v3.0.1
 	go.yaml.in/yaml/v3 v3.0.6
 	modernc.org/sqlite v1.64.0
 )

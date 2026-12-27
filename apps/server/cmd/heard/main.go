@@ -517,6 +517,8 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 	}
 	pullScheduler := pullMgr.Scheduler()
 
+	retentionSched := service.NewRetentionScheduler(appSvc, effCfg.ArchiveDir(), logger)
+
 	webHandler, err := web.New(web.Config{
 		Service:    appSvc,
 		ArchiveDir: effCfg.ArchiveDir(),
@@ -582,6 +584,9 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 	})
 	wg.Go(func() {
 		appSvc.RunUsageRetention(ctx, db.DefaultUsageRetentionDays, 24*time.Hour, logger)
+	})
+	wg.Go(func() {
+		retentionSched.Run(ctx)
 	})
 	if pipelineWorker != nil {
 		curCfg := settingsMgr.EffectiveConfig()
