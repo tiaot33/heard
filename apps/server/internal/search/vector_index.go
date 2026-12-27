@@ -34,6 +34,7 @@ type cachedSession struct {
 	id                   string
 	title                string
 	kind                 string
+	selfParticipated     bool
 	duplicateOfSessionID string
 	startedAt            string
 	endedAt              string
@@ -282,7 +283,7 @@ func remapChunkSessions(prev *indexSnapshot, newSessions []cachedSession, newByI
 
 func loadSessionMeta(ctx context.Context, q queryRower) ([]cachedSession, map[string]uint32, error) {
 	rows, err := q.QueryContext(ctx, `
-		SELECT id, title, kind, duplicate_of_session_id, started_at, ended_at, source_type, source_app
+		SELECT id, title, kind, self_participated, duplicate_of_session_id, started_at, ended_at, source_type, source_app
 		FROM sessions
 		ORDER BY id ASC
 	`)
@@ -294,10 +295,14 @@ func loadSessionMeta(ctx context.Context, q queryRower) ([]cachedSession, map[st
 	var sessions []cachedSession
 	byID := make(map[string]uint32)
 	for rows.Next() {
-		var cs cachedSession
-		if err := rows.Scan(&cs.id, &cs.title, &cs.kind, &cs.duplicateOfSessionID, &cs.startedAt, &cs.endedAt, &cs.sourceType, &cs.sourceApp); err != nil {
+		var (
+			cs                  cachedSession
+			selfParticipatedInt int
+		)
+		if err := rows.Scan(&cs.id, &cs.title, &cs.kind, &selfParticipatedInt, &cs.duplicateOfSessionID, &cs.startedAt, &cs.endedAt, &cs.sourceType, &cs.sourceApp); err != nil {
 			return nil, nil, fmt.Errorf("scan session meta: %w", err)
 		}
+		cs.selfParticipated = selfParticipatedInt != 0
 		if st, ok := parseRFC3339Nano(cs.startedAt); ok {
 			cs.startNano = st
 		}

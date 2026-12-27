@@ -5,6 +5,8 @@ import (
 	"math"
 	"slices"
 	"strings"
+
+	"github.com/tiaot33/heard/apps/server/internal/db"
 )
 
 type UnmatchedSample struct {
@@ -37,12 +39,14 @@ type ClusterMember struct {
 }
 
 type UnmatchedCluster struct {
-	ClusterID      string          `json:"cluster_id"`
-	SessionCount   int             `json:"session_count"`
-	TotalSpeechMs  int64           `json:"total_speech_ms"`
-	SourceTypes    map[string]int  `json:"source_types"`
-	Representative ClusterMember   `json:"representative"`
-	Members        []ClusterMember `json:"members"`
+	ClusterID      string                     `json:"cluster_id"`
+	SessionCount   int                        `json:"session_count"`
+	TotalSpeechMs  int64                      `json:"total_speech_ms"`
+	SourceTypes    map[string]int             `json:"source_types"`
+	Representative ClusterMember              `json:"representative"`
+	Members        []ClusterMember            `json:"members"`
+	SuggestedName  *db.ClusterNameSuggestion  `json:"suggested_name,omitempty"`
+	NameCandidates []db.ClusterNameSuggestion `json:"name_candidates,omitempty"`
 }
 
 type ClusterSummary struct {

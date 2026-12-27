@@ -120,8 +120,8 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 	touchesPipelineManagedFields := in.Kind != nil || in.Summary != nil || in.KeyConclusions != nil
 	query := "UPDATE sessions SET " + strings.Join(setClauses, ", ") + " WHERE id = ?"
 	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		var prevKind string
-		if err := tx.QueryRowContext(ctx, `SELECT kind FROM sessions WHERE id = ?`, sessionID).Scan(&prevKind); err != nil {
+		var prevKind, prevTitle, prevSummary string
+		if err := tx.QueryRowContext(ctx, `SELECT kind, title, summary FROM sessions WHERE id = ?`, sessionID).Scan(&prevKind, &prevTitle, &prevSummary); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("session %q: %w", sessionID, ErrNotFound)
 			}
@@ -173,6 +173,16 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 		if in.Kind != nil {
 			if err := db.ReconcileSessionDuplicatesTx(ctx, tx, sessionID, nowStr); err != nil {
 				return fmt.Errorf("reconcile duplicates after kind update for %s: %w", sessionID, err)
+			}
+		}
+		if in.Title != nil {
+			if err := recordManualHotwordDiffTx(ctx, tx, sessionID, prevTitle, strings.TrimSpace(*in.Title), nowStr); err != nil {
+				return err
+			}
+		}
+		if in.Summary != nil {
+			if err := recordManualHotwordDiffTx(ctx, tx, sessionID, prevSummary, strings.TrimSpace(*in.Summary), nowStr); err != nil {
+				return err
 			}
 		}
 
@@ -323,6 +333,12 @@ func (s *Service) AssignSessionSpeaker(ctx context.Context, sessionID, speakerLa
 			if err := db.RefreshSessionSemanticChunkSpeakerNameTx(ctx, tx, sessionID, speakerLabel, prevDisplayName, ""); err != nil {
 				return err
 			}
+			if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, sessionID, s.voiceprintModelID(), nowStr); err != nil {
+				return err
+			}
+			if _, err := db.RestoreFoldedMonoSessionsWithoutSelfGalleryTx(ctx, tx); err != nil {
+				return err
+			}
 			out = RenameSpeakerOutput{
 				SessionID:    sessionID,
 				SpeakerLabel: speakerLabel,
@@ -398,7 +414,8 @@ func (s *Service) AssignSessionSpeaker(ctx context.Context, sessionID, speakerLa
 		}
 
 		var retroCreated int
-		if vpSnap := s.voiceprintSnapshot(); vpSnap.enabled && vpSnap.modelID != "" {
+		vpSnap := s.voiceprintSnapshot()
+		if vpSnap.enabled && vpSnap.modelID != "" {
 			promotedModels, err := db.PromoteSpeakerEmbeddingTx(ctx, tx, sessionID, speakerLabel, speakerID, vpSnap.modelID, vpSnap.maxSamplesPerSpeaker())
 			if err != nil {
 				return err
@@ -409,6 +426,12 @@ func (s *Service) AssignSessionSpeaker(ctx context.Context, sessionID, speakerLa
 					return err
 				}
 			}
+		}
+		if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, sessionID, vpSnap.modelID, nowStr); err != nil {
+			return err
+		}
+		if _, err := db.RestoreFoldedMonoSessionsWithoutSelfGalleryTx(ctx, tx); err != nil {
+			return err
 		}
 
 		out = RenameSpeakerOutput{

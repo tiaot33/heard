@@ -193,21 +193,22 @@ func (s *Store) CommitVoiceprintJob(ctx context.Context, jobID, leaseToken strin
 		nowStr := FormatTimestamp(curNow)
 
 		var (
-			sess              Session
-			clientID          sql.NullString
-			primaryAssetID    sql.NullString
-			dedupDismissedInt int
+			sess                Session
+			clientID            sql.NullString
+			primaryAssetID      sql.NullString
+			dedupDismissedInt   int
+			selfParticipatedInt int
 		)
 		err = tx.QueryRowContext(ctx, `
 			SELECT id, session_client_id, title, kind, source_recording_id, source_type, source_app, device_name,
 			       started_at, ended_at, duration_ms, primary_asset_id, status, summary, key_conclusions_json,
-			       tags_json, stats_json, duplicate_of_session_id, dedup_dismissed, created_at, updated_at
+			       tags_json, stats_json, duplicate_of_session_id, dedup_dismissed, self_participated, created_at, updated_at
 			FROM sessions
 			WHERE id = ?
 		`, owned.sessionID).Scan(
 			&sess.ID, &clientID, &sess.Title, &sess.Kind, &sess.SourceRecordingID, &sess.SourceType, &sess.SourceApp, &sess.DeviceName,
 			&sess.StartedAt, &sess.EndedAt, &sess.DurationMs, &primaryAssetID, &sess.Status, &sess.Summary, &sess.KeyConclusionsJSON,
-			&sess.TagsJSON, &sess.StatsJSON, &sess.DuplicateOfSessionID, &dedupDismissedInt, &sess.CreatedAt, &sess.UpdatedAt,
+			&sess.TagsJSON, &sess.StatsJSON, &sess.DuplicateOfSessionID, &dedupDismissedInt, &selfParticipatedInt, &sess.CreatedAt, &sess.UpdatedAt,
 		)
 		var (
 			doneStage    = "done"
@@ -225,6 +226,7 @@ func (s *Store) CommitVoiceprintJob(ctx context.Context, jobID, leaseToken strin
 				sess.PrimaryAssetID = primaryAssetID.String
 			}
 			sess.DedupDismissed = dedupDismissedInt != 0
+			sess.SelfParticipated = selfParticipatedInt != 0
 			if fn != nil {
 				doneStage, requeueStage, err = fn(tx, sess, nowStr)
 				if err != nil {
