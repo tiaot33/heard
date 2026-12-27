@@ -2209,10 +2209,12 @@ models:
 }
 
 #[test]
+#[ignore = "requires local cached models (run with -- --ignored)"]
 fn live_silero_vad_200ms_padding_on_150ms_speech_does_not_open_window_when_cached() {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return;
-    };
+    let home = PathBuf::from(
+        std::env::var_os("HOME")
+            .expect("HOME environment variable must be set for live Silero ONNX VAD test"),
+    );
     let models_dir = home.join(".cache").join("heard-local-infer").join("models");
     let vad_onnx = models_dir.join("silero_vad.onnx");
     let ort_dir = home
@@ -2221,16 +2223,31 @@ fn live_silero_vad_200ms_padding_on_150ms_speech_does_not_open_window_when_cache
         .join("native")
         .join("onnxruntime-osx-arm64-1.22.0")
         .join("lib");
-    if !vad_onnx.is_file() || !ort_dir.is_dir() {
-        eprintln!("skipping live Silero ONNX VAD padding test: silero_vad.onnx or ORT not cached");
-        return;
-    }
-    if Command::new("say").arg("-v").arg("?").output().is_err()
-        || Command::new("ffmpeg").arg("-version").output().is_err()
-    {
-        eprintln!("skipping live Silero VAD padding test: say or ffmpeg unavailable");
-        return;
-    }
+    assert!(
+        vad_onnx.is_file(),
+        "missing cached Silero VAD model: {}",
+        vad_onnx.display()
+    );
+    assert!(
+        ort_dir.is_dir(),
+        "missing cached ONNX Runtime native library dir: {}",
+        ort_dir.display()
+    );
+    assert!(
+        Command::new("say")
+            .arg("-v")
+            .arg("?")
+            .output()
+            .is_ok_and(|o| o.status.success()),
+        "macOS `say` command is required for live Silero VAD padding test"
+    );
+    assert!(
+        Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success()),
+        "`ffmpeg` is required for live Silero VAD padding test"
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let short_aiff = dir.path().join("short.aiff");
@@ -2238,22 +2255,24 @@ fn live_silero_vad_200ms_padding_on_150ms_speech_does_not_open_window_when_cache
     let short_pcm = dir.path().join("short.s16");
     let bg_pcm = dir.path().join("bg.s16");
 
-    if !Command::new("say")
-        .args(["-o"])
-        .arg(&short_aiff)
-        .arg("好")
-        .status()
-        .is_ok_and(|s| s.success())
-        || !Command::new("say")
+    assert!(
+        Command::new("say")
+            .args(["-o"])
+            .arg(&short_aiff)
+            .arg("好")
+            .status()
+            .is_ok_and(|s| s.success()),
+        "`say` synthesis failed for short clip"
+    );
+    assert!(
+        Command::new("say")
             .args(["-o"])
             .arg(&bg_aiff)
             .arg("我们今天下午再讨论一下这个接口方案")
             .status()
-            .is_ok_and(|s| s.success())
-    {
-        eprintln!("skipping live Silero VAD padding test: say synthesis failed");
-        return;
-    }
+            .is_ok_and(|s| s.success()),
+        "`say` synthesis failed for background clip"
+    );
 
     for (src, dst) in [(&short_aiff, &short_pcm), (&bg_aiff, &bg_pcm)] {
         let ok = Command::new("ffmpeg")
@@ -2895,25 +2914,24 @@ models:
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires local cached models (run with -- --ignored)"]
 fn real_binary_vad_idle_unload_reload_and_sigterm_exits_cleanly() {
     use std::process::{Command, Stdio};
 
     // Regression for Codex Round 1 P2: after running ONNX Silero VAD in the HTTP daemon,
     // idle-unloading, reloading VAD, and receiving SIGTERM, the process must exit 0 cleanly
     // (NOT SIGABRT / -6 due to a leaked static ORT Environment).
-    let home = match std::env::var_os("HOME") {
-        Some(h) => PathBuf::from(h),
-        None => return,
-    };
+    let home = PathBuf::from(
+        std::env::var_os("HOME")
+            .expect("HOME environment variable must be set for live VAD SIGTERM test"),
+    );
     let cache_root = home.join(".cache").join("heard-local-infer");
     let vad_model = cache_root.join("models").join("silero_vad.onnx");
-    if !vad_model.is_file() {
-        eprintln!(
-            "skipping real_binary_vad_idle_unload_reload_and_sigterm_exits_cleanly (no cached {})",
-            vad_model.display()
-        );
-        return;
-    }
+    assert!(
+        vad_model.is_file(),
+        "missing cached Silero VAD model: {}",
+        vad_model.display()
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let port_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

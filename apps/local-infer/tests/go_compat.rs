@@ -551,18 +551,18 @@ impl Drop for ChildGuard {
 /// `CrispASR` Metal + `vibevoice-asr-q4_k.gguf` + `qwen3-forced-aligner-0.6b-q4_k.gguf` (when
 /// cached locally) and calling it via Go's unmodified `apps/server/internal/provider/openai_asr.go`.
 #[test]
+#[ignore = "requires local cached models (run with -- --ignored)"]
 fn go_openai_asr_against_live_crispasr_metal_binary_when_models_cached() {
     let crispasr_bin = Path::new("/tmp/crispasr-gate/crispasr-macos-arm64/crispasr");
     let model_path = Path::new("/tmp/crispasr-gate/models/vibevoice-asr-q4_k.gguf");
     let aligner_path = Path::new("/tmp/crispasr-gate/models/qwen3-forced-aligner-0.6b-q4_k.gguf");
     let speech_wav = Path::new("/tmp/crispasr-gate/test_2spk_noise.wav");
-    if !crispasr_bin.is_file()
-        || !model_path.is_file()
-        || !aligner_path.is_file()
-        || !speech_wav.is_file()
-    {
-        eprintln!("skipping live CrispASR Metal Go E2E: /tmp/crispasr-gate artifacts not present");
-        return;
+    for required in [crispasr_bin, model_path, aligner_path, speech_wav] {
+        assert!(
+            required.is_file(),
+            "missing live CrispASR Metal Go E2E fixture: {}",
+            required.display()
+        );
     }
 
     let dir = tempfile::tempdir().unwrap();
