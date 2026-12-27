@@ -351,18 +351,16 @@ func buildServiceVoiceprintConfig(cfg config.Config, vpResolved resolvedVoicepri
 		MaxSamplesPerSpeaker: cfg.VoiceprintMaxSamplesPerSpeaker,
 	}
 	if vpResolved.viaLocalInfer && monitor != nil {
-		svcCfg.EnabledFunc = func() bool {
-			return vpResolved.effectiveActive(monitor.Status())
-		}
-		svcCfg.ModelIDFunc = func() string {
-			if id := strings.TrimSpace(vpResolved.modelID); id != "" {
-				return id
-			}
+		svcCfg.StatusFunc = func() (bool, string) {
 			st := monitor.Status()
-			if !vpResolved.matchesLocalInferStatus(st) {
-				return ""
+			modelID := strings.TrimSpace(vpResolved.modelID)
+			if modelID == "" && vpResolved.matchesLocalInferStatus(st) {
+				modelID = strings.TrimSpace(st.VoiceprintModelID)
 			}
-			return strings.TrimSpace(st.VoiceprintModelID)
+			if modelID == "" {
+				return false, ""
+			}
+			return vpResolved.effectiveActive(st), modelID
 		}
 	}
 	return svcCfg

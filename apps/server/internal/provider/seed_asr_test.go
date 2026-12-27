@@ -9,9 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -537,7 +539,7 @@ func TestSeedASR_ConditionalFFmpegCompression(t *testing.T) {
 	script := "#!/bin/sh\n" +
 		"echo \"$@\" > \"" + argsLog + "\"\n" +
 		"eval out=\\${$#}\n" +
-		"printf 'FAKE-MP3-COMPRESSED' > \"$out\"\n"
+		"printf 'OggS-FAKE-OPUS-COMPRESSED' > \"$out\"\n"
 	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o700); err != nil {
 		t.Fatalf("write fake ffmpeg: %v", err)
 	}
@@ -580,15 +582,18 @@ func TestSeedASR_ConditionalFFmpegCompression(t *testing.T) {
 		t.Fatalf("unexpected segs: %+v", segs)
 	}
 	decoded, err := base64.StdEncoding.DecodeString(gotB64)
-	if err != nil || string(decoded) != "FAKE-MP3-COMPRESSED" {
-		t.Fatalf("expected compressed MP3 payload, got %q (err=%v)", string(decoded), err)
+	if err != nil || string(decoded) != "OggS-FAKE-OPUS-COMPRESSED" {
+		t.Fatalf("expected compressed Ogg Opus payload, got %q (err=%v)", string(decoded), err)
 	}
 	loggedArgs, err := os.ReadFile(argsLog)
 	if err != nil {
 		t.Fatalf("read ffmpeg args: %v", err)
 	}
 	argsStr := string(loggedArgs)
-	for _, want := range []string{"-ac 1", "-ar 16000", "-c:a libmp3lame", "-b:a 48k"} {
+	if strings.Contains(argsStr, "libmp3lame") {
+		t.Fatalf("seed_asr ffmpeg args must not use LGPL libmp3lame: %q", argsStr)
+	}
+	for _, want := range []string{"-ac 1", "-ar 16000", "-c:a libopus", "-b:a 32k", "-vbr on", "-application audio", "-f ogg", ".ogg"} {
 		if !strings.Contains(argsStr, want) {
 			t.Fatalf("ffmpeg args %q missing %q", argsStr, want)
 		}
@@ -599,7 +604,7 @@ func TestSeedASR_ConditionalFFmpegCompression(t *testing.T) {
 		BaseURL:      srv.URL,
 		APIKey:       "k",
 		FFmpegBin:    fakeFFmpeg,
-		MaxRawBytes:  5, // smaller than len("FAKE-MP3-COMPRESSED")
+		MaxRawBytes:  5, // smaller than len("OggS-FAKE-OPUS-COMPRESSED")
 		PollInterval: time.Millisecond,
 	})
 	if err != nil {
@@ -609,6 +614,41 @@ func TestSeedASR_ConditionalFFmpegCompression(t *testing.T) {
 	apiErr, ok := errors.AsType[*APIError](err)
 	if !ok || apiErr.StatusCode != http.StatusRequestEntityTooLarge || apiErr.IsRetryable() {
 		t.Fatalf("expected permanent 413 *APIError, got %T: %v", err, err)
+	}
+
+	// Real ffmpeg sanity check when ffmpeg is available: ensure prepareAudio produces valid Ogg Opus.
+	if realFFmpeg, lookErr := exec.LookPath("ffmpeg"); lookErr == nil {
+		realWAV := filepath.Join(dir, "real-tone.wav")
+		genCmd := exec.CommandContext(t.Context(), realFFmpeg,
+			"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+			"-f", "lavfi", "-i", "sine=frequency=440:duration=0.2",
+			"-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", realWAV,
+		)
+		if genOut, genErr := genCmd.CombinedOutput(); genErr == nil {
+			realASR, err := NewSeedASR(SeedASRConfig{
+				BaseURL:      srv.URL,
+				APIKey:       "k",
+				FFmpegBin:    realFFmpeg,
+				PollInterval: time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("NewSeedASR(real ffmpeg): %v", err)
+			}
+			oggPath, cleanup, err := realASR.prepareAudio(t.Context(), realWAV)
+			if err != nil {
+				t.Fatalf("prepareAudio(real ffmpeg): %v", err)
+			}
+			rawOgg, readErr := os.ReadFile(oggPath)
+			cleanup()
+			if readErr != nil {
+				t.Fatalf("read transcoded ogg: %v", readErr)
+			}
+			if len(rawOgg) < 32 || string(rawOgg[:4]) != "OggS" {
+				t.Fatalf("expected valid OggS header from libopus transcode, got len=%d magic=%q", len(rawOgg), string(rawOgg[:min(4, len(rawOgg))]))
+			}
+		} else {
+			t.Logf("skipping real ffmpeg tone check: %v (%s)", genErr, strings.TrimSpace(string(genOut)))
+		}
 	}
 }
 
@@ -1154,4 +1194,163 @@ func TestSeedASR_ProbeAuthRejectsPlain404AndAuthErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSeedASR_HTTP200UnexpectedAnd50xxxxNoDuplicateSubmit(t *testing.T) {
+	t.Parallel()
+
+	audioPath := filepath.Join(t.TempDir(), "sample.ogg")
+	if err := os.WriteFile(audioPath, []byte("OggS-audio"), 0o600); err != nil {
+		t.Fatalf("write ogg: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		apiStatus string
+		apiMsg    string
+	}{
+		{name: "http200_50000001_internal_error", apiStatus: "50000001", apiMsg: "internal error after accept"},
+		{name: "http200_20000001_processing", apiStatus: "20000001", apiMsg: "Processing"},
+		{name: "http200_20000002_queued", apiStatus: "20000002", apiMsg: "Queued"},
+		{name: "http200_empty_status_header", apiStatus: "", apiMsg: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				mu          sync.Mutex
+				submits     atomic.Int32
+				queries     atomic.Int32
+				submitReqID string
+				queryReqIDs []string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reqID := r.Header.Get("X-Api-Request-Id")
+				if strings.HasSuffix(r.URL.Path, "/submit") {
+					submits.Add(1)
+					mu.Lock()
+					submitReqID = reqID
+					mu.Unlock()
+					if tc.apiStatus != "" {
+						w.Header().Set("X-Api-Status-Code", tc.apiStatus)
+					}
+					if tc.apiMsg != "" {
+						w.Header().Set("X-Api-Message", tc.apiMsg)
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{}`))
+					return
+				}
+				n := queries.Add(1)
+				mu.Lock()
+				queryReqIDs = append(queryReqIDs, reqID)
+				mu.Unlock()
+				if n == 1 {
+					w.Header().Set("X-Api-Status-Code", "20000001")
+					_, _ = w.Write([]byte(`{}`))
+					return
+				}
+				w.Header().Set("X-Api-Status-Code", "20000000")
+				_, _ = w.Write([]byte(`{"audio_info":{"duration":1000},"result":{"text":"零重复提交","utterances":[{"start_time":0,"end_time":1000,"text":"零重复提交"}]}}`))
+			}))
+			defer srv.Close()
+
+			asr, err := NewSeedASR(SeedASRConfig{
+				BaseURL:         srv.URL,
+				APIKey:          "k",
+				MaxRetries:      2,
+				PollInterval:    time.Millisecond,
+				MaxPollInterval: 2 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("NewSeedASR: %v", err)
+			}
+
+			segs, err := asr.Transcribe(t.Context(), ASRRequest{AudioPath: audioPath})
+			if err != nil {
+				t.Fatalf("Transcribe: %v", err)
+			}
+			if submits.Load() != 1 {
+				t.Fatalf("submits = %d, want 1 (0 duplicate /submit allowed)", submits.Load())
+			}
+			if queries.Load() < 2 || len(segs) != 1 || segs[0].Text != "零重复提交" {
+				t.Fatalf("unexpected query/segs result: queries=%d segs=%+v", queries.Load(), segs)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for i, qid := range queryReqIDs {
+				if qid != submitReqID {
+					t.Fatalf("query[%d] X-Api-Request-Id = %q, want %q", i, qid, submitReqID)
+				}
+			}
+		})
+	}
+
+	t.Run("http200_50000001_unaccepted_probes_query_before_retry", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu           sync.Mutex
+			submits      atomic.Int32
+			queries      atomic.Int32
+			submitReqIDs []string
+			probeSeen    atomic.Bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqID := r.Header.Get("X-Api-Request-Id")
+			if strings.HasSuffix(r.URL.Path, "/submit") {
+				n := submits.Add(1)
+				mu.Lock()
+				submitReqIDs = append(submitReqIDs, reqID)
+				mu.Unlock()
+				if n == 1 {
+					w.Header().Set("X-Api-Status-Code", "50000001")
+					w.Header().Set("X-Api-Message", "internal error")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{}`))
+					return
+				}
+				if !probeSeen.Load() {
+					t.Errorf("second /submit arrived before /query confirmed first task not found")
+				}
+				w.Header().Set("X-Api-Status-Code", "20000000")
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			n := queries.Add(1)
+			if n == 1 {
+				probeSeen.Store(true)
+				w.Header().Set("X-Api-Status-Code", "45000001")
+				w.Header().Set("X-Api-Message", "task not found")
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			w.Header().Set("X-Api-Status-Code", "20000000")
+			_, _ = w.Write([]byte(`{"audio_info":{"duration":1000},"result":{"text":"探针确认后重试成功","utterances":[{"start_time":0,"end_time":1000,"text":"探针确认后重试成功"}]}}`))
+		}))
+		defer srv.Close()
+
+		asr, err := NewSeedASR(SeedASRConfig{
+			BaseURL:         srv.URL,
+			APIKey:          "k",
+			MaxRetries:      2,
+			PollInterval:    time.Millisecond,
+			MaxPollInterval: 2 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewSeedASR: %v", err)
+		}
+		segs, err := asr.Transcribe(t.Context(), ASRRequest{AudioPath: audioPath})
+		if err != nil {
+			t.Fatalf("Transcribe: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if submits.Load() != 2 || len(submitReqIDs) != 2 || submitReqIDs[0] == submitReqIDs[1] {
+			t.Fatalf("expected 2 submits with distinct reqIDs after confirmed not-found, got submits=%d ids=%v", submits.Load(), submitReqIDs)
+		}
+		if len(segs) != 1 || segs[0].Text != "探针确认后重试成功" {
+			t.Fatalf("unexpected segs: %+v", segs)
+		}
+	})
 }

@@ -9,9 +9,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -344,5 +346,163 @@ func TestIssue61DraftsLimitCountInboxFailedAndRawRecordingsAPIs(t *testing.T) {
 	}
 	if !sawPlaud {
 		t.Fatalf("expected plaud/bad_plaud.ogg with has_sidecar=true, got %+v", failedOut.Items)
+	}
+}
+
+type slowPostBodyResponseWriter struct {
+	http.ResponseWriter
+	beforeHeaderDelay time.Duration
+	beforeWriteDelay  time.Duration
+	headerSlept       bool
+	writeSlept        bool
+}
+
+func (w *slowPostBodyResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *slowPostBodyResponseWriter) WriteHeader(code int) {
+	if !w.headerSlept && w.beforeHeaderDelay > 0 {
+		w.headerSlept = true
+		time.Sleep(w.beforeHeaderDelay)
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *slowPostBodyResponseWriter) Write(p []byte) (int, error) {
+	if !w.writeSlept && w.beforeWriteDelay > 0 {
+		w.writeSlept = true
+		time.Sleep(w.beforeWriteDelay)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func TestUploadReadDeadlineClearedAfterBodyKeepAliveAndStalled408(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	archiveDir := filepath.Join(dataDir, "archive")
+
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, archiveDir, logger)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	const idleTimeout = 80 * time.Millisecond
+	h := NewHandler(
+		ingestSvc,
+		"tok-ka",
+		10<<20,
+		logger,
+		WithUploadReadIdleTimeout(idleTimeout),
+	)
+
+	// Simulate slow post-body handling and slow response writing on valid uploads
+	// (each exceeding idleTimeout) while preserving Unwrap() for ResponseController.
+	var delayUpload atomic.Bool
+	delayUpload.Store(true)
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if delayUpload.Load() && r.Method == http.MethodPost && r.URL.Path == "/api/v1/ingest/upload" {
+			w = &slowPostBodyResponseWriter{
+				ResponseWriter:    w,
+				beforeHeaderDelay: 120 * time.Millisecond,
+				beforeWriteDelay:  120 * time.Millisecond,
+			}
+		}
+		h.ServeHTTP(w, r)
+	})
+	ts := httptest.NewServer(wrapped)
+	t.Cleanup(ts.Close)
+
+	tr := &http.Transport{
+		MaxIdleConnsPerHost: 1,
+		MaxConnsPerHost:     1,
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{Transport: tr}
+
+	// 1. Valid upload with slow post-body handling/response must still yield 201 Created
+	// without tripping the upload read deadline on net/http's keep-alive background reader.
+	validWAV := makeMinimalTestWAV(2, 16000, 1000, 0x55)
+	validSum := sha256.Sum256(validWAV)
+	validMeta := `{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","codec":"wav","started_at":"2026-12-15T12:00:00Z","duration_ms":1000,"sha256":"` + hex.EncodeToString(validSum[:]) + `"}`
+	body, ct := makeMultipartUpload(t, validMeta, "keepalive.wav", validWAV, false)
+	upReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ingest/upload", body)
+	upReq.Header.Set("Authorization", "Bearer tok-ka")
+	upReq.Header.Set("Content-Type", ct)
+	upResp, err := client.Do(upReq)
+	if err != nil {
+		t.Fatalf("upload req: %v", err)
+	}
+	upRaw, _ := io.ReadAll(upResp.Body)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload status = %d, want 201; body=%s", upResp.StatusCode, upRaw)
+	}
+	var upRes ingest.Result
+	if err := json.Unmarshal(upRaw, &upRes); err != nil {
+		t.Fatalf("unmarshal upload result: %v", err)
+	}
+
+	// 2. Next GET /api/v1/jobs/{job_id} on the SAME keep-alive connection must return 200 OK
+	// (never 500 context canceled from a leaked upload read deadline).
+	var reusedConn atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			reusedConn.Store(info.Reused)
+		},
+	}
+	jobReq, _ := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, ts.URL+"/api/v1/jobs/"+upRes.JobID, nil)
+	jobReq.Header.Set("Authorization", "Bearer tok-ka")
+	jobResp, err := client.Do(jobReq)
+	if err != nil {
+		t.Fatalf("GET job req: %v", err)
+	}
+	jobRaw, _ := io.ReadAll(jobResp.Body)
+	_ = jobResp.Body.Close()
+	if jobResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET job on keep-alive conn status = %d, want 200; body=%s", jobResp.StatusCode, jobRaw)
+	}
+	if !reusedConn.Load() {
+		t.Fatalf("expected GET /api/v1/jobs/%s to reuse the upload keep-alive connection", upRes.JobID)
+	}
+	var jobMap map[string]any
+	if err := json.Unmarshal(jobRaw, &jobMap); err != nil {
+		t.Fatalf("unmarshal job response: %v", err)
+	}
+	if jobMap["job_id"] != upRes.JobID {
+		t.Fatalf("job_id = %v, want %q", jobMap["job_id"], upRes.JobID)
+	}
+
+	// 3. Stalled mid-body upload must still enforce idleTimeout and return 408 with 0 .tmp residue.
+	delayUpload.Store(false)
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write([]byte("--stallka\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"stall.ogg\"\r\n\r\npartial"))
+		time.Sleep(300 * time.Millisecond)
+		_ = pw.Close()
+	}()
+	stallReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ingest/upload", pr)
+	stallReq.ContentLength = -1
+	stallReq.Header.Set("Authorization", "Bearer tok-ka")
+	stallReq.Header.Set("Content-Type", "multipart/form-data; boundary=stallka")
+	stallResp, err := client.Do(stallReq)
+	if err != nil {
+		t.Fatalf("stalled upload req: %v", err)
+	}
+	stallRaw, _ := io.ReadAll(stallResp.Body)
+	_ = stallResp.Body.Close()
+	if stallResp.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("stalled upload status = %d, want 408; body=%s", stallResp.StatusCode, stallRaw)
+	}
+	tmpFiles, _ := os.ReadDir(filepath.Join(archiveDir, ".tmp"))
+	if len(tmpFiles) != 0 {
+		t.Fatalf("expected 0 .tmp files after 408 stalled upload, got %d", len(tmpFiles))
 	}
 }

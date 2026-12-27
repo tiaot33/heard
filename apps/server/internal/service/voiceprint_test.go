@@ -4,13 +4,20 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/pipeline"
+	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
 )
 
@@ -895,4 +902,348 @@ func TestRenameSpeakerRefreshesSplitLongPrematchedChunks(t *testing.T) {
 	if !sawMixedTail {
 		t.Fatal("expected to inspect mixed tail chunk containing 尾部收束结论")
 	}
+}
+
+func TestVoiceprintSnapshotPreventsHotSwapTOCTOU(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "svc-vp-toctou.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	nowStr := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		for _, sid := range []string{"sess-attempted", "sess-revoked"} {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO sessions (id, title, kind, started_at, ended_at, duration_ms, source_type, source_app, status, primary_asset_id, created_at, updated_at)
+				VALUES (?, ?, 'meeting', ?, ?, 60000, 'desktop_macos', 'zoom', 'done', ?, ?, ?)
+			`, sid, sid, nowStr, nowStr, "asset-"+sid, nowStr, nowStr); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+				VALUES (?, ?, 'primary', 'desktop_macos', 'mono_mixed', ?, ?, 60000, ?, 1024, 'archive/a.ogg', '{}', ?)
+			`, "asset-"+sid, sid, nowStr, nowStr, "sha-"+sid, nowStr); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, created_at)
+				VALUES (?, ?, 0, 'spk_0', 'mixed', 0, 10000, 'hello world', ?)
+			`, sid, "asset-"+sid, nowStr); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO voiceprint_attempts (session_id, model_id, stage, attempted_at)
+			VALUES ('sess-attempted', 'wespeaker-a', 'done', ?)
+		`, nowStr); err != nil {
+			return err
+		}
+		if err := db.RecordVoiceprintRevocationTx(ctx, tx, "sess-revoked", "spk_0", "wespeaker-a", nowStr); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed sessions: %v", err)
+	}
+
+	nodeA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","voiceprint_model_id":"wespeaker-a","voiceprint_dim":256}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(nodeA.Close)
+
+	makeMonitor := func() *provider.LocalInferMonitor {
+		mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
+			URL:        nodeA.URL,
+			Configured: true,
+			HTTPClient: nodeA.Client(),
+			Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		st := mon.ProbeOnce(ctx)
+		if !st.Online || st.VoiceprintModelID != "wespeaker-a" {
+			t.Fatalf("expected nodeA online with wespeaker-a, got %+v", st)
+		}
+		return mon
+	}
+
+	t.Run("reconfigure_during_enabled_check_never_runs_sql_with_empty_model_id", func(t *testing.T) {
+		mon := makeMonitor()
+		var swapOnce atomic.Bool
+		swapOnce.Store(true)
+		svc, err := New(store, nil, WithVoiceprint(VoiceprintConfig{
+			Enabled: false,
+			Mode:    "http",
+			ModelID: "",
+			EnabledFunc: func() bool {
+				cur := mon.Status()
+				ok := cur.Active && cur.URL == nodeA.URL && strings.TrimSpace(cur.VoiceprintModelID) != ""
+				if ok && swapOnce.CompareAndSwap(true, false) {
+					mon.Reconfigure("http://127.0.0.1:19999", true)
+				}
+				return ok
+			},
+			ModelIDFunc: func() string {
+				cur := mon.Status()
+				if cur.URL != nodeA.URL {
+					return ""
+				}
+				return strings.TrimSpace(cur.VoiceprintModelID)
+			},
+		}))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		out, err := svc.TriggerVoiceprintBackfill(ctx, false)
+		if err != nil {
+			t.Fatalf("TriggerVoiceprintBackfill unexpected error: %v", err)
+		}
+		if out.ModelID != "wespeaker-a" || out.EnqueuedCount != 0 {
+			t.Fatalf("expected ModelID=wespeaker-a EnqueuedCount=0, got %+v", out)
+		}
+	})
+
+	t.Run("reconfigure_between_model_and_enabled_checks_returns_conflict", func(t *testing.T) {
+		mon := makeMonitor()
+		var swapOnce atomic.Bool
+		swapOnce.Store(true)
+		svc, err := New(store, nil, WithVoiceprint(VoiceprintConfig{
+			Enabled: false,
+			Mode:    "http",
+			ModelID: "",
+			EnabledFunc: func() bool {
+				cur := mon.Status()
+				return cur.Active && cur.URL == nodeA.URL && strings.TrimSpace(cur.VoiceprintModelID) != ""
+			},
+			ModelIDFunc: func() string {
+				cur := mon.Status()
+				if cur.URL != nodeA.URL {
+					return ""
+				}
+				id := strings.TrimSpace(cur.VoiceprintModelID)
+				if id != "" && swapOnce.CompareAndSwap(true, false) {
+					mon.Reconfigure("http://127.0.0.1:19999", true)
+				}
+				return id
+			},
+		}))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		out, err := svc.TriggerVoiceprintBackfill(ctx, false)
+		if !errors.Is(err, ErrConflict) {
+			t.Fatalf("expected ErrConflict when reconfigure invalidates snapshot, got out=%+v err=%v", out, err)
+		}
+		var jobCnt int
+		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE job_type = 'voiceprint'`).Scan(&jobCnt)
+		if jobCnt != 0 {
+			t.Fatalf("expected 0 voiceprint jobs enqueued, got %d", jobCnt)
+		}
+	})
+
+	t.Run("concurrent_hot_swap_race_never_backfills_empty_model_id", func(t *testing.T) {
+		mon := makeMonitor()
+		makeCfg := func(targetURL string) VoiceprintConfig {
+			return VoiceprintConfig{
+				Enabled: false,
+				Mode:    "http",
+				ModelID: "",
+				EnabledFunc: func() bool {
+					cur := mon.Status()
+					return cur.Active && cur.URL == targetURL && strings.TrimSpace(cur.VoiceprintModelID) != ""
+				},
+				ModelIDFunc: func() string {
+					cur := mon.Status()
+					if cur.URL != targetURL {
+						return ""
+					}
+					return strings.TrimSpace(cur.VoiceprintModelID)
+				},
+			}
+		}
+
+		svc, err := New(store, nil, WithVoiceprint(makeCfg(nodeA.URL)))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		stopCh := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					mon.Reconfigure("http://127.0.0.1:19999", true)
+					svc.UpdateVoiceprint(makeCfg("http://127.0.0.1:19999"))
+					mon.Reconfigure(nodeA.URL, true)
+					_ = mon.ProbeOnce(ctx)
+					svc.UpdateVoiceprint(makeCfg(nodeA.URL))
+				}
+			}
+		}()
+
+		for range 40 {
+			out, bfErr := svc.TriggerVoiceprintBackfill(ctx, false)
+			if bfErr == nil {
+				if out.ModelID == "" {
+					close(stopCh)
+					wg.Wait()
+					t.Fatalf("TriggerVoiceprintBackfill succeeded with empty model_id: %+v", out)
+				}
+				if out.EnqueuedCount != 0 {
+					close(stopCh)
+					wg.Wait()
+					t.Fatalf("TriggerVoiceprintBackfill erroneously re-enqueued already-attempted/revoked sessions: %+v", out)
+				}
+			} else if !errors.Is(bfErr, ErrConflict) {
+				close(stopCh)
+				wg.Wait()
+				t.Fatalf("unexpected backfill error: %v", bfErr)
+			}
+
+			clusters, clErr := svc.ListUnmatchedVoiceprintClusters(ctx)
+			if clErr != nil {
+				close(stopCh)
+				wg.Wait()
+				t.Fatalf("ListUnmatchedVoiceprintClusters: %v", clErr)
+			}
+			if clusters.Enabled && clusters.ModelID == "" {
+				close(stopCh)
+				wg.Wait()
+				t.Fatalf("ListUnmatchedVoiceprintClusters returned Enabled=true with empty ModelID: %+v", clusters)
+			}
+
+			st, stErr := svc.GetVoiceprintStatus(ctx)
+			if stErr != nil {
+				close(stopCh)
+				wg.Wait()
+				t.Fatalf("GetVoiceprintStatus: %v", stErr)
+			}
+			if st.Enabled && st.ModelID == "" {
+				close(stopCh)
+				wg.Wait()
+				t.Fatalf("GetVoiceprintStatus returned Enabled=true with empty ModelID: %+v", st)
+			}
+		}
+
+		close(stopCh)
+		wg.Wait()
+	})
+
+	t.Run("status_func_holds_vpMu_blocking_disable_until_snapshot_completes", func(t *testing.T) {
+		var currentModel atomic.Value
+		currentModel.Store("wespeaker-a")
+
+		swapNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/healthz" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","voiceprint_model_id":"` + currentModel.Load().(string) + `","voiceprint_dim":256}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		t.Cleanup(swapNode.Close)
+
+		mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
+			URL:        swapNode.URL,
+			Configured: true,
+			HTTPClient: swapNode.Client(),
+			Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "wespeaker-a" {
+			t.Fatalf("initial probe = %+v", st)
+		}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var statusReads atomic.Int32
+		svc, err := New(store, nil, WithVoiceprint(VoiceprintConfig{
+			Enabled: false,
+			Mode:    "http",
+			ModelID: "",
+			StatusFunc: func() (bool, string) {
+				if statusReads.Add(1) == 1 {
+					close(entered)
+					<-release
+				}
+				st := mon.Status()
+				if !st.Active || st.URL != swapNode.URL {
+					return false, ""
+				}
+				id := strings.TrimSpace(st.VoiceprintModelID)
+				return id != "", id
+			},
+		}))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		var (
+			bfOut VoiceprintBackfillOutput
+			bfErr error
+			bfWG  sync.WaitGroup
+		)
+		bfWG.Add(1)
+		go func() {
+			defer bfWG.Done()
+			bfOut, bfErr = svc.TriggerVoiceprintBackfill(ctx, false)
+		}()
+
+		<-entered
+
+		updateDone := make(chan struct{})
+		go func() {
+			svc.UpdateVoiceprint(VoiceprintConfig{Enabled: false, Mode: "disabled"})
+			close(updateDone)
+		}()
+
+		// UpdateVoiceprint must wait for the in-flight snapshot under vpMu.RLock() so
+		// it cannot publish disabled and race with a subsequent model-b probe.
+		select {
+		case <-updateDone:
+			close(release)
+			bfWG.Wait()
+			t.Fatal("UpdateVoiceprint completed while voiceprintSnapshot StatusFunc was still executing")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(release)
+		bfWG.Wait()
+		<-updateDone
+
+		if bfErr != nil {
+			t.Fatalf("in-flight backfill before disable failed: %v", bfErr)
+		}
+		if bfOut.ModelID != "wespeaker-a" || bfOut.EnqueuedCount != 0 {
+			t.Fatalf("in-flight backfill = %+v, want ModelID=wespeaker-a EnqueuedCount=0", bfOut)
+		}
+		if statusReads.Load() != 1 {
+			t.Fatalf("expected exactly 1 StatusFunc call per TriggerVoiceprintBackfill, got %d", statusReads.Load())
+		}
+
+		// After disable completes, same URL probing a new model-b must NOT trigger backfill.
+		currentModel.Store("wespeaker-b")
+		if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "wespeaker-b" {
+			t.Fatalf("second probe = %+v", st)
+		}
+		if out, err := svc.TriggerVoiceprintBackfill(ctx, false); !errors.Is(err, ErrConflict) {
+			t.Fatalf("backfill after disable + model-b probe = (%+v, %v), want ErrConflict", out, err)
+		}
+		var jobCnt int
+		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE job_type = 'voiceprint'`).Scan(&jobCnt)
+		if jobCnt != 0 {
+			t.Fatalf("expected 0 voiceprint jobs enqueued after disable, got %d", jobCnt)
+		}
+	})
 }

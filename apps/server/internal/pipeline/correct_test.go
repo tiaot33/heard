@@ -824,3 +824,78 @@ func TestApplySparseCorrectionsHardSpeechAndSpeakerPrefixGuardrails(t *testing.T
 		}
 	}
 }
+
+func TestApplySparseCorrectionsPureTextRejectsHardSpeechOnLongSegments(t *testing.T) {
+	// Segments >= 38 runes stay well below exceedsRewriteLimit for a 13-rune "[Hard Speech]" edit,
+	// so pure-text rejection MUST be enforced explicitly rather than by rewrite-ratio accident.
+	seg0Text := "甲甲甲甲甲甲[Hard Speech]乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙"
+	seg1Text := "今天评审飞数妙计的时候，他说[hard speech]后面再继续核对服务配置和部署指标。"
+	if utf8.RuneCountInString(seg0Text) < 38 || utf8.RuneCountInString(seg1Text) < 38 {
+		t.Fatalf("test fixture segments must be >= 38 runes: seg0=%d seg1=%d",
+			utf8.RuneCountInString(seg0Text), utf8.RuneCountInString(seg1Text))
+	}
+
+	window := []db.TranscriptSegment{
+		{Seq: 0, SpeakerLabel: "spk_0", StartMs: 0, EndMs: 5000, Text: seg0Text},
+		{Seq: 1, SpeakerLabel: "spk_1", StartMs: 5000, EndMs: 12000, Text: seg1Text},
+		{Seq: 2, SpeakerLabel: "spk_0", StartMs: 12000, EndMs: 18000, Text: "这篇论文讨论的是 Hard Speech 识别边界，以及普通错字飞数妙计的恢复效果。"},
+	}
+
+	pureEdits := []provider.CorrectionEdit{
+		{Seq: 0, From: "[Hard Speech]", To: "模型编造的话"},
+		// Inner/partial substrings overlapping [Hard Speech] must also be rejected in pure-text mode.
+		{Seq: 0, From: "Hard Speech", To: "已完成发布"},
+		{Seq: 0, From: "[Hard", To: "已完"},
+		{Seq: 0, From: "Speech]", To: "成发布"},
+		{Seq: 1, From: "[hard speech]", To: "编造的内容"},
+		// Wrapping [Hard Speech] with adjacent chars must not bypass the pure-text guard.
+		{Seq: 1, From: "说[hard speech]后", To: "说编造内容后"},
+		// Unrelated typo in the same long segment must still be allowed.
+		{Seq: 1, From: "飞数妙计", To: "飞书妙记"},
+		// Non-bracketed prose mentioning "Hard Speech" (not a placeholder) is unaffected.
+		{Seq: 2, From: "Hard Speech", To: "Hard-Speech"},
+	}
+
+	applied, confirmed, rejected := applySparseCorrectionsWithGlossary(window, pureEdits, false)
+	if _, ok := applied[0]; ok {
+		t.Fatalf("pure-text mode must reject all [Hard Speech] edits on long segment, got %q", applied[0])
+	}
+	wantSeg1 := "今天评审飞书妙记的时候，他说[hard speech]后面再继续核对服务配置和部署指标。"
+	if applied[1] != wantSeg1 {
+		t.Fatalf("applied[1] = %q, want %q", applied[1], wantSeg1)
+	}
+	wantSeg2 := "这篇论文讨论的是 Hard-Speech 识别边界，以及普通错字飞数妙计的恢复效果。"
+	if applied[2] != wantSeg2 {
+		t.Fatalf("applied[2] = %q, want %q", applied[2], wantSeg2)
+	}
+	if rejected != 6 {
+		t.Fatalf("rejected = %d, want 6", rejected)
+	}
+	wantGlossary := []provider.GlossaryEntry{
+		{From: "飞数妙计", To: "飞书妙记"},
+		{From: "Hard Speech", To: "Hard-Speech"},
+	}
+	if !slices.Equal(confirmed, wantGlossary) {
+		t.Fatalf("pure-text [Hard Speech] must never pollute SessionGlossary; got %+v, want %+v", confirmed, wantGlossary)
+	}
+
+	// Audio-grounded mode still permits bounded [Hard Speech] restoration without glossary pollution.
+	audioApplied, audioConfirmed, audioRejected := applySparseCorrectionsWithGlossary(window[:1], []provider.CorrectionEdit{
+		{Seq: 0, From: "[Hard Speech]", To: "已经完成线上发布"},
+	}, true)
+	wantAudioSeg0 := "甲甲甲甲甲甲已经完成线上发布乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙"
+	if audioApplied[0] != wantAudioSeg0 || audioRejected != 0 {
+		t.Fatalf("audio-grounded restore failed: applied=%+v rejected=%d", audioApplied, audioRejected)
+	}
+	if len(audioConfirmed) != 0 {
+		t.Fatalf("audio-grounded [Hard Speech] restore must not pollute SessionGlossary: %+v", audioConfirmed)
+	}
+
+	// Even a partial substring touching [Hard Speech] in audio mode must not pollute SessionGlossary.
+	_, partialAudioConfirmed, _ := applySparseCorrectionsWithGlossary(window[:1], []provider.CorrectionEdit{
+		{Seq: 0, From: "Hard Speech", To: "已完成发布"},
+	}, true)
+	if len(partialAudioConfirmed) != 0 {
+		t.Fatalf("partial edit touching [Hard Speech] must not pollute SessionGlossary: %+v", partialAudioConfirmed)
+	}
+}

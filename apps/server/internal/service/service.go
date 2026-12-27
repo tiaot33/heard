@@ -2782,14 +2782,13 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 				return err
 			}
 
-			if s.voiceprintEnabled() {
-				vpModelID := s.voiceprintModelID()
-				promotedModels, err := db.PromoteSpeakerEmbeddingTx(ctx, tx, d.SessionID, p.SpeakerLabel, speakerID, vpModelID, s.maxSamplesPerSpeaker())
+			if vpSnap := s.voiceprintSnapshot(); vpSnap.enabled && vpSnap.modelID != "" {
+				promotedModels, err := db.PromoteSpeakerEmbeddingTx(ctx, tx, d.SessionID, p.SpeakerLabel, speakerID, vpSnap.modelID, vpSnap.maxSamplesPerSpeaker())
 				if err != nil {
 					return err
 				}
 				if len(promotedModels) > 0 {
-					retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, vpModelID, s.voiceprintConfig().Thresholds, nowStr)
+					retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, vpSnap.modelID, vpSnap.cfg.Thresholds, nowStr)
 					if err != nil {
 						return err
 					}

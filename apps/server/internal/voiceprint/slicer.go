@@ -89,6 +89,9 @@ func SelectCleanSpans(segments []db.TranscriptSegment, targetLabels []string) ma
 	var speakerOrder []string
 	for _, seg := range segments {
 		lbl := strings.TrimSpace(seg.SpeakerLabel)
+		if seg.StartMs < 0 {
+			seg.StartMs = 0
+		}
 		if lbl == "" || seg.EndMs <= seg.StartMs {
 			continue
 		}
@@ -175,8 +178,9 @@ func SelectCleanSpansForAligned(
 		if p.ExternalSegmentID > 0 {
 			alignedIDs[p.ExternalSegmentID] = true
 		}
-		if p.ExternalEndMs > p.ExternalStartMs {
-			alignedIvs = append(alignedIvs, interval{start: p.ExternalStartMs, end: p.ExternalEndMs})
+		startMs := max(int64(0), p.ExternalStartMs)
+		if p.ExternalEndMs > startMs {
+			alignedIvs = append(alignedIvs, interval{start: startMs, end: p.ExternalEndMs})
 		}
 	}
 	if len(alignedIvs) == 0 {
@@ -190,6 +194,9 @@ func SelectCleanSpansForAligned(
 	)
 	for _, seg := range segments {
 		lbl := strings.TrimSpace(seg.SpeakerLabel)
+		if seg.StartMs < 0 {
+			seg.StartMs = 0
+		}
 		if lbl == "" || seg.EndMs <= seg.StartMs {
 			continue
 		}
@@ -281,6 +288,9 @@ func parseSegmentWords(wordsJSON string) []provider.ASRWord {
 // (trimming leading/trailing silence and short straddling edge words) while always
 // enforcing the safe margin and rejecting fragments shorter than MinCleanSpanMs.
 func trimCleanSpan(piece interval, words []provider.ASRWord) (interval, bool) {
+	if piece.start < 0 {
+		piece.start = 0
+	}
 	safeStart := piece.start + SpanBoundaryMarginMs
 	safeEnd := piece.end - SpanBoundaryMarginMs
 	if safeEnd-safeStart < MinCleanSpanMs {
@@ -361,7 +371,61 @@ func trimCleanSpan(piece interval, words []provider.ASRWord) (interval, bool) {
 	return interval{start: clampedStart, end: clampedEnd}, true
 }
 
+func dedupeCleanSpans(clean []CleanSpan) []CleanSpan {
+	if len(clean) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(clean)
+	slices.SortFunc(sorted, func(a, b CleanSpan) int {
+		if c := cmp.Compare(a.SessionStartMs, b.SessionStartMs); c != 0 {
+			return c
+		}
+		// Prefer longer span first when starts match so covered duplicates drop cleanly.
+		if c := cmp.Compare(b.SessionEndMs, a.SessionEndMs); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.AssetID, b.AssetID); c != 0 {
+			return c
+		}
+		return cmp.Compare(normalizeSegmentChannel(a.Channel), normalizeSegmentChannel(b.Channel))
+	})
+
+	out := make([]CleanSpan, 0, len(sorted))
+	for _, sp := range sorted {
+		if sp.SessionStartMs < 0 {
+			sp.SessionStartMs = 0
+		}
+		if sp.SessionEndMs-sp.SessionStartMs < MinCleanSpanMs {
+			continue
+		}
+		if len(out) == 0 {
+			out = append(out, sp)
+			continue
+		}
+		prev := &out[len(out)-1]
+		if sp.SessionStartMs >= prev.SessionEndMs {
+			out = append(out, sp)
+			continue
+		}
+		if sp.SessionEndMs <= prev.SessionEndMs {
+			continue
+		}
+		if sp.AssetID == prev.AssetID && normalizeSegmentChannel(sp.Channel) == normalizeSegmentChannel(prev.Channel) {
+			prev.SessionEndMs = sp.SessionEndMs
+			continue
+		}
+		// Overlapping span on a different asset/channel: trim overlapping prefix instead of
+		// extending prev past its own asset bounds.
+		sp.SessionStartMs = prev.SessionEndMs
+		if sp.SessionEndMs-sp.SessionStartMs >= MinCleanSpanMs {
+			out = append(out, sp)
+		}
+	}
+	return out
+}
+
 func buildCleanSelection(lbl string, clean []CleanSpan) (CleanSelection, bool) {
+	clean = dedupeCleanSpans(clean)
 	if len(clean) == 0 {
 		return CleanSelection{}, false
 	}

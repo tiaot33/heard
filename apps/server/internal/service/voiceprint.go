@@ -21,6 +21,7 @@ type VoiceprintConfig struct {
 	Mode                 string
 	ModelID              string
 	ModelIDFunc          func() string
+	StatusFunc           func() (enabled bool, modelID string)
 	Extractor            voiceprint.Extractor
 	Thresholds           voiceprint.MatchThresholds
 	MaxSamplesPerSpeaker int
@@ -64,46 +65,79 @@ func (s *Service) UpdateVoiceprint(cfg VoiceprintConfig) {
 	s.vpMu.Unlock()
 }
 
-func (s *Service) voiceprintConfig() VoiceprintConfig {
-	s.vpMu.RLock()
-	cfg := s.vp
-	s.vpMu.RUnlock()
-	return cfg
+type voiceprintState struct {
+	cfg     VoiceprintConfig
+	enabled bool
+	modelID string
 }
 
-func (s *Service) voiceprintModelID() string {
-	vp := s.voiceprintConfig()
-	if vp.ModelIDFunc != nil {
-		if id := strings.TrimSpace(vp.ModelIDFunc()); id != "" {
-			return id
+func (st voiceprintState) maxSamplesPerSpeaker() int {
+	if st.cfg.MaxSamplesPerSpeaker > 0 {
+		return st.cfg.MaxSamplesPerSpeaker
+	}
+	return voiceprint.DefaultMaxPerSpk
+}
+
+// voiceprintSnapshot captures a consistent (enabled, modelID, cfg) tuple while
+// holding s.vpMu.RLock() so UpdateVoiceprint cannot interleave with dynamic status
+// evaluation, and StatusFunc reads monitor.Status() once. Lock order is strictly
+// s.vpMu -> monitor.mu (LocalInferMonitor never acquires s.vpMu).
+func (s *Service) voiceprintSnapshot() voiceprintState {
+	s.vpMu.RLock()
+	defer s.vpMu.RUnlock()
+
+	vp := s.vp
+	staticModelID := strings.TrimSpace(vp.ModelID)
+	if vp.StatusFunc != nil {
+		enabled, dynModelID := vp.StatusFunc()
+		modelID := cmp.Or(strings.TrimSpace(dynModelID), staticModelID)
+		if modelID == "" {
+			enabled = false
+		}
+		if !enabled && staticModelID == "" {
+			modelID = ""
+		}
+		return voiceprintState{
+			cfg:     vp,
+			enabled: enabled,
+			modelID: modelID,
 		}
 	}
-	return strings.TrimSpace(vp.ModelID)
-}
 
-func (s *Service) voiceprintEnabled() bool {
-	vp := s.voiceprintConfig()
-	modelID := strings.TrimSpace(vp.ModelID)
+	modelID := staticModelID
 	if vp.ModelIDFunc != nil {
 		if id := strings.TrimSpace(vp.ModelIDFunc()); id != "" {
 			modelID = id
 		}
 	}
-	if modelID == "" {
-		return false
+	enabled := false
+	if modelID != "" {
+		if vp.EnabledFunc != nil {
+			enabled = vp.EnabledFunc()
+		} else {
+			enabled = vp.Enabled
+		}
 	}
-	if vp.EnabledFunc != nil {
-		return vp.EnabledFunc()
+	if !enabled && staticModelID == "" {
+		modelID = ""
 	}
-	return vp.Enabled
+	return voiceprintState{
+		cfg:     vp,
+		enabled: enabled,
+		modelID: modelID,
+	}
+}
+
+func (s *Service) voiceprintModelID() string {
+	return s.voiceprintSnapshot().modelID
+}
+
+func (s *Service) voiceprintEnabled() bool {
+	return s.voiceprintSnapshot().enabled
 }
 
 func (s *Service) maxSamplesPerSpeaker() int {
-	vp := s.voiceprintConfig()
-	if vp.MaxSamplesPerSpeaker > 0 {
-		return vp.MaxSamplesPerSpeaker
-	}
-	return voiceprint.DefaultMaxPerSpk
+	return s.voiceprintSnapshot().maxSamplesPerSpeaker()
 }
 
 func populateDraftVoiceprintMeta(item *EditDraftItem) {
@@ -197,17 +231,16 @@ type UnmatchedClustersOutput struct {
 }
 
 func (s *Service) ListUnmatchedVoiceprintClusters(ctx context.Context) (UnmatchedClustersOutput, error) {
-	vpModelID := s.voiceprintModelID()
-	vpEnabled := s.voiceprintEnabled()
-	if !vpEnabled || vpModelID == "" {
+	vp := s.voiceprintSnapshot()
+	if !vp.enabled || vp.modelID == "" {
 		return UnmatchedClustersOutput{
-			Enabled:  vpEnabled,
-			ModelID:  vpModelID,
+			Enabled:  vp.enabled,
+			ModelID:  vp.modelID,
 			Clusters: []voiceprint.UnmatchedCluster{},
 		}, nil
 	}
 
-	rows, err := s.store.ListUnmatchedEmbeddingsForClustering(ctx, vpModelID)
+	rows, err := s.store.ListUnmatchedEmbeddingsForClustering(ctx, vp.modelID)
 	if err != nil {
 		return UnmatchedClustersOutput{}, err
 	}
@@ -274,10 +307,10 @@ func (s *Service) ListUnmatchedVoiceprintClusters(ctx context.Context) (Unmatche
 		})
 	}
 
-	summary := voiceprint.ClusterUnmatchedSamples(samples, s.voiceprintConfig().Thresholds)
+	summary := voiceprint.ClusterUnmatchedSamples(samples, vp.cfg.Thresholds)
 	return UnmatchedClustersOutput{
 		Enabled:              true,
-		ModelID:              vpModelID,
+		ModelID:              vp.modelID,
 		Threshold:            summary.Threshold,
 		TotalUnmatched:       summary.TotalSamples,
 		PendingDraftSamples:  pendingDraftSamples,
@@ -711,15 +744,16 @@ func (s *Service) MergeSpeakers(ctx context.Context, targetSpeakerID, sourceSpea
 			}
 		}
 
+		vpSnap := s.voiceprintSnapshot()
 		for _, mid := range affectedModels {
-			if err := db.PruneSpeakerEmbeddingsTx(ctx, tx, targetSpeakerID, mid, s.maxSamplesPerSpeaker(), ""); err != nil {
+			if err := db.PruneSpeakerEmbeddingsTx(ctx, tx, targetSpeakerID, mid, vpSnap.maxSamplesPerSpeaker(), ""); err != nil {
 				return err
 			}
 		}
 
 		var retroCreated int
-		if s.voiceprintEnabled() && reboundEmbs > 0 {
-			retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, s.voiceprintModelID(), s.voiceprintConfig().Thresholds, nowStr)
+		if vpSnap.enabled && vpSnap.modelID != "" && reboundEmbs > 0 {
+			retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, vpSnap.modelID, vpSnap.cfg.Thresholds, nowStr)
 			if err != nil {
 				return err
 			}
@@ -825,17 +859,10 @@ func (s *Service) DeleteVoiceprintEmbedding(ctx context.Context, embeddingID str
 }
 
 func (s *Service) GetVoiceprintStatus(ctx context.Context) (VoiceprintStatusOutput, error) {
-	vp := s.voiceprintConfig()
-	vpModelID := strings.TrimSpace(vp.ModelID)
-	if vp.ModelIDFunc != nil {
-		if id := strings.TrimSpace(vp.ModelIDFunc()); id != "" {
-			vpModelID = id
-		}
-	}
-	vpEnabled := vpModelID != "" && vp.Enabled
-	if vpModelID != "" && vp.EnabledFunc != nil {
-		vpEnabled = vp.EnabledFunc()
-	}
+	snap := s.voiceprintSnapshot()
+	vp := snap.cfg
+	vpModelID := snap.modelID
+	vpEnabled := snap.enabled
 	counts, err := s.store.CountVoiceprintStats(ctx, vpModelID)
 	if err != nil {
 		return VoiceprintStatusOutput{}, err
@@ -870,11 +897,12 @@ func (s *Service) GetVoiceprintStatus(ctx context.Context) (VoiceprintStatusOutp
 }
 
 func (s *Service) TriggerVoiceprintBackfill(ctx context.Context, force bool) (VoiceprintBackfillOutput, error) {
-	if !s.voiceprintEnabled() {
+	snap := s.voiceprintSnapshot()
+	if !snap.enabled || snap.modelID == "" {
 		return VoiceprintBackfillOutput{}, fmt.Errorf("voiceprint is disabled; enable voiceprint in config.yaml first: %w", ErrConflict)
 	}
 
-	vpModelID := s.voiceprintModelID()
+	vpModelID := snap.modelID
 	nowStr := db.FormatTimestamp(s.now())
 	var out VoiceprintBackfillOutput
 	out.ModelID = vpModelID

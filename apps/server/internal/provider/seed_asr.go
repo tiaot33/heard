@@ -325,17 +325,19 @@ func (c *SeedASR) prepareAudio(ctx context.Context, audioPath string) (string, f
 		return audioPath, noop, nil
 	}
 
-	tmpFile, err := os.CreateTemp("", "heard-seed-asr-*.mp3")
+	tmpFile, err := os.CreateTemp("", "heard-seed-asr-*.ogg")
 	if err != nil {
-		return "", noop, fmt.Errorf("create seed_asr temp mp3: %w", err)
+		return "", noop, fmt.Errorf("create seed_asr temp ogg: %w", err)
 	}
 	tmpPath := tmpFile.Name()
 	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return "", noop, fmt.Errorf("close seed_asr temp mp3: %w", err)
+		return "", noop, fmt.Errorf("close seed_asr temp ogg: %w", err)
 	}
 	cleanup := func() { _ = os.Remove(tmpPath) }
 
+	// 16kHz mono 32kbps VBR Ogg Opus (BSD-3-Clause libopus) keeps speech crisp for ASR
+	// while fitting a full 230-minute window under SeedASRMaxRawAudioBytes (60 MiB).
 	args := []string{
 		"-hide_banner",
 		"-loglevel", "error",
@@ -345,8 +347,11 @@ func (c *SeedASR) prepareAudio(ctx context.Context, audioPath string) (string, f
 		"-vn",
 		"-ac", "1",
 		"-ar", "16000",
-		"-c:a", "libmp3lame",
-		"-b:a", "48k",
+		"-c:a", "libopus",
+		"-b:a", "32k",
+		"-vbr", "on",
+		"-application", "audio",
+		"-f", "ogg",
 		tmpPath,
 	}
 	cmd := exec.CommandContext(ctx, c.ffmpegBin, args...)
@@ -359,19 +364,19 @@ func (c *SeedASR) prepareAudio(ctx context.Context, audioPath string) (string, f
 		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
-			return "", noop, fmt.Errorf("seed_asr ffmpeg mp3 transcode failed: %w: %s", err, msg)
+			return "", noop, fmt.Errorf("seed_asr ffmpeg ogg opus transcode failed: %w: %s", err, msg)
 		}
-		return "", noop, fmt.Errorf("seed_asr ffmpeg mp3 transcode failed: %w", err)
+		return "", noop, fmt.Errorf("seed_asr ffmpeg ogg opus transcode failed: %w", err)
 	}
 
 	outInfo, err := os.Stat(tmpPath)
 	if err != nil {
 		cleanup()
-		return "", noop, fmt.Errorf("stat transcoded seed_asr mp3: %w", err)
+		return "", noop, fmt.Errorf("stat transcoded seed_asr ogg: %w", err)
 	}
 	if outInfo.Size() <= 0 {
 		cleanup()
-		return "", noop, errors.New("seed_asr ffmpeg produced empty mp3")
+		return "", noop, errors.New("seed_asr ffmpeg produced empty ogg")
 	}
 	if outInfo.Size() > c.maxRawBytes {
 		cleanup()
@@ -677,6 +682,10 @@ const (
 	seedProbePermanentErr
 )
 
+// isAmbiguousSubmitFailure reports whether a retryable /submit failure might
+// have already created a billable task on the server. Default-safe: every
+// retryable failure except explicit 429 rate-limit or 55000031 server-busy
+// rejections is treated as ambiguous so /query is always probed first.
 func isAmbiguousSubmitFailure(doErr error, httpStatus int, apiCode string) bool {
 	if doErr != nil {
 		return true
@@ -685,7 +694,7 @@ func isAmbiguousSubmitFailure(doErr error, httpStatus int, apiCode string) bool 
 	if httpStatus == http.StatusTooManyRequests || apiCode == "55000031" {
 		return false
 	}
-	return httpStatus == http.StatusRequestTimeout || httpStatus >= 500 || strings.HasPrefix(apiCode, "55")
+	return true
 }
 
 func isSeedTaskNotFound(httpStatus int, apiCode, apiMsg string) bool {
@@ -744,7 +753,7 @@ func (c *SeedASR) submitWithRetry(ctx context.Context, payload []byte, diarize b
 		if err == nil {
 			if httpStatus >= 200 && httpStatus < 300 {
 				switch apiCode {
-				case "20000000":
+				case "20000000", "20000001", "20000002":
 					return seedSubmitOutcome{reqID: reqID}, nil
 				case "20000003":
 					return seedSubmitOutcome{reqID: reqID, done: true, segments: []ASRSegment{}}, nil

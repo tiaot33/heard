@@ -1535,3 +1535,98 @@ func TestSelectCleanSpansInwardShrinkWordSnapAndMinDuration(t *testing.T) {
 		}
 	})
 }
+
+func TestSelectCleanSpansOverlappingSameSpeakerAndNegativeStart(t *testing.T) {
+	t.Run("merges_overlapping_same_speaker_segments_without_audio_duplication", func(t *testing.T) {
+		segs := []db.TranscriptSegment{
+			{AssetID: "a1", SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 0, EndMs: 10000},
+			{AssetID: "a1", SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 2000, EndMs: 14000},
+			{AssetID: "a1", SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 3000, EndMs: 7000},
+		}
+		sel := SelectCleanSpans(segs, nil)
+		got, ok := sel["spk_0"]
+		if !ok {
+			t.Fatalf("expected spk_0 selection, got %+v", sel)
+		}
+		if len(got.Spans) != 1 {
+			t.Fatalf("expected 1 merged span, got %+v", got.Spans)
+		}
+		if got.Spans[0].SessionStartMs != 150 || got.Spans[0].SessionEndMs != 13850 || got.TotalMs != 13700 {
+			t.Fatalf("unexpected merged span: %+v", got)
+		}
+	})
+
+	t.Run("overlapping_same_speaker_with_other_speaker_cut_stays_disjoint", func(t *testing.T) {
+		segs := []db.TranscriptSegment{
+			{AssetID: "a1", SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 0, EndMs: 10000},
+			{AssetID: "a1", SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 2000, EndMs: 14000},
+			{AssetID: "a1", SpeakerLabel: "spk_1", Channel: "mixed", StartMs: 5000, EndMs: 7000},
+		}
+		sel := SelectCleanSpans(segs, nil)
+		got, ok := sel["spk_0"]
+		if !ok || len(got.Spans) != 2 {
+			t.Fatalf("expected 2 non-overlapping spans for spk_0, got ok=%v sel=%+v", ok, got)
+		}
+		if got.Spans[0].SessionStartMs != 150 || got.Spans[0].SessionEndMs != 4850 ||
+			got.Spans[1].SessionStartMs != 7150 || got.Spans[1].SessionEndMs != 13850 {
+			t.Fatalf("unexpected spans around interruption: %+v", got.Spans)
+		}
+		if got.TotalMs != (4850-150)+(13850-7150) {
+			t.Fatalf("TotalMs = %d, want %d", got.TotalMs, (4850-150)+(13850-7150))
+		}
+	})
+
+	t.Run("overlapping_same_speaker_across_different_assets_trims_instead_of_extending_asset", func(t *testing.T) {
+		segs := []db.TranscriptSegment{
+			{AssetID: "a1", SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 0, EndMs: 10000},
+			{AssetID: "a2", SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 2000, EndMs: 14000},
+		}
+		sel := SelectCleanSpans(segs, nil)
+		got, ok := sel["spk_0"]
+		if !ok || len(got.Spans) != 2 {
+			t.Fatalf("expected 2 disjoint per-asset spans, got ok=%v sel=%+v", ok, got)
+		}
+		if got.Spans[0].AssetID != "a1" || got.Spans[0].SessionStartMs != 150 || got.Spans[0].SessionEndMs != 9850 {
+			t.Fatalf("unexpected first asset span: %+v", got.Spans[0])
+		}
+		if got.Spans[1].AssetID != "a2" || got.Spans[1].SessionStartMs != 9850 || got.Spans[1].SessionEndMs != 13850 {
+			t.Fatalf("unexpected trimmed second asset span: %+v", got.Spans[1])
+		}
+	})
+
+	t.Run("clamps_negative_start_ms_and_drops_fully_negative_segments", func(t *testing.T) {
+		segs := []db.TranscriptSegment{
+			{AssetID: "a1", SpeakerLabel: "spk_neg", Channel: "mixed", StartMs: -983, EndMs: 9908},
+			{AssetID: "a1", SpeakerLabel: "spk_dead", Channel: "mixed", StartMs: -5000, EndMs: -1000},
+		}
+		sel := SelectCleanSpans(segs, nil)
+		if _, ok := sel["spk_dead"]; ok {
+			t.Fatalf("fully negative segment must be ignored, got %+v", sel["spk_dead"])
+		}
+		got, ok := sel["spk_neg"]
+		if !ok || len(got.Spans) != 1 {
+			t.Fatalf("expected 1 clamped span for spk_neg, got ok=%v sel=%+v", ok, got)
+		}
+		if got.Spans[0].SessionStartMs != 150 || got.Spans[0].SessionEndMs != 9758 {
+			t.Fatalf("unexpected clamped span: %+v", got.Spans[0])
+		}
+	})
+
+	t.Run("aligned_sibling_dedupes_overlapping_same_speaker_and_clamps_negative_start", func(t *testing.T) {
+		segs := []db.TranscriptSegment{
+			{ID: 1, AssetID: "a1", SpeakerLabel: "spk_9", Channel: "mixed", StartMs: -500, EndMs: 8000},
+			{ID: 2, AssetID: "a1", SpeakerLabel: "spk_9", Channel: "mixed", StartMs: 2000, EndMs: 12000},
+		}
+		aligned := []dedup.AlignedSegmentPair{
+			{ExternalSegmentID: 1, ExternalStartMs: -500, ExternalEndMs: 8000},
+			{ExternalSegmentID: 2, ExternalStartMs: 2000, ExternalEndMs: 12000},
+		}
+		got, ok := SelectCleanSpansForAligned(segs, "spk_9", aligned)
+		if !ok || len(got.Spans) != 1 {
+			t.Fatalf("expected 1 merged clamped aligned span, got ok=%v sel=%+v", ok, got)
+		}
+		if got.Spans[0].SessionStartMs != 150 || got.Spans[0].SessionEndMs != 11850 || got.TotalMs != 11700 {
+			t.Fatalf("unexpected aligned selection: %+v", got)
+		}
+	})
+}

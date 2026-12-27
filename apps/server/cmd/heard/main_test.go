@@ -1882,3 +1882,119 @@ func TestInFlightVoiceprintJobSurvivesSwapToNewNodeWithDifferentModelID(t *testi
 		t.Fatalf("voiceprint attempt = (%q, %q), want (vp-a, done)", attemptModel, attemptStage)
 	}
 }
+
+func TestBuildServiceVoiceprintConfigUsesAtomicStatusFuncSnapshot(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	var model atomic.Value
+	model.Store("model-a")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","voiceprint_model_id":"` + model.Load().(string) + `","voiceprint_dim":256}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
+		URL:        srv.URL,
+		Configured: true,
+		HTTPClient: srv.Client(),
+		Logger:     slog.New(slog.DiscardHandler),
+	})
+
+	// Resolve BEFORE initial probe so vpResolved.modelID is empty and relies on StatusFunc.
+	cfg := config.Config{
+		DataDir:           dataDir,
+		ASRProvider:       "local_infer",
+		LocalInferURL:     srv.URL,
+		VoiceprintMode:    "auto",
+		VoiceprintTimeout: 5 * time.Second,
+	}
+	vpResolved, err := resolveVoiceprint(ctx, cfg, config.ResolvedONNX{}, mon)
+	if err != nil {
+		t.Fatalf("resolveVoiceprint: %v", err)
+	}
+	svcCfg := buildServiceVoiceprintConfig(cfg, vpResolved, voiceprint.DefaultMatchThresholds(), mon)
+	if svcCfg.StatusFunc == nil || svcCfg.EnabledFunc != nil || svcCfg.ModelIDFunc != nil {
+		t.Fatalf("expected buildServiceVoiceprintConfig to wire single StatusFunc (StatusFunc=%v EnabledFunc=%v ModelIDFunc=%v)",
+			svcCfg.StatusFunc != nil, svcCfg.EnabledFunc != nil, svcCfg.ModelIDFunc != nil)
+	}
+
+	if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "model-a" {
+		t.Fatalf("probe model-a = %+v", st)
+	}
+
+	nowStr := "2026-12-27T04:00:00Z"
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+			VALUES ('s-prod-snap', 'Production Snapshot Test', 'meeting', 'manual_import', ?, ?, 10000, 'a-prod-snap', 'done', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, created_at)
+			VALUES ('a-prod-snap', 's-prod-snap', 'primary', 'manual_import', 'mono_mixed', 'sha-prod-snap', 1024, 'archive/a.ogg', '{}', ?, ?, 10000, ?)
+		`, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES ('s-prod-snap', 'a-prod-snap', 0, 'spk_0', 'mixed', 0, 5000, '测试生产声纹快照一致性。', 1.0, ?)
+		`, nowStr); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO voiceprint_attempts (session_id, model_id, stage, attempted_at)
+			VALUES ('s-prod-snap', 'model-a', 'done', ?)
+		`, nowStr)
+		return err
+	}); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	appSvc, err := service.New(store, nil, service.WithVoiceprint(svcCfg))
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	outA, err := appSvc.TriggerVoiceprintBackfill(ctx, false)
+	if err != nil {
+		t.Fatalf("backfill while model-a active: %v", err)
+	}
+	if outA.ModelID != "model-a" || outA.EnqueuedCount != 0 {
+		t.Fatalf("backfill(model-a) = %+v, want ModelID=model-a EnqueuedCount=0", outA)
+	}
+
+	// Disable voiceprint via UpdateVoiceprint, then probe model-b on the same URL.
+	disabledCfg := cfg
+	disabledCfg.VoiceprintMode = "disabled"
+	disabledVP, err := resolveVoiceprint(ctx, disabledCfg, config.ResolvedONNX{}, mon)
+	if err != nil {
+		t.Fatalf("resolveVoiceprint disabled: %v", err)
+	}
+	appSvc.UpdateVoiceprint(buildServiceVoiceprintConfig(disabledCfg, disabledVP, voiceprint.DefaultMatchThresholds(), mon))
+
+	model.Store("model-b")
+	if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "model-b" {
+		t.Fatalf("probe model-b = %+v", st)
+	}
+
+	if outB, err := appSvc.TriggerVoiceprintBackfill(ctx, false); !errors.Is(err, service.ErrConflict) {
+		t.Fatalf("backfill after disable + model-b = (%+v, %v), want ErrConflict", outB, err)
+	}
+	var jobCnt int
+	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE job_type = 'voiceprint'`).Scan(&jobCnt)
+	if jobCnt != 0 {
+		t.Fatalf("expected 0 voiceprint jobs enqueued, got %d", jobCnt)
+	}
+}
