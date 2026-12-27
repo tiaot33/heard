@@ -544,20 +544,21 @@ func TestMigrateLegacyWeSpeakerModelIDOnUpgrade(t *testing.T) {
 				 VALUES ('emb-revoked-stale', 'spk-alice', 's-revoked', 'spk_1', 'offline_bean', 'cnceleb_resnet34_LM', 256, ?, 10000, 0.90, 1, 0, 10000, ?)`,
 				[]any{vec256A, t0},
 			},
-			// Case 6: Non-256-dim embedding under legacy ID -> must NOT be migrated into 256-dim canonical space.
+			// Case 6: Non-256-dim embedding under legacy ID -> neither embedding nor its session metadata is migrated.
 			{
 				`INSERT INTO speaker_embeddings (id, speaker_id, session_id, speaker_label, source_type, model_id, dim, vector_blob, speech_ms, quality_score, verified, sample_start_ms, sample_end_ms, created_at)
 				 VALUES ('emb-other-dim', 'spk-alice', 's-otherdim', 'spk_0', 'offline_bean', 'cnceleb_resnet34_LM', 192, ?, 10000, 0.90, 1, 0, 10000, ?)`,
 				[]any{vec192, t0},
 			},
-			// Case 7: Legacy voiceprint_attempts rows (including conflict with newer canonical attempt).
+			// Case 7: Legacy voiceprint_attempts rows (including conflict with newer canonical attempt + non-256-dim session guard).
 			{
 				`INSERT INTO voiceprint_attempts (session_id, model_id, stage, attempted_at)
 				 VALUES
 				   ('s-cli', 'cnceleb_resnet34_LM', 'done', ?),
 				   ('s-conflict', 'cnceleb_resnet34_LM', 'done_old', ?),
-				   ('s-conflict', 'wespeaker-cnceleb-resnet34-lm-v1', 'done_new', ?)`,
-				[]any{t1, t0, t2},
+				   ('s-conflict', 'wespeaker-cnceleb-resnet34-lm-v1', 'done_new', ?),
+				   ('s-otherdim', 'cnceleb_resnet34_LM', 'done_otherdim', ?)`,
+				[]any{t1, t0, t2, t1},
 			},
 		}
 		for _, st := range stmts {
@@ -630,15 +631,16 @@ func TestMigrateLegacyWeSpeakerModelIDOnUpgrade(t *testing.T) {
 			t.Fatalf("pass %d revocations canon=%d legacy=%d, want 2 / 0", pass, revCanonCount, revLegacyCount)
 		}
 
-		// Verify voiceprint_attempts migrated cleanly, preserving the newer canonical conflict row.
-		var cliStage, confStage string
+		// Verify voiceprint_attempts migrated cleanly, preserving newer canonical conflict row and non-256-dim session attempt.
+		var cliStage, confStage, otherDimStage string
 		var attemptLegacyCount int
 		_ = upgraded.Reader().QueryRowContext(ctx, `SELECT stage FROM voiceprint_attempts WHERE session_id = 's-cli' AND model_id = ?`, canonicalWeSpeakerModelID).Scan(&cliStage)
 		_ = upgraded.Reader().QueryRowContext(ctx, `SELECT stage FROM voiceprint_attempts WHERE session_id = 's-conflict' AND model_id = ?`, canonicalWeSpeakerModelID).Scan(&confStage)
+		_ = upgraded.Reader().QueryRowContext(ctx, `SELECT stage FROM voiceprint_attempts WHERE session_id = 's-otherdim' AND model_id = ?`, legacyWeSpeakerModelIDFilename).Scan(&otherDimStage)
 		_ = upgraded.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM voiceprint_attempts WHERE model_id IN (?, ?)`, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper).Scan(&attemptLegacyCount)
-		if cliStage != "done" || confStage != "done_new" || attemptLegacyCount != 0 {
+		if cliStage != "done" || confStage != "done_new" || otherDimStage != "done_otherdim" || attemptLegacyCount != 1 {
 			_ = upgraded.Close()
-			t.Fatalf("pass %d attempts cli=%q conf=%q legacy=%d, want done / done_new / 0", pass, cliStage, confStage, attemptLegacyCount)
+			t.Fatalf("pass %d attempts cli=%q conf=%q otherDim=%q legacy=%d, want done / done_new / done_otherdim / 1", pass, cliStage, confStage, otherDimStage, attemptLegacyCount)
 		}
 
 		if err := upgraded.Close(); err != nil {

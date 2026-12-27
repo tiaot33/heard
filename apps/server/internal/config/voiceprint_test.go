@@ -95,6 +95,14 @@ func TestVoiceprintAutoDetectionAndONNXConsolidation(t *testing.T) {
 	if gotID := DeriveVoiceprintModelID("", "", spkPath); gotID != DefaultVoiceprintModelID {
 		t.Fatalf("DeriveVoiceprintModelID(default WeSpeaker) = %q, want %q", gotID, DefaultVoiceprintModelID)
 	}
+	for _, legacyExplicit := range []string{"cnceleb_resnet34_LM", "wespeaker-cnceleb-resnet34-lm"} {
+		if gotID := DeriveVoiceprintModelID(legacyExplicit, "", spkPath); gotID != DefaultVoiceprintModelID {
+			t.Fatalf("DeriveVoiceprintModelID(legacy explicit %q) = %q, want %q", legacyExplicit, gotID, DefaultVoiceprintModelID)
+		}
+	}
+	if gotID := DeriveVoiceprintModelID("my-custom-vp-v1", "", spkPath); gotID != "my-custom-vp-v1" {
+		t.Fatalf("DeriveVoiceprintModelID(custom explicit) = %q, want my-custom-vp-v1", gotID)
+	}
 	if gotID := DeriveVoiceprintModelID("", "", filepath.Join(modelsDir, "custom_speaker.onnx")); gotID != "custom_speaker" {
 		t.Fatalf("DeriveVoiceprintModelID(custom) = %q, want custom_speaker", gotID)
 	}

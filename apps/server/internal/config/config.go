@@ -728,8 +728,18 @@ func (c Config) EffectiveVoiceprintMode(onnx ResolvedONNX) string {
 	}
 }
 
+func NormalizeVoiceprintModelID(raw string) string {
+	id := strings.TrimSpace(raw)
+	switch id {
+	case "cnceleb_resnet34_LM", "wespeaker-cnceleb-resnet34-lm":
+		return DefaultVoiceprintModelID
+	default:
+		return id
+	}
+}
+
 func DeriveVoiceprintModelID(explicitModelID, remoteModelID, speakerModelPath string) string {
-	if id := strings.TrimSpace(explicitModelID); id != "" {
+	if id := NormalizeVoiceprintModelID(explicitModelID); id != "" {
 		return id
 	}
 	if id := strings.TrimSpace(remoteModelID); id != "" {

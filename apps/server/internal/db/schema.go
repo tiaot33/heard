@@ -984,24 +984,40 @@ const (
 // keep matching seamlessly after upgrade.
 func migrateLegacyWeSpeakerModelID(ctx context.Context, conn *sql.Conn) error {
 	// 1. Merge legacy revocations into the canonical model_id first so revoked samples
-	//    cannot be revived when normalizing embeddings below.
+	//    cannot be revived when normalizing embeddings below. Skip rows explicitly paired
+	//    with a non-256-dim embedding for the same (session_id, speaker_label, model_id).
 	if _, err := conn.ExecContext(ctx, `
 		INSERT INTO voiceprint_revocations (session_id, speaker_label, model_id, created_at)
-		SELECT session_id, speaker_label, ?, MAX(created_at)
-		FROM voiceprint_revocations
-		WHERE model_id IN (?, ?)
-		GROUP BY session_id, speaker_label
+		SELECT r.session_id, r.speaker_label, ?, MAX(r.created_at)
+		FROM voiceprint_revocations r
+		WHERE r.model_id IN (?, ?)
+		  AND NOT EXISTS (
+			SELECT 1 FROM speaker_embeddings e
+			WHERE e.session_id = r.session_id
+			  AND e.speaker_label = r.speaker_label
+			  AND e.model_id = r.model_id
+			  AND e.dim != ?
+		  )
+		GROUP BY r.session_id, r.speaker_label
 		ON CONFLICT (session_id, speaker_label, model_id) DO UPDATE SET
 			created_at = CASE
 				WHEN excluded.created_at > voiceprint_revocations.created_at THEN excluded.created_at
 				ELSE voiceprint_revocations.created_at
 			END
-	`, canonicalWeSpeakerModelID, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper); err != nil {
+	`, canonicalWeSpeakerModelID, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper, canonicalWeSpeakerDim); err != nil {
 		return fmt.Errorf("migrate legacy WeSpeaker voiceprint_revocations: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `
-		DELETE FROM voiceprint_revocations WHERE model_id IN (?, ?)
-	`, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper); err != nil {
+		DELETE FROM voiceprint_revocations
+		WHERE model_id IN (?, ?)
+		  AND NOT EXISTS (
+			SELECT 1 FROM speaker_embeddings e
+			WHERE e.session_id = voiceprint_revocations.session_id
+			  AND e.speaker_label = voiceprint_revocations.speaker_label
+			  AND e.model_id = voiceprint_revocations.model_id
+			  AND e.dim != ?
+		  )
+	`, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper, canonicalWeSpeakerDim); err != nil {
 		return fmt.Errorf("delete migrated legacy WeSpeaker voiceprint_revocations: %w", err)
 	}
 
@@ -1107,15 +1123,22 @@ func migrateLegacyWeSpeakerModelID(ctx context.Context, conn *sql.Conn) error {
 		}
 	}
 
-	// 4. Merge legacy voiceprint_attempts keeping the latest attempted_at + stage per session.
+	// 4. Merge legacy voiceprint_attempts keeping the latest attempted_at + stage per session,
+	//    skipping sessions that carry non-256-dim embeddings under the legacy model_id.
 	if _, err := conn.ExecContext(ctx, `
 		INSERT INTO voiceprint_attempts (session_id, model_id, stage, attempted_at)
 		SELECT session_id, ?, stage, attempted_at
 		FROM (
-			SELECT session_id, stage, attempted_at,
-			       ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY attempted_at DESC, model_id ASC) AS rn
-			FROM voiceprint_attempts
-			WHERE model_id IN (?, ?)
+			SELECT a.session_id, a.stage, a.attempted_at,
+			       ROW_NUMBER() OVER (PARTITION BY a.session_id ORDER BY a.attempted_at DESC, a.model_id ASC) AS rn
+			FROM voiceprint_attempts a
+			WHERE a.model_id IN (?, ?)
+			  AND NOT EXISTS (
+				SELECT 1 FROM speaker_embeddings e
+				WHERE e.session_id = a.session_id
+				  AND e.model_id = a.model_id
+				  AND e.dim != ?
+			  )
 		)
 		WHERE rn = 1
 		ON CONFLICT (session_id, model_id) DO UPDATE SET
@@ -1127,12 +1150,19 @@ func migrateLegacyWeSpeakerModelID(ctx context.Context, conn *sql.Conn) error {
 				WHEN excluded.attempted_at > voiceprint_attempts.attempted_at THEN excluded.attempted_at
 				ELSE voiceprint_attempts.attempted_at
 			END
-	`, canonicalWeSpeakerModelID, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper); err != nil {
+	`, canonicalWeSpeakerModelID, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper, canonicalWeSpeakerDim); err != nil {
 		return fmt.Errorf("migrate legacy WeSpeaker voiceprint_attempts: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `
-		DELETE FROM voiceprint_attempts WHERE model_id IN (?, ?)
-	`, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper); err != nil {
+		DELETE FROM voiceprint_attempts
+		WHERE model_id IN (?, ?)
+		  AND NOT EXISTS (
+			SELECT 1 FROM speaker_embeddings e
+			WHERE e.session_id = voiceprint_attempts.session_id
+			  AND e.model_id = voiceprint_attempts.model_id
+			  AND e.dim != ?
+		  )
+	`, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper, canonicalWeSpeakerDim); err != nil {
 		return fmt.Errorf("delete migrated legacy WeSpeaker voiceprint_attempts: %w", err)
 	}
 
