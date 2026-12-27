@@ -75,7 +75,7 @@ func (h *Handler) handlePutUsageBudget(w http.ResponseWriter, r *http.Request) {
 		h.writeServiceError(w, "update usage budget", err)
 		return
 	}
-	if !st.Tripped && h.jobsWakeFn != nil {
+	if (!st.Tripped || st.WokenJobs > 0) && h.jobsWakeFn != nil {
 		h.jobsWakeFn()
 	}
 	writeJSON(w, http.StatusOK, st)

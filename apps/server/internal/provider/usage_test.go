@@ -266,3 +266,105 @@ func TestClassifyUsageError(t *testing.T) {
 		t.Fatalf("deadline err: got %q/%q", st, code)
 	}
 }
+
+func TestOpenAICompatEmbeddingPreservesPartialBatchUsageOnLaterFailure(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"model": "text-embedding-3-small",
+				"data": [{"index":0,"embedding":[0.1,0.2]},{"index":1,"embedding":[0.3,0.4]}],
+				"usage": {"prompt_tokens": 42000, "total_tokens": 42000}
+			}`))
+			return
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+	}))
+	defer srv.Close()
+
+	emb, err := NewOpenAICompatEmbedding(OpenAICompatEmbeddingConfig{
+		BaseURL:   srv.URL,
+		APIKey:    "test-key",
+		Model:     "text-embedding-3-small",
+		BatchSize: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatEmbedding: %v", err)
+	}
+
+	res, err := emb.Embed(t.Context(), []string{"a", "b", "c"})
+	if err == nil {
+		t.Fatal("expected error from batch 2 429")
+	}
+	if res.Usage.Provider != "openai_compat" || res.Usage.Model != "text-embedding-3-small" {
+		t.Fatalf("expected provider/model preserved on partial failure, got %+v", res.Usage)
+	}
+	if res.Usage.InputTokens != 42000 {
+		t.Fatalf("expected batch 1 input_tokens=42000 preserved, got %d", res.Usage.InputTokens)
+	}
+}
+
+func TestOpenAICompatLLMPreservesUsageOnBusinessValidationFailure(t *testing.T) {
+	t.Run("summarize_missing_summary", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"model": "gemini-2.5-flash",
+				"choices": [{"message": {"content": "{\"title_suggestion\":\"标题\",\"summary\":\"\"}"}}],
+				"usage": {"prompt_tokens": 500, "completion_tokens": 100, "total_tokens": 600}
+			}`))
+		}))
+		defer srv.Close()
+
+		llm, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+			BaseURL: srv.URL,
+			APIKey:  "test-key",
+			Model:   "gemini-2.5-flash",
+		})
+		if err != nil {
+			t.Fatalf("NewOpenAICompatLLM: %v", err)
+		}
+		res, err := llm.Summarize(t.Context(), SummarizeRequest{
+			Lines: []TranscriptLine{{Speaker: "[我]", StartMs: 0, EndMs: 1000, Text: "测试内容"}},
+		})
+		if err == nil {
+			t.Fatal("expected missing summary validation error")
+		}
+		if res.Usage.InputTokens != 500 || res.Usage.OutputTokens != 100 || res.Usage.Model != "gemini-2.5-flash" {
+			t.Fatalf("expected usage preserved on validation failure, got %+v", res.Usage)
+		}
+	})
+
+	t.Run("correct_invalid_edits_schema", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"model": "gpt-4o-mini",
+				"choices": [{"message": {"content": "{\"wrong_field\":true}"}}],
+				"usage": {"prompt_tokens": 800, "completion_tokens": 60, "total_tokens": 860}
+			}`))
+		}))
+		defer srv.Close()
+
+		llm, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+			BaseURL: srv.URL,
+			APIKey:  "test-key",
+			Model:   "gpt-4o-mini",
+		})
+		if err != nil {
+			t.Fatalf("NewOpenAICompatLLM: %v", err)
+		}
+		res, err := llm.CorrectTranscript(t.Context(), CorrectTranscriptRequest{
+			Window: []CorrectionLine{{Seq: 1, Speaker: "[我]", Text: "测试文本"}},
+		})
+		if err == nil {
+			t.Fatal("expected invalid edits schema error")
+		}
+		if res.Usage.InputTokens != 800 || res.Usage.OutputTokens != 60 || res.Usage.Model != "gpt-4o-mini" {
+			t.Fatalf("expected usage preserved on correction schema error, got %+v", res.Usage)
+		}
+	})
+}

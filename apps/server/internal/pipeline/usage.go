@@ -107,12 +107,13 @@ func (w *Worker) recordUsage(ctx context.Context, ev db.UsageEvent) {
 	w.usageRecorder.RecordUsageEvent(ctx, ev)
 }
 
+// callASR executes one ASR provider request and records its usage event.
+// Soft daily budget admission is enforced once at the ASR phase entry in
+// runPipeline so an already-admitted multi-window or dual-track recording
+// completes without discarding paid completed windows mid-flight.
 func (w *Worker) callASR(ctx context.Context, rt *workerRuntime, req provider.ASRRequest, fallbackDurMs int64) ([]provider.ASRSegment, error) {
 	idProv, idModel := providerIdentity(rt.asr)
 	provName := cmp.Or(idProv, rt.asrProviderName, "unknown")
-	if err := w.checkBudget(ctx, db.UsageStageASR, provName); err != nil {
-		return nil, err
-	}
 
 	start := time.Now()
 	res, err := provider.TranscribeWithUsage(ctx, rt.asr, req)
@@ -152,6 +153,10 @@ func (w *Worker) callASR(ctx context.Context, rt *workerRuntime, req provider.AS
 	return res.Segments, err
 }
 
+// callCorrect executes one correction window call and records its usage event.
+// Soft daily budget admission is enforced once at asset correction entry in
+// correctAssetTranscriptWithMode so multi-window correction never discards
+// earlier paid windows mid-flight.
 func (w *Worker) callCorrect(ctx context.Context, rt *workerRuntime, req provider.CorrectTranscriptRequest, audioDurMs int64) (provider.CorrectTranscriptResult, error) {
 	stage := db.UsageStageTextCorrect
 	if len(req.AudioData) > 0 {
@@ -161,9 +166,6 @@ func (w *Worker) callCorrect(ctx context.Context, rt *workerRuntime, req provide
 	}
 	idProv, idModel := providerIdentity(rt.corrector)
 	provName := cmp.Or(idProv, "openai_compat")
-	if err := w.checkBudget(ctx, stage, provName); err != nil {
-		return provider.CorrectTranscriptResult{}, err
-	}
 
 	start := time.Now()
 	res, err := rt.corrector.CorrectTranscript(ctx, req)

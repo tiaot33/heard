@@ -201,4 +201,43 @@ func TestOpsUsageAndBudgetEndpoints(t *testing.T) {
 	if _, err := time.Parse(time.RFC3339, resumed.ResumesAt); err != nil {
 		t.Fatalf("expected valid RFC3339 resumes_at, got %q: %v", resumed.ResumesAt, err)
 	}
+
+	// Verify raising daily_cost_limit_usd while daily_cloud_asr_minutes stays tripped still wakes deferred jobs.
+	nowStr := db.FormatTimestamp(time.Now().UTC())
+	futureLease := db.FormatTimestamp(time.Now().UTC().Add(12 * time.Hour))
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-wake', 'wake', 'manual_import', ?, ?, 60000, 'done', ?, ?);
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+		VALUES ('a-wake', 's-wake', 'primary', 'manual_import', 'mono_mixed', ?, ?, 60000, 'sha-wake', 100, 'archive/wake.ogg', '{}', ?);
+		INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, defer_count, lease_until, last_error, created_at, updated_at)
+		VALUES ('j-wake', 's-wake', 'a-wake', 'rerun_summarize', 'queued', 'queued', 0, 3, 1, ?, 'daily_cost_limit', ?, ?);
+	`, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, futureLease, nowStr, nowStr); err != nil {
+		t.Fatalf("seed deferred job: %v", err)
+	}
+	// First clear override so both limits are active & tripped (cost > 0.05, ASR 60m > 30m).
+	rec = doReq(http.MethodPut, "/api/v1/ops/usage/budget", service.UpdateUsageBudgetRequest{
+		DailyCostLimitUSD:    0.05,
+		DailyCloudASRMinutes: 30,
+		ClearOverride:        true,
+	}, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT budget clear override: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Now raise cost cap to $5.00 while ASR cap stays at 30m (still tripped by ASR).
+	prevWakes = wakes.Load()
+	rec = doReq(http.MethodPut, "/api/v1/ops/usage/budget", service.UpdateUsageBudgetRequest{
+		DailyCostLimitUSD:    5.00,
+		DailyCloudASRMinutes: 30,
+	}, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT budget relax cost: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var relaxed service.UsageBudgetStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &relaxed); err != nil {
+		t.Fatalf("unmarshal relaxed: %v", err)
+	}
+	if !relaxed.Tripped || relaxed.WokenJobs != 1 || wakes.Load() != prevWakes+1 {
+		t.Fatalf("expected partial relaxation to wake deferred job and trigger jobsWakeFn, got status=%+v wakes=%d", relaxed, wakes.Load())
+	}
 }

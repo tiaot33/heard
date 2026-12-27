@@ -330,16 +330,16 @@ func (c *OpenAICompatLLM) Summarize(ctx context.Context, req SummarizeRequest) (
 	}
 	rawJSON, usage, err := c.chatCompletionJSON(ctx, summarizeSystemPrompt, userMsg, 0.2)
 	if err != nil {
-		return SummarizeResult{}, err
+		return SummarizeResult{Usage: usage}, err
 	}
 
 	var result SummarizeResult
 	if err := json.Unmarshal([]byte(rawJSON), &result); err != nil {
-		return SummarizeResult{}, fmt.Errorf("decode LLM summary JSON: %w", err)
+		return SummarizeResult{Usage: usage}, fmt.Errorf("decode LLM summary JSON: %w", err)
 	}
 	sanitized := sanitizeSummarizeResult(result)
 	if sanitized.Summary == "" {
-		return SummarizeResult{}, errors.New("LLM response missing non-empty summary")
+		return SummarizeResult{Usage: usage}, errors.New("LLM response missing non-empty summary")
 	}
 	sanitized.Usage = usage
 	return sanitized, nil
@@ -379,23 +379,23 @@ func (c *OpenAICompatLLM) CorrectTranscript(ctx context.Context, req CorrectTran
 
 	rawJSON, usage, err := c.chatCompletionJSON(ctx, sysPrompt, userMsg, 0)
 	if err != nil {
-		return CorrectTranscriptResult{}, err
+		return CorrectTranscriptResult{Usage: usage}, err
 	}
 
 	var envelope struct {
 		Edits jsontext.Value `json:"edits"`
 	}
 	if err := json.Unmarshal([]byte(rawJSON), &envelope); err != nil {
-		return CorrectTranscriptResult{}, fmt.Errorf("decode LLM correction JSON: %w", err)
+		return CorrectTranscriptResult{Usage: usage}, fmt.Errorf("decode LLM correction JSON: %w", err)
 	}
 	trimmedEdits := bytes.TrimSpace(envelope.Edits)
 	if len(trimmedEdits) == 0 || trimmedEdits[0] != '[' {
-		return CorrectTranscriptResult{}, errors.New("LLM correction JSON must contain an edits array")
+		return CorrectTranscriptResult{Usage: usage}, errors.New("LLM correction JSON must contain an edits array")
 	}
 
 	var rawEdits []jsontext.Value
 	if err := json.Unmarshal(trimmedEdits, &rawEdits); err != nil {
-		return CorrectTranscriptResult{}, fmt.Errorf("decode LLM correction edits: %w", err)
+		return CorrectTranscriptResult{Usage: usage}, fmt.Errorf("decode LLM correction edits: %w", err)
 	}
 	edits := make([]CorrectionEdit, 0, len(rawEdits))
 	for _, item := range rawEdits {
@@ -405,7 +405,7 @@ func (c *OpenAICompatLLM) CorrectTranscript(ctx context.Context, req CorrectTran
 			To   *string `json:"to"`
 		}
 		if err := json.Unmarshal(item, &parsed); err != nil {
-			return CorrectTranscriptResult{}, fmt.Errorf("decode LLM correction edit item: %w", err)
+			return CorrectTranscriptResult{Usage: usage}, fmt.Errorf("decode LLM correction edit item: %w", err)
 		}
 		if parsed.Seq == nil || *parsed.Seq < 0 || parsed.From == nil || parsed.To == nil {
 			continue
@@ -520,22 +520,26 @@ func (c *OpenAICompatLLM) chatCompletionJSON(ctx context.Context, systemPrompt s
 	temp, autoTemp := c.resolveTemperature(defaultTemp)
 	rawJSON, usage, apiErr, err := c.doChatCompletionJSON(ctx, systemPrompt, userMsg, temp)
 	if err != nil {
-		return "", UsageMetadata{}, err
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return "", usage, err
 	}
 	if apiErr != nil {
 		if autoTemp && apiErr.StatusCode == http.StatusBadRequest && isUnsupportedTemperatureError(apiErr.Body) {
 			c.omitAutoTemp.Store(true)
 			retryJSON, retryUsage, retryAPIErr, retryErr := c.doChatCompletionJSON(ctx, systemPrompt, userMsg, nil)
 			if retryErr != nil {
-				return "", UsageMetadata{}, retryErr
+				retryUsage.LatencyMs = time.Since(start).Milliseconds()
+				return "", retryUsage, retryErr
 			}
 			if retryAPIErr != nil {
-				return "", UsageMetadata{}, retryAPIErr
+				retryUsage.LatencyMs = time.Since(start).Milliseconds()
+				return "", retryUsage, retryAPIErr
 			}
 			retryUsage.LatencyMs = time.Since(start).Milliseconds()
 			return retryJSON, retryUsage, nil
 		}
-		return "", UsageMetadata{}, apiErr
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return "", usage, apiErr
 	}
 	usage.LatencyMs = time.Since(start).Milliseconds()
 	return rawJSON, usage, nil
@@ -600,20 +604,20 @@ func (c *OpenAICompatLLM) doChatCompletionJSON(ctx context.Context, systemPrompt
 	if hasNonNullJSONValue(parsed.Error) {
 		return "", UsageMetadata{}, nil, fmt.Errorf("openai_compat LLM response error: %s", string(bytes.TrimSpace(parsed.Error)))
 	}
+	usage := extractOpenAIUsage(parsed.Usage)
+	usage.Provider = "openai_compat"
+	usage.Model = cmp.Or(strings.TrimSpace(parsed.Model), c.model)
 	if len(parsed.Choices) == 0 {
-		return "", UsageMetadata{}, nil, errors.New("LLM response contained no choices")
+		return "", usage, nil, errors.New("LLM response contained no choices")
 	}
 
 	rawJSON := stripCodeFences(parsed.Choices[0].Message.Content)
 	if rawJSON == "" {
-		return "", UsageMetadata{}, nil, errors.New("LLM response content is empty")
+		return "", usage, nil, errors.New("LLM response content is empty")
 	}
 	if !isJSONObject([]byte(rawJSON)) {
-		return "", UsageMetadata{}, nil, errors.New("LLM response content must be a JSON object")
+		return "", usage, nil, errors.New("LLM response content must be a JSON object")
 	}
-	usage := extractOpenAIUsage(parsed.Usage)
-	usage.Provider = "openai_compat"
-	usage.Model = cmp.Or(strings.TrimSpace(parsed.Model), c.model)
 	return rawJSON, usage, nil, nil
 }
 

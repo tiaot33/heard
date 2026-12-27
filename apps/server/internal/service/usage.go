@@ -203,12 +203,12 @@ func MatchPricingRule(rules []db.ModelPricingRule, providerName, modelName strin
 }
 
 // EstimateUsageEventCostUSD calculates the point-in-time USD cost snapshot for a
-// usage event using the provided pricing settings. Failed calls and local_infer
-// always estimate to $0.
+// usage event using the provided pricing settings. Local inference always
+// estimates to $0. Non-ok events still account for any real upstream tokens
+// already consumed (e.g. partial multi-batch embeddings or HTTP 200 responses
+// rejected by JSON schema validation), while duration-billed audio is only
+// charged on status="ok" so rejected 429/5xx ASR attempts remain $0.
 func EstimateUsageEventCostUSD(settings db.UsagePricingSettings, ev db.UsageEvent) float64 {
-	if db.NormalizeUsageStatus(ev.Status) != db.UsageStatusOK {
-		return 0
-	}
 	if strings.EqualFold(strings.TrimSpace(ev.Provider), "local_infer") {
 		return 0
 	}
@@ -217,22 +217,15 @@ func EstimateUsageEventCostUSD(settings db.UsagePricingSettings, ev db.UsageEven
 		return 0
 	}
 
+	isOK := db.NormalizeUsageStatus(ev.Status) == db.UsageStatusOK
 	hasTokenUsage := ev.InputTokens > 0 || ev.AudioInputTokens > 0 || ev.OutputTokens > 0 || ev.ReasoningTokens > 0
 	hasTokenPricing := rule.InputPer1MUSD > 0 || rule.AudioInputPer1MUSD > 0 || rule.OutputPer1MUSD > 0 || rule.CachedInputPer1MUSD > 0
 
 	var cost float64
-	if strings.EqualFold(ev.Stage, db.UsageStageASR) {
-		if hasTokenUsage && hasTokenPricing {
-			cost = computeTokenCostUSD(rule, ev)
-		} else if rule.AudioPerHourUSD > 0 && ev.AudioDurationMs > 0 {
-			cost = (float64(ev.AudioDurationMs) / 3_600_000.0) * rule.AudioPerHourUSD
-		}
-	} else {
-		if hasTokenUsage && hasTokenPricing {
-			cost = computeTokenCostUSD(rule, ev)
-		} else if rule.AudioPerHourUSD > 0 && ev.AudioDurationMs > 0 {
-			cost = (float64(ev.AudioDurationMs) / 3_600_000.0) * rule.AudioPerHourUSD
-		}
+	if hasTokenUsage && hasTokenPricing {
+		cost = computeTokenCostUSD(rule, ev)
+	} else if isOK && rule.AudioPerHourUSD > 0 && ev.AudioDurationMs > 0 {
+		cost = (float64(ev.AudioDurationMs) / 3_600_000.0) * rule.AudioPerHourUSD
 	}
 	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
 		return 0
@@ -320,7 +313,7 @@ func (s *Service) RecordUsageEvent(ctx context.Context, ev db.UsageEvent) {
 		ev.CreatedAt = db.FormatTimestamp(s.now())
 	}
 	ev.Status = db.NormalizeUsageStatus(ev.Status)
-	if ev.Status == db.UsageStatusOK && ev.EstimatedCostUSD <= 0 {
+	if ev.EstimatedCostUSD <= 0 {
 		pricing, _, err := s.effectiveUsagePricing(writeCtx)
 		if err != nil {
 			pricing = DefaultUsagePricingSettings()
@@ -635,7 +628,12 @@ func (s *Service) UpdateUsageBudget(ctx context.Context, req UpdateUsageBudgetRe
 	if err != nil {
 		return UsageBudgetStatus{}, err
 	}
-	if !st.Tripped {
+	// Wake deferred jobs whenever the overall breaker is clear OR either cap was
+	// relaxed (raised or disabled): e.g. raising daily_cost_limit_usd while
+	// daily_cloud_asr_minutes stays tripped must still wake deferred summarize/embed jobs.
+	costRelaxed := existing.DailyCostLimitUSD > 0 && (next.DailyCostLimitUSD == 0 || next.DailyCostLimitUSD > existing.DailyCostLimitUSD)
+	asrRelaxed := existing.DailyCloudASRMinutes > 0 && (next.DailyCloudASRMinutes == 0 || next.DailyCloudASRMinutes > existing.DailyCloudASRMinutes)
+	if !st.Tripped || costRelaxed || asrRelaxed {
 		if woken, wakeErr := s.store.WakeDeferredJobs(ctx, now); wakeErr == nil {
 			st.WokenJobs = woken
 		}

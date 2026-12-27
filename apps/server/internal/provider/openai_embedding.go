@@ -99,37 +99,50 @@ func (c *OpenAICompatEmbedding) Embed(ctx context.Context, texts []string) (Embe
 		totalUsage UsageMetadata
 	)
 
+	finalizeUsage := func() UsageMetadata {
+		u := totalUsage
+		u.Provider = "openai_compat"
+		u.Model = cmp.Or(actualName, c.model)
+		u.LatencyMs = time.Since(start).Milliseconds()
+		return u
+	}
+
 	for startIdx := 0; startIdx < len(texts); startIdx += c.batchSize {
 		end := min(len(texts), startIdx+c.batchSize)
 		batch := texts[startIdx:end]
 
 		batchModel, batchVecs, batchUsage, err := c.embedBatch(ctx, batch)
-		if err != nil {
-			return EmbeddingResult{}, err
-		}
 		totalUsage.InputTokens += batchUsage.InputTokens
 		totalUsage.CachedTokens += batchUsage.CachedTokens
 		totalUsage.OutputTokens += batchUsage.OutputTokens
 		totalUsage.ReasoningTokens += batchUsage.ReasoningTokens
-		if batchModel != "" {
-			if actualName == "" {
-				actualName = batchModel
-			} else if batchModel != actualName {
-				return EmbeddingResult{}, fmt.Errorf("inconsistent embedding model across batches: got %q, want %q", batchModel, actualName)
-			}
+		if batchModel != "" && actualName == "" {
+			actualName = batchModel
+		}
+		if err != nil {
+			return EmbeddingResult{
+				Model: cmp.Or(actualName, c.model),
+				Usage: finalizeUsage(),
+			}, err
+		}
+		if batchModel != "" && batchModel != actualName {
+			return EmbeddingResult{
+				Model: cmp.Or(actualName, c.model),
+				Usage: finalizeUsage(),
+			}, fmt.Errorf("inconsistent embedding model across batches: got %q, want %q", batchModel, actualName)
 		}
 		for i, vec := range batchVecs {
 			if len(vec) == 0 {
-				return EmbeddingResult{}, fmt.Errorf("embedding vector at index %d is empty", startIdx+i)
+				return EmbeddingResult{Model: cmp.Or(actualName, c.model), Usage: finalizeUsage()}, fmt.Errorf("embedding vector at index %d is empty", startIdx+i)
 			}
 			if dim == 0 {
 				dim = len(vec)
 			} else if len(vec) != dim {
-				return EmbeddingResult{}, fmt.Errorf("inconsistent embedding dimension at index %d: got %d, want %d", startIdx+i, len(vec), dim)
+				return EmbeddingResult{Model: cmp.Or(actualName, c.model), Usage: finalizeUsage()}, fmt.Errorf("inconsistent embedding dimension at index %d: got %d, want %d", startIdx+i, len(vec), dim)
 			}
 			for j, v := range vec {
 				if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-					return EmbeddingResult{}, fmt.Errorf("non-finite embedding value at index %d[%d]", startIdx+i, j)
+					return EmbeddingResult{Model: cmp.Or(actualName, c.model), Usage: finalizeUsage()}, fmt.Errorf("non-finite embedding value at index %d[%d]", startIdx+i, j)
 				}
 			}
 			vectors = append(vectors, vec)
@@ -137,15 +150,11 @@ func (c *OpenAICompatEmbedding) Embed(ctx context.Context, texts []string) (Embe
 	}
 
 	resolvedModel := cmp.Or(actualName, c.model)
-	totalUsage.Provider = "openai_compat"
-	totalUsage.Model = resolvedModel
-	totalUsage.LatencyMs = time.Since(start).Milliseconds()
-
 	return EmbeddingResult{
 		Model:   resolvedModel,
 		Dim:     dim,
 		Vectors: vectors,
-		Usage:   totalUsage,
+		Usage:   finalizeUsage(),
 	}, nil
 }
 
@@ -195,13 +204,15 @@ func (c *OpenAICompatEmbedding) embedBatch(ctx context.Context, batch []string) 
 	if hasNonNullJSONValue(parsed.Error) {
 		return "", nil, UsageMetadata{}, fmt.Errorf("openai_compat embedding response error: %s", string(bytes.TrimSpace(parsed.Error)))
 	}
+	batchModel := strings.TrimSpace(parsed.Model)
+	batchUsage := extractOpenAIUsage(parsed.Usage)
 	if len(parsed.Data) != len(batch) {
-		return "", nil, UsageMetadata{}, fmt.Errorf("embedding response count mismatch: got %d, want %d", len(parsed.Data), len(batch))
+		return batchModel, nil, batchUsage, fmt.Errorf("embedding response count mismatch: got %d, want %d", len(parsed.Data), len(batch))
 	}
 
 	for i, item := range parsed.Data {
 		if item.Index == nil {
-			return "", nil, UsageMetadata{}, fmt.Errorf("embedding item at position %d missing required index", i)
+			return batchModel, nil, batchUsage, fmt.Errorf("embedding item at position %d missing required index", i)
 		}
 	}
 
@@ -212,24 +223,24 @@ func (c *OpenAICompatEmbedding) embedBatch(ctx context.Context, batch []string) 
 	vecs := make([][]float32, len(batch))
 	for i, item := range parsed.Data {
 		if *item.Index != i {
-			return "", nil, UsageMetadata{}, fmt.Errorf("invalid embedding index %d at sorted position %d", *item.Index, i)
+			return batchModel, nil, batchUsage, fmt.Errorf("invalid embedding index %d at sorted position %d", *item.Index, i)
 		}
 		if len(item.Embedding) == 0 {
-			return "", nil, UsageMetadata{}, fmt.Errorf("embedding vector at index %d is empty", i)
+			return batchModel, nil, batchUsage, fmt.Errorf("embedding vector at index %d is empty", i)
 		}
 		vec := make([]float32, len(item.Embedding))
 		for j, elem := range item.Embedding {
 			if elem == nil {
-				return "", nil, UsageMetadata{}, fmt.Errorf("null embedding value at index %d[%d]", i, j)
+				return batchModel, nil, batchUsage, fmt.Errorf("null embedding value at index %d[%d]", i, j)
 			}
 			v64 := *elem
 			v32 := float32(v64)
 			if math.IsNaN(v64) || math.IsInf(v64, 0) || math.IsNaN(float64(v32)) || math.IsInf(float64(v32), 0) {
-				return "", nil, UsageMetadata{}, fmt.Errorf("non-finite embedding value at index %d[%d]", i, j)
+				return batchModel, nil, batchUsage, fmt.Errorf("non-finite embedding value at index %d[%d]", i, j)
 			}
 			vec[j] = v32
 		}
 		vecs[i] = vec
 	}
-	return strings.TrimSpace(parsed.Model), vecs, extractOpenAIUsage(parsed.Usage), nil
+	return batchModel, vecs, batchUsage, nil
 }

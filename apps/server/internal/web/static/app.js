@@ -7034,6 +7034,38 @@
     }
   }
 
+  function syncUsageBudgetBadges(budget) {
+    const b = budget || {};
+    for (const node of [$("usage-budget-badge"), $("usage-budget-state-pill")]) {
+      if (!node) continue;
+      if (b.tripped) {
+        node.className = "badge badge-err";
+        node.textContent = "今日已熔断";
+      } else if (b.override_active) {
+        node.className = "badge badge-warn";
+        node.textContent = "今日已手动放行";
+      } else if (b.daily_cost_limit_usd > 0 || b.daily_cloud_asr_minutes > 0) {
+        node.className = "badge badge-ok";
+        node.textContent = "预算护栏运行中";
+      } else {
+        node.className = "badge badge-muted";
+        node.textContent = "未设每日上限";
+      }
+    }
+  }
+
+  function applyUsageBudgetStatusImmediately(st) {
+    if (!st) return;
+    state.usageBudget = st;
+    if (state.usageReport) {
+      state.usageReport.budget = st;
+    }
+    const rate = (state.usageReport && Number(state.usageReport.usd_to_cny)) || 7.2;
+    renderBudgetBanner(st, rate);
+    syncUsageBudgetBadges(st);
+    renderUsageBudgetSection(st, state.usageCurrency, rate, { forceForm: true });
+  }
+
   function renderOpsUsageDashboard({ forceForms = false } = {}) {
     const rep = state.usageReport;
     if (!rep) return;
@@ -7044,26 +7076,7 @@
 
     // Budget top badge & banner
     renderBudgetBanner(budget, rate);
-    const badge = $("usage-budget-badge");
-    const pill = $("usage-budget-state-pill");
-    const updateBudgetBadge = (node) => {
-      if (!node) return;
-      if (budget.tripped) {
-        node.className = "badge badge-err";
-        node.textContent = "今日已熔断";
-      } else if (budget.override_active) {
-        node.className = "badge badge-warn";
-        node.textContent = "今日已手动放行";
-      } else if (budget.daily_cost_limit_usd > 0 || budget.daily_cloud_asr_minutes > 0) {
-        node.className = "badge badge-ok";
-        node.textContent = "预算护栏运行中";
-      } else {
-        node.className = "badge badge-muted";
-        node.textContent = "未设每日上限";
-      }
-    };
-    updateBudgetBadge(badge);
-    updateBudgetBadge(pill);
+    syncUsageBudgetBadges(budget);
 
     // KPI Cards
     const todayEl = $("usage-kpi-today-cost");
@@ -7497,7 +7510,7 @@
         }),
       });
       state.usageBudgetDirty = false;
-      state.usageBudget = st;
+      applyUsageBudgetStatusImmediately(st);
       if (feedback) {
         feedback.textContent = st.woken_jobs > 0 ? `已保存，已唤醒 ${st.woken_jobs} 条队列任务` : "已保存";
       }
@@ -7518,7 +7531,7 @@
     const feedback = $("usage-budget-feedback");
     state.usageSavingBudget = true;
     try {
-      await apiFetch("/api/v1/ops/usage/budget", {
+      const st = await apiFetch("/api/v1/ops/usage/budget", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -7528,6 +7541,7 @@
         }),
       });
       state.usageBudgetDirty = false;
+      applyUsageBudgetStatusImmediately(st);
       if (feedback) feedback.textContent = "已恢复今日预算限制";
       await Promise.all([loadOpsUsage({ forceForms: true }), loadCapabilities()]);
     } catch (err) {
@@ -7547,8 +7561,7 @@
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
-      state.usageBudget = st;
-      renderBudgetBanner(st, state.usageReport && state.usageReport.usd_to_cny);
+      applyUsageBudgetStatusImmediately(st);
       const wakeMsg = st && st.woken_jobs > 0 ? `并已唤醒 ${st.woken_jobs} 条排队任务` : "队列已恢复派发";
       showAlert(`已临时解除今日预算熔断（${wakeMsg}），次日零点将自动恢复限额。`, "success");
       if (feedback) feedback.textContent = "今日已手动放行";

@@ -1407,6 +1407,16 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 	}
 
 	useAudio := rt.shouldUseAudioGroundedCorrection(rerunMode)
+	corrStage := db.UsageStageTextCorrect
+	if useAudio {
+		corrStage = db.UsageStageAudioRefine
+	}
+	idProv, _ := providerIdentity(rt.corrector)
+	// Enforce soft daily budget once at asset correction entry so admitted
+	// multi-window correction finishes and persists without discarding paid windows.
+	if err := w.checkBudget(ctx, corrStage, cmp.Or(idProv, "openai_compat")); err != nil {
+		return db.SessionTranscriptSnapshot{}, false, err
+	}
 	var audioPath string
 	if useAudio {
 		resolvedPath, resolveErr := ResolveArchivedAudioPath(w.dataDir, asset.StoragePath)
