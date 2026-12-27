@@ -1,11 +1,11 @@
 # apps/local-infer（本地 ASR + 场内说话人分离 + 词级时间戳服务）
 
-`heard-local-infer` 是 `heard` 的可选本地重算力推理服务：基于 **Rust 薄守护进程 + 托管官方预编译 [`CrispStrobe/CrispASR`](https://github.com/CrispStrobe/CrispASR) `v0.8.61` 子进程（MIT、C++/`ggml`、零 Python、零 C-ABI FFI）**，部署在自有 Apple Silicon Mac、NVIDIA GPU 主机或内网 Linux / Windows 服务器上。
+`heard-local-infer` 是 `heard` 的可选本地重算力推理服务：基于 **Rust 薄守护进程 + 托管官方预编译 [`CrispStrobe/CrispASR`](https://github.com/CrispStrobe/CrispASR) `v0.8.61` 子进程（MIT、C++/`ggml`、零 Python、零 ONNX、零 C-ABI FFI）**，部署在自有 Apple Silicon Mac、NVIDIA GPU 主机或内网 Linux / Windows 服务器上。
 
 **调用方向**：`heard-local-infer` **被动监听 HTTP 端口**（默认 `127.0.0.1:8090`），由 **`apps/server` 主动发起**标准 OpenAI 兼容转写请求（`POST /v1/audio/transcriptions`），零代码替代云端 ASR 并保证敏感会议音频不出私网。
 
 > **许可证与默认档位说明**：
-> - **默认推荐栈（全栈零 Python，MIT / Apache-2.0）**：`CrispASR v0.8.61`（MIT）+ `VibeVoice-ASR Q4_K_M`（MIT，~4.59 GB，内置长窗说话人分离；可配置 `Q8_0` ~9.01 GB）+ `Qwen3-ForcedAligner-0.6B Q4_K`（Apache-2.0，~504 MB）+ `Silero VAD` ONNX（MIT，~2.2 MB）+ `WeSpeaker` ONNX（256 维声纹提取）。
+> - **默认推荐栈（全栈零 Python、零 ONNX，MIT / Apache-2.0）**：`CrispASR v0.8.61`（MIT）+ `VibeVoice-ASR Q4_K_M`（MIT，~4.59 GB，内置长窗说话人分离；可配置 `Q8_0` ~9.01 GB）+ `Qwen3-ForcedAligner-0.6B Q4_K`（Apache-2.0，~504 MB）。Silero VAD 与 WeSpeaker 跨场声纹统一收口在 `apps/server` 侧完成。
 > - **可选通用后处理分离器许可提示**：若切换到 16 kHz 通用后端并启用 `diarize_method: foxnose`（使用 `wespeaker-resnet34-lm.gguf`，**CC-BY-4.0** 需署名）或 `diarize_method: sortformer`（`Nemotron-3-Diarization`，**OpenMDW-1.1**），请按对应权重协议合规使用；默认 `vibevoice` 的 `diarize_method: native` 无需上述权重。
 
 ---
@@ -15,10 +15,8 @@
 - **负责**：
   1. **原生无碎切转写与场内说话人分离**：默认使用 `--backend vibevoice` 整段长窗转写与内置说话人分离（`--lid-backend off --chunk-seconds 0 --context <热词>`），彻底消除旧 `transcribe.cpp` 0.08s/0.10s 切碎重跑导致的上下文断裂与说话人抖动；将 `"Speaker 0"` / `"A"` 等标签统一归一化为按首次出场编号的 `spk_0 / spk_1 / ...`。
   2. **词级时间戳对齐与无损降级**：对洁净非占位段（自动跳过 `[Hard Speech]`、`[Environmental Sounds]`、`[Music]`、`[Laughter]`、`[Silence]` 等占位段且不篡改原文）按 `<= 110 s` 有界 16 kHz 窗口调用 `crispasr --align-only -am <qwen3-fa.gguf>`，在 `segments[].words[]` 输出单调校验后的 `{word, start, end}`；遇中文快音节 `RC=10` 或解析异常时自动按段重试并无损降级为段级时间轴。
-  3. **前置静音抑制与双门限近场过滤**：通过 Rust 原生 `ort` 加载 `Silero VAD` ONNX（MIT）对外开放流式分块 `POST /v1/audio/vad` 与 `nearfield_filter=true` 双门限近场锚定过滤（严格零静音拼接）。
-  4. **无状态声纹向量提取**：开放 `POST /v1/audio/speaker-embeddings`，通过 Rust `ort` 加载 `WeSpeaker` ONNX（默认 `cnceleb_resnet34_LM.onnx`，256 维）输出 L2 归一化向量。
-  5. **极简生命周期与内存回收**：`vibevoice` 采用 CLI 子进程执行，单次转写结束即 100% 归还 GPU/系统内存（并规避 `CrispASR v0.8.61 --server` 16 kHz→24 kHz 1.5× 升速缺陷）；16 kHz 通用后端采用托管 `crispasr --server` 子进程，空闲满 `idle_unload_sec`（默认 180 秒）直接 `kill` 子进程归还 100% 内存；客户端断连或优雅停机立即终止在途子进程并无条件清理临时文件。
-- **明确不负责**：不主动连 `apps/server`、不碰 SQLite 数据库、不保存音频或逐字稿、不维护跨场声纹底库。
+  3. **极简生命周期与内存回收**：`vibevoice` 采用 CLI 子进程执行，单次转写结束即 100% 归还 GPU/系统内存（并规避 `CrispASR v0.8.61 --server` 16 kHz→24 kHz 1.5× 升速缺陷）；16 kHz 通用后端采用托管 `crispasr --server` 子进程，空闲满 `idle_unload_sec`（默认 180 秒）直接 `kill` 子进程归还 100% 内存；客户端断连或优雅停机立即终止在途子进程并无条件清理临时文件。
+- **明确不负责**：不主动连 `apps/server`、不承载 Silero VAD / 声纹提取 / 近场过滤、不碰 SQLite 数据库、不保存音频或逐字稿、不维护跨场声纹底库。对外仅暴露 `POST /v1/audio/transcriptions` 与 `GET /healthz`。
 
 ---
 

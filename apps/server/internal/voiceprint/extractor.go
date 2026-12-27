@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,6 +114,7 @@ type CLIExtractorConfig struct {
 	ModelID      string
 	ModelPath    string
 	VADModelPath string
+	Threads      int
 	Timeout      time.Duration
 }
 
@@ -121,6 +123,7 @@ type CLIExtractor struct {
 	modelID      string
 	modelPath    string
 	vadModelPath string
+	threads      int
 	timeout      time.Duration
 }
 
@@ -137,6 +140,7 @@ func NewCLIExtractor(cfg CLIExtractorConfig) (*CLIExtractor, error) {
 	if vadModelPath == "" {
 		return nil, errors.New("voiceprint vad_model_path is required for CLI mode")
 	}
+	threads := max(1, cfg.Threads)
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = defaultExtractTimeout
@@ -146,8 +150,46 @@ func NewCLIExtractor(cfg CLIExtractorConfig) (*CLIExtractor, error) {
 		modelID:      strings.TrimSpace(cfg.ModelID),
 		modelPath:    modelPath,
 		vadModelPath: vadModelPath,
+		threads:      threads,
 		timeout:      timeout,
 	}, nil
+}
+
+func withONNXThreadEnv(base []string, threads int) []string {
+	t := strconv.Itoa(max(1, threads))
+	overrides := map[string]string{
+		"OMP_NUM_THREADS":          t,
+		"OPENBLAS_NUM_THREADS":     t,
+		"MKL_NUM_THREADS":          t,
+		"NUMEXPR_NUM_THREADS":      t,
+		"VECLIB_MAXIMUM_THREADS":   t,
+		"ORT_INTRA_OP_NUM_THREADS": t,
+		"ORT_INTER_OP_NUM_THREADS": "1",
+		"HEARD_ONNX_THREADS":       t,
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, drop := overrides[k]; drop {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	for _, k := range []string{
+		"OMP_NUM_THREADS",
+		"OPENBLAS_NUM_THREADS",
+		"MKL_NUM_THREADS",
+		"NUMEXPR_NUM_THREADS",
+		"VECLIB_MAXIMUM_THREADS",
+		"ORT_INTRA_OP_NUM_THREADS",
+		"ORT_INTER_OP_NUM_THREADS",
+		"HEARD_ONNX_THREADS",
+	} {
+		out = append(out, k+"="+overrides[k])
+	}
+	return out
 }
 
 func (e *CLIExtractor) Extract(ctx context.Context, slices []SliceInput) (ExtractResponse, error) {
@@ -185,6 +227,7 @@ func (e *CLIExtractor) Extract(ctx context.Context, slices []SliceInput) (Extrac
 		return ExtractResponse{}, errors.New("voiceprint vad_model_path is required for CLI mode")
 	}
 
+	threads := max(1, e.threads)
 	args := []string{
 		"embed",
 		"--manifest", manifestPath,
@@ -194,19 +237,11 @@ func (e *CLIExtractor) Extract(ctx context.Context, slices []SliceInput) (Extrac
 	if e.modelID != "" {
 		args = append(args, "--model-id", e.modelID)
 	}
-	args = append(args, "--threads", "1")
+	args = append(args, "--threads", strconv.Itoa(threads))
 
 	cmd := exec.CommandContext(runCtx, e.bin, args...)
 	cmd.WaitDelay = defaultCLIWaitDelay
-	cmd.Env = append(os.Environ(),
-		"OMP_NUM_THREADS=1",
-		"OPENBLAS_NUM_THREADS=1",
-		"MKL_NUM_THREADS=1",
-		"NUMEXPR_NUM_THREADS=1",
-		"VECLIB_MAXIMUM_THREADS=1",
-		"ORT_INTRA_OP_NUM_THREADS=1",
-		"ORT_INTER_OP_NUM_THREADS=1",
-	)
+	cmd.Env = withONNXThreadEnv(os.Environ(), threads)
 
 	var stderr limitedBuffer
 	stderr.limit = maxVoiceprintStderrBytes

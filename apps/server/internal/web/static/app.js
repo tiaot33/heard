@@ -4218,9 +4218,6 @@
       } else {
         box.appendChild(el("span", "badge badge-muted", "词级对齐：未启用"));
       }
-      if (node.voiceprint_model_id) {
-        box.appendChild(el("span", "badge badge-vp", `声纹：${node.voiceprint_model_id}`));
-      }
     } else {
       box.appendChild(el("span", "muted", node.last_error ? `最近探活：${node.last_error}` : "未连接到本机或远端 heard-local-infer"));
     }
@@ -4635,7 +4632,6 @@
           device: res.details.device,
           asr_backend: res.details.asr_backend,
           aligner_backend: res.details.aligner_backend || "",
-          voiceprint_model_id: res.details.voiceprint_model_id,
         });
       }
     } catch (err) {
@@ -4704,10 +4700,6 @@
       } else {
         badges.appendChild(el("span", "badge badge-muted", "词级对齐: 未启用"));
       }
-    }
-    if (li.voiceprint_model_id) {
-      const dimLabel = li.voiceprint_dim ? ` (${li.voiceprint_dim}d)` : "";
-      badges.appendChild(el("span", "badge badge-vp", `声纹: ${li.voiceprint_model_id}${dimLabel}`));
     }
     head.appendChild(badges);
     container.appendChild(head);

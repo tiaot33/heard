@@ -417,98 +417,29 @@ func (f fakeVADDetector) DetectSpeech(_ context.Context, _ string, _ int64) ([]S
 	return f.segs, f.err
 }
 
-func TestLocalInferVADHTTPAuthRetryAfterAndDynamicActivation(t *testing.T) {
-	var (
-		authHeader  atomic.Value
-		threshold   atomic.Value
-		failOnce503 atomic.Bool
-	)
-	failOnce503.Store(true)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/audio/vad" {
-			http.NotFound(w, r)
-			return
-		}
-		authHeader.Store(r.Header.Get("Authorization"))
-		if failOnce503.Swap(false) {
-			w.Header().Set("Retry-After", "9")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"error":{"message":"busy"}}`))
-			return
-		}
-		mr, err := r.MultipartReader()
-		if err != nil {
-			http.Error(w, "bad multipart", http.StatusBadRequest)
-			return
-		}
-		var sawFile bool
-		for {
-			part, err := mr.NextPart()
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			switch part.FormName() {
-			case "file":
-				n, _ := io.Copy(io.Discard, part)
-				sawFile = n > 0
-			case "threshold":
-				raw, _ := io.ReadAll(part)
-				threshold.Store(string(raw))
-			}
-			_ = part.Close()
-		}
-		if !sawFile {
-			http.Error(w, "missing file", http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"segments":[{"start_ms":100,"end_ms":2400},{"start_ms":5000,"end_ms":9100}]}`))
-	}))
-	defer srv.Close()
-
-	audioPath := filepath.Join(t.TempDir(), "vad_input.ogg")
-	if err := os.WriteFile(audioPath, []byte("OggS-dummy-opus-payload"), 0o600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
+func TestAutoVADPrefersLocalSileroAndPropagatesONNXThreads(t *testing.T) {
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "heard-onnx-helper")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\necho '{\"segments\":[]}'\n"), 0o755); err != nil {
+		t.Fatalf("write fakeBin: %v", err)
 	}
-
-	var active atomic.Bool
-	active.Store(true)
 	det, err := NewVADDetector(VADConfig{
-		Mode:             "auto",
-		SileroThreshold:  0.6,
-		LocalInferURL:    srv.URL,
-		LocalInferAPIKey: "vad-secret-key",
-		LocalInferActive: active.Load,
+		Mode:            "auto",
+		SileroBin:       fakeBin,
+		SileroModel:     "/models/silero_vad.onnx",
+		SileroThreshold: 0.6,
+		ONNXThreads:     2,
 	}, "ffmpeg")
 	if err != nil {
 		t.Fatalf("NewVADDetector: %v", err)
 	}
-
-	// First call returns 503 with Retry-After: 9.
-	_, err = det.DetectSpeech(t.Context(), audioPath, 10000)
-	apiErr, ok := errors.AsType[*provider.APIError](err)
-	if !ok || apiErr.StatusCode != http.StatusServiceUnavailable || apiErr.RetryAfter != 9*time.Second || !apiErr.IsBackendUnavailable() {
-		t.Fatalf("expected 503 APIError with RetryAfter=9s, got %T: %v", err, err)
+	fb, ok := det.(*fallbackVADDetector)
+	if !ok {
+		t.Fatalf("expected fallbackVADDetector in auto mode with SileroBin, got %T", det)
 	}
-
-	// Second call succeeds and parses segments + sends Bearer token and threshold.
-	segs, err := det.DetectSpeech(t.Context(), audioPath, 10000)
-	if err != nil {
-		t.Fatalf("DetectSpeech success: %v", err)
-	}
-	if len(segs) != 2 || segs[0].StartMs != 100 || segs[0].EndMs != 2400 || segs[1].StartMs != 5000 || segs[1].EndMs != 9100 {
-		t.Fatalf("unexpected VAD segments: %+v", segs)
-	}
-	if gotAuth, _ := authHeader.Load().(string); gotAuth != "Bearer vad-secret-key" {
-		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer vad-secret-key")
-	}
-	if gotThr, _ := threshold.Load().(string); gotThr != "0.6" {
-		t.Fatalf("threshold = %q, want 0.6", gotThr)
+	silero, ok := fb.primary.(*SileroCLIVAD)
+	if !ok || silero.Threads != 2 || silero.Threshold != 0.6 || silero.Model != "/models/silero_vad.onnx" {
+		t.Fatalf("unexpected primary SileroCLIVAD: %+v", fb.primary)
 	}
 }
 
@@ -681,11 +612,11 @@ func TestLiveStopStartLocalInferWakeupDualTrackAndVoiceprint(t *testing.T) {
 		SerializeDualTrack: true,
 		PollInterval:       5 * time.Second, // long poll interval to prove Wake() wakes immediately
 		Voiceprint: VoiceprintConfig{
-			Enabled:     true,
-			Extractor:   vpExt,
-			ModelIDFunc: func() string { return mon.Status().VoiceprintModelID },
-			Ready:       func() bool { st := mon.Status(); return st.Online && st.VoiceprintModelID != "" },
-			Thresholds:  voiceprint.DefaultMatchThresholds(),
+			Enabled:    true,
+			ModelID:    "wespeaker_cnceleb_resnet34_lm",
+			Extractor:  vpExt,
+			Ready:      mon.IsOnline,
+			Thresholds: voiceprint.DefaultMatchThresholds(),
 		},
 	})
 	if err != nil {

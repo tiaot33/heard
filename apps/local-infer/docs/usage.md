@@ -6,7 +6,7 @@
 
 ## 1. 准备 `CrispASR` 二进制与音频解码依赖
 
-`heard-local-infer` 为薄 Rust 守护进程（零 Python、零 C-ABI FFI），运行期托管官方预编译 [`CrispStrobe/CrispASR`](https://github.com/CrispStrobe/CrispASR) `v0.8.61`（MIT）二进制，并通过 `ort`（`libonnxruntime`）执行 `Silero VAD` 与 `WeSpeaker` 声纹提取。
+`heard-local-infer` 为薄 Rust 守护进程（零 Python、零 ONNX、零 C-ABI FFI），运行期托管官方预编译 [`CrispStrobe/CrispASR`](https://github.com/CrispStrobe/CrispASR) `v0.8.61`（MIT）二进制执行重型本地 ASR 与词级对齐。Silero VAD 与 WeSpeaker 跨场声纹统一运行在 `apps/server` 侧。
 
 1. **安装 `ffmpeg`**（16 kHz 16-bit PCM WAV 走内置纯 Rust 直读；Ogg Opus / WebM Opus / M4A / MP3 / FLAC 与非 16 kHz WAV 需 `ffmpeg`）：
    - macOS：`brew install ffmpeg`
@@ -33,8 +33,6 @@
 |---|---|---:|---|---|
 | **主 ASR + 原生说话人分离** | `cstr/vibevoice-asr-GGUF` / `vibevoice-asr-q4_k.gguf` | ~4.59 GB | **MIT** | 默认推荐档位（`Q4_K_M`）；追求极致精度可设 `model_file: "vibevoice-asr-q8_0.gguf"`（~9.01 GB） |
 | **词级时间戳对齐器** | `cstr/qwen3-forced-aligner-0.6b-GGUF` / `qwen3-forced-aligner-0.6b-q4_k.gguf` | ~504 MB | **Apache-2.0** | 仅对洁净非占位段通过 `--align-only` 调用；置空 `aligner_file: ""` 可关闭 |
-| **前置 VAD** | `onnx-community/silero-vad` → `silero_vad.onnx` | ~2.2 MB | **MIT** | 供 `POST /v1/audio/vad`、`nearfield_filter` 与声纹提纯共用 |
-| **无状态声纹向量（按需）** | `Wespeaker/wespeaker-cnceleb-resnet34-LM` / `cnceleb_resnet34_LM.onnx` | ~25.3 MB | **Apache-2.0** | 仅收到 `POST /v1/audio/speaker-embeddings` 时按需下载并加载 |
 
 > **备选后处理分离器许可说明**：当 `models.backend` 设为 16 kHz 通用后端（如 `qwen3`、`firered-asr`）并启用 `models.diarize_method: foxnose` 时，CrispASR 会拉取 `wespeaker-resnet34-lm.gguf`（**CC-BY-4.0**，需署名）；启用 `sortformer` 时会拉取 `Nemotron-3-Diarization`（**OpenMDW-1.1**）。默认 `vibevoice` + `diarize_method: native` 不使用上述模型。
 
@@ -105,4 +103,4 @@ docker run -d --name heard-local-infer --restart unless-stopped --gpus all \
 
 - **退出码 `2`**：配置校验失败（未知 YAML 键、非回环地址缺少 `auth.api_key` 或参数越界），查看 `stderr` 定位字段。
 - **某段响应中缺少 `words` 数组**：当分段包含 `[Hard Speech]` / `[Environmental Sounds]` 等占位符、单段超过 110 秒，或快速中文音节触发 Qwen3-ForcedAligner `RC=10` 零时长坍缩时，服务会自动无损降级为段级时间轴，属正常保护行为。
-- **离线环境启动报错**：设 `models.auto_download: false` 并提前放置 `crispasr`（`models.crispasr_bin`）与所需 GGUF / ONNX 文件。
+- **离线环境启动报错**：设 `models.auto_download: false` 并提前放置 `crispasr`（`models.crispasr_bin`）与所需 GGUF 文件。

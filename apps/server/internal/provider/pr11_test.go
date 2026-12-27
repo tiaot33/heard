@@ -244,9 +244,7 @@ func TestLocalInferMonitorDetailsAndOnlineRecoveryEdge(t *testing.T) {
 			"models_loaded":true,
 			"active_jobs":1,
 			"queued_jobs":1,
-			"max_queue_size":2,
-			"voiceprint_model_id":"wespeaker_cnceleb_resnet34_lm",
-			"voiceprint_dim":256
+			"max_queue_size":2
 		}`))
 	}))
 	defer srv.Close()
@@ -276,7 +274,7 @@ func TestLocalInferMonitorDetailsAndOnlineRecoveryEdge(t *testing.T) {
 
 	online.Store(true)
 	stOn1 := mon.ProbeOnce(t.Context())
-	if !stOn1.Online || !stOn1.ModelsLoaded || stOn1.Device != "metal" || stOn1.ActiveJobs != 1 || stOn1.QueuedJobs != 1 || stOn1.QueueDepth != 1 || stOn1.MaxQueueSize != 2 || stOn1.VoiceprintModelID != "wespeaker_cnceleb_resnet34_lm" || stOn1.VoiceprintDim != 256 || stOn1.LastError != "" {
+	if !stOn1.Online || !stOn1.ModelsLoaded || stOn1.Device != "metal" || stOn1.ActiveJobs != 1 || stOn1.QueuedJobs != 1 || stOn1.QueueDepth != 1 || stOn1.MaxQueueSize != 2 || stOn1.LastError != "" {
 		t.Fatalf("unexpected online status: %+v", stOn1)
 	}
 	if onlineCallbacks.Load() != 1 {

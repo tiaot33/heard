@@ -136,8 +136,9 @@ Silero VAD 与同机跨场声纹共享同一组约定路径（留空时自动探
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
 | `onnx.bin` | `HEARD_ONNX_BIN` | `--onnx-bin` | `string` | `""`（自动探测） | 本地 `heard-onnx-helper` 可执行文件路径 |
-| `onnx.vad_model` | `HEARD_ONNX_VAD_MODEL` | `--onnx-vad-model` | `string` | `""`（自动探测） | Silero VAD ONNX 模型路径（如 `/models/silero_vad.onnx`） |
-| `onnx.speaker_model` | `HEARD_ONNX_SPEAKER_MODEL` | `--onnx-speaker-model` | `string` | `""`（自动探测） | 声纹 ONNX 模型路径（如 Apache-2.0 WeSpeaker `/models/cnceleb_resnet34_LM.onnx`） |
+| `onnx.vad_model` | `HEARD_ONNX_VAD_MODEL` | `--onnx-vad-model` | `string` | `""`（自动探测） | Silero VAD ONNX 模型路径（官方统一镜像内置 `/models/silero_vad.onnx`） |
+| `onnx.speaker_model` | `HEARD_ONNX_SPEAKER_MODEL` | `--onnx-speaker-model` | `string` | `""`（自动探测） | 声纹 ONNX 模型路径（官方统一镜像内置 Apache-2.0 WeSpeaker `/models/cnceleb_resnet34_LM.onnx`） |
+| `onnx.threads` | `HEARD_ONNX_THREADS` | `--onnx-threads` | `int` | `1` | 须 `> 0`；透传给 `heard-onnx-helper`（`--threads` 及 `OMP_NUM_THREADS` / `ORT_INTRA_OP_NUM_THREADS` 等，保持 `ORT_INTER_OP_NUM_THREADS=1`）；1C1G VPS 推荐 `1`，多核宿主机可配 `2` |
 
 ### 2.11 `vad`（长单轨连续录音自动切分）
 
@@ -151,15 +152,15 @@ Silero VAD 与同机跨场声纹共享同一组约定路径（留空时自动探
 | `vad.min_speech_duration` | `HEARD_VAD_MIN_SPEECH_DURATION` | `--vad-min-speech-duration` | `duration` | `"2s"` | 须 `>= 0`；保留片段所需的最短累计有效人声时长 |
 | `vad.padding` | `HEARD_VAD_PADDING` | `--vad-padding` | `duration` | `"500ms"` | 须 `>= 0`；有效语音段前后保留的缓冲时长 |
 | `vad.ffmpeg_noise_db` | `HEARD_VAD_FFMPEG_NOISE_DB` | `--vad-ffmpeg-noise-db` | `float64` | `-35` | 须在 `[-90, -5]` 之间；`ffmpeg silencedetect` 静音门限（dB） |
-| `vad.nearfield_filter_sources` | `HEARD_VAD_NEARFIELD_FILTER_SOURCES` | `--vad-nearfield-filter-sources` | `[]string`（环境变量/CLI 逗号分隔） | `[]` | 对命中的单轨 `source_type`（去空白、不区分大小写，如 `["offline_bean"]`）在调用 `local_infer` 的 `/v1/audio/vad` 与单轨 `/v1/audio/transcriptions` 时附带 `nearfield_filter=true`；电脑双轨（`dual_me_remote`）与云端 OpenAI/Deepgram ASR 绝不发送该字段 |
+| `vad.nearfield_filter_sources` | `HEARD_VAD_NEARFIELD_FILTER_SOURCES` | `--vad-nearfield-filter-sources` | `[]string`（环境变量/CLI 逗号分隔） | `[]` | 保留给外部兼容转写端点的来源列表（默认 `[]`）；当前 `local_infer` 已彻底去 ONNX 化，与云端 OpenAI/Deepgram ASR 一样不再接收 `nearfield_filter` |
 
 ### 2.12 `voiceprint`（自闭环跨场声纹识别，按环境自动开启）
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
-| `voiceprint.mode` | `HEARD_VOICEPRINT_MODE` | `--voiceprint-mode` | `string` | `"auto"` | 可选 `auto`、`cli`、`http`、`disabled`；`auto` 下存在显式 `voiceprint.endpoint` 或探测到本地 `onnx.bin` + `onnx.speaker_model` 时自动启用，均无时静默跳过 |
+| `voiceprint.mode` | `HEARD_VOICEPRINT_MODE` | `--voiceprint-mode` | `string` | `"auto"` | 可选 `auto`、`cli`、`http`、`disabled`；`auto` 下优先走本地 `onnx.bin` + `onnx.speaker_model`（统一 Docker 镜像开箱即用），或显式配置外部 `voiceprint.endpoint` 时自动启用，均无时静默跳过；不再向 `local-infer` 委派声纹提取 |
 | `voiceprint.endpoint` | `HEARD_VOICEPRINT_ENDPOINT` | `--voiceprint-endpoint` | `string` | `""` | 独立 HTTP Sidecar 模式必填合法 `http(s)` URL（无 query/fragment/userinfo） |
-| `voiceprint.model_id` | `HEARD_VOICEPRINT_MODEL_ID` | `--voiceprint-model-id` | `string` | `""`（自动派生/回报） | 可选覆盖标识；留空时由本地模型文件名或远端提取服务自动回报 |
+| `voiceprint.model_id` | `HEARD_VOICEPRINT_MODEL_ID` | `--voiceprint-model-id` | `string` | `""`（自动派生/回报） | 可选覆盖标识；留空时 `cnceleb_resnet34_LM.onnx` 默认映射为 `wespeaker-cnceleb-resnet34-lm-v1`（256 维，兼容历史声纹库），其他自定义 `.onnx` 取文件名或由外部 HTTP Sidecar 回报 |
 | `voiceprint.high_threshold` | `HEARD_VOICEPRINT_HIGH_THRESHOLD` | `--voiceprint-high-threshold` | `float64` | `0.72` | 须在 `(0, 1]` 之间；高置信余弦相似度阈值 |
 | `voiceprint.low_threshold` | `HEARD_VOICEPRINT_LOW_THRESHOLD` | `--voiceprint-low-threshold` | `float64` | `0.55` | 须 `> 0` 且 `< high_threshold`；中置信下限 |
 | `voiceprint.margin` | `HEARD_VOICEPRINT_MARGIN` | `--voiceprint-margin` | `float64` | `0.08` | 须在 `[0, 1)` 之间；Top-1 与 Top-2 候选最小余弦差值 |
@@ -210,10 +211,10 @@ Silero VAD 与同机跨场声纹共享同一组约定路径（留空时自动探
 调用命令固定为：
 
 ```bash
-<onnx.bin> --input <audio_path> [--model <onnx.vad_model>] --threshold <vad.silero_threshold> --threads 1
+<onnx.bin> --input <audio_path> [--model <onnx.vad_model>] --threshold <vad.silero_threshold> --threads <onnx.threads>
 ```
 
-- 注入环境变量：`OMP_NUM_THREADS=1`、`ORT_INTRA_OP_NUM_THREADS=1`、`ORT_INTER_OP_NUM_THREADS=1`。
+- 注入环境变量：`OMP_NUM_THREADS=<onnx.threads>`、`OPENBLAS_NUM_THREADS=<onnx.threads>`、`MKL_NUM_THREADS=<onnx.threads>`、`NUMEXPR_NUM_THREADS=<onnx.threads>`、`VECLIB_MAXIMUM_THREADS=<onnx.threads>`、`ORT_INTRA_OP_NUM_THREADS=<onnx.threads>`、`ORT_INTER_OP_NUM_THREADS=1`（同时显式设置 `HEARD_ONNX_THREADS=<onnx.threads>`）。
 - 标准输出上限 `16 MiB`，非零退出码视为失败。
 - 标准输出须为以下两种 JSON 结构之一（每段支持毫秒 `start_ms`/`end_ms` 或秒级浮点 `start`/`end`）：
 

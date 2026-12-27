@@ -130,8 +130,8 @@ flowchart TD
 | --- | --- | --- |
 | **`apps/recorder`**（Rust） | macOS：`cidre`（CoreAudio Process Tap）+ `cpal`（麦克风与设备枚举）；Windows：`wasapi`（Process/Device Loopback 与原生 `WindowsMicCapture`）+ `windows`；公共：`ringbuf`、`rubato`、`opus-pure`（48 kbps 独立双轨 Ogg Opus） | 100% MIT / Apache-2.0 / BSD；避开 LGPL MP3 编码器 |
 | **`apps/desktop`**（Rust） | `longbridge/nsh` 精确锁版本 `=0.9.0`（`default-features = false`）+ 内嵌 `heard_recorder` 库 | 零 WebView、零 QuickJS、零 MPL-2.0；CI 通过 `check-licenses.py` 双平台强制门禁 |
-| **`apps/server`**（Go `1.27.3`） | `modernc.org/sqlite`（纯 Go SQLite + WAL + FTS5）、官方 Go MCP SDK、`embed.FS` 纯离线 Web UI、系统 `ffmpeg` / `ffprobe`（子进程调用）、可选 `tools/onnx-helper`（零 PyTorch ONNX Runtime） | `CGO_ENABLED=0` 纯 Go 静态单二进制；不静态链接 `ffmpeg`；开启容器内声纹时使用 `Dockerfile.onnx`（glibc） |
-| **`apps/local-infer`**（Rust `1.92+`） | 托管官方预编译 `CrispStrobe/CrispASR` `v0.8.61`（MIT/`ggml`，默认 `VibeVoice-ASR` GGUF + `Qwen3-ForcedAligner-0.6B`）、`ort`（ONNX `Silero VAD` + `WeSpeaker`）、`axum` / `tokio` | 零 Python、零 C-ABI FFI；默认 `vibevoice` CLI 子进程每次请求结束即退出归还内存，16 kHz 备选栈托管 `crispasr --server` 并按 `idle_unload_sec` 强杀回收 |
+| **`apps/server`**（Go `1.27.3`） | `modernc.org/sqlite`（纯 Go SQLite + WAL + FTS5）、官方 Go MCP SDK、`embed.FS` 纯离线 Web UI、系统 `ffmpeg` / `ffprobe`（子进程调用）、`tools/onnx-helper`（零 PyTorch ONNX Runtime，支持 `onnx.threads` 配置） | `CGO_ENABLED=0` 纯 Go 静态单二进制；不静态链接 `ffmpeg`；统一 `Dockerfile`（`debian:bookworm-slim`）内置 `heard-onnx-helper` 与经 SHA256 校验的 Silero VAD / WeSpeaker 模型 |
+| **`apps/local-infer`**（Rust `1.92+`） | 托管官方预编译 `CrispStrobe/CrispASR` `v0.8.61`（MIT/`ggml`，默认 `VibeVoice-ASR` GGUF + `Qwen3-ForcedAligner-0.6B`）、`axum` / `tokio` | 零 Python、零 ONNX、零 C-ABI FFI；仅暴露 `/v1/audio/transcriptions` 与 `/healthz`；默认 `vibevoice` CLI 子进程每次请求结束即退出归还内存，16 kHz 备选栈托管 `crispasr --server` 并按 `idle_unload_sec` 强杀回收 |
 
 ---
 

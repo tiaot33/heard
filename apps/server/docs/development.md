@@ -11,7 +11,7 @@
 | **Go** | **`1.27.3` 及以上**（见 [go.mod](../go.mod)） | 源码使用了 Go 1.27 标准库特性：`encoding/json/v2`、`encoding/json/jsontext`、`uuid`（UUIDv7）、`errors.AsType`、`sync.WaitGroup.Go`、`new(expr)`、`os.OpenRoot` |
 | **`ffmpeg` / `ffprobe`** | 推荐系统安装 | 外部 WAV 自动转 Ogg Opus、双轨拆道（含左轨静音检测）、长录音单区间 Opus 截取、`ffmpeg` VAD 回退、非 WAV 容器元信息探测与声纹切片提取（核心单测中涉及 `ffmpeg` 的用例在缺失时会自动跳过或按条件校验） |
 | **Python + `uv`** | Python `>= 3.10`（可选） | 仅开发/测试 `tools/onnx-helper` 时需要 |
-| **Docker** | 可选 | 构建 Alpine 生产镜像（[Dockerfile](../Dockerfile)）或 Debian glibc ONNX 镜像（[Dockerfile.onnx](../Dockerfile.onnx)） |
+| **Docker** | 可选 | 构建统一 Debian 生产镜像（[Dockerfile](../Dockerfile)，内置 `heard` + `ffmpeg` + `heard-onnx-helper` + 校验模型） |
 
 ---
 
@@ -22,8 +22,7 @@ apps/server/
 ├── cmd/heard/            # 进程入口：参数路由（heard / heard serve）、信号处理、依赖装配与优雅停机
 ├── config.example.yaml   # 全量静态配置模板
 ├── Makefile              # 静态编译、交叉编译、vet 与 race 测试入口
-├── Dockerfile            # Alpine 多阶段静态构建镜像（heard + ffmpeg）
-├── Dockerfile.onnx       # Debian bookworm-slim 镜像（heard + ffmpeg + heard-onnx-helper）
+├── Dockerfile            # 统一 Debian bookworm-slim 镜像（heard + ffmpeg + heard-onnx-helper + 内置 Silero VAD / WeSpeaker 模型）
 ├── docker-compose.yml    # 低配 VPS 默认编排模板（mem_limit: 512m）
 ├── internal/
 │   ├── config/           # 四层优先级配置加载、严格 YAML 解析（KnownFields）与参数校验

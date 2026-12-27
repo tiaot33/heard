@@ -456,3 +456,195 @@ func TestClaimNextJobOfTypesPriorityAndRetryDuplicateGuard(t *testing.T) {
 		t.Fatal("expected RetryFailedJob to reject retrying failed voiceprint job while an active voiceprint job exists for s1")
 	}
 }
+
+func TestMigrateLegacyWeSpeakerModelIDOnUpgrade(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "legacy-wespeaker-upgrade.db")
+
+	// 1. Initialize a database and seed pre-#103 legacy rows before simulating an upgrade reopen.
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("initial Open: %v", err)
+	}
+
+	t0 := "2026-12-01T10:00:00Z"
+	t1 := "2026-12-02T10:00:00Z"
+	t2 := "2026-12-03T10:00:00Z"
+	vec256A := make([]byte, 256*4)
+	vec256A[0] = 0xAA
+	vec256B := make([]byte, 256*4)
+	vec256B[0] = 0xBB
+	vec256C := make([]byte, 256*4)
+	vec256C[0] = 0xCC
+	vec192 := make([]byte, 192*4)
+	vec192[0] = 0xDD
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		stmts := []struct {
+			query string
+			args  []any
+		}{
+			{
+				`INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+				 VALUES
+				   ('s-cli', 'CLI Legacy', 'meeting', 'offline_bean', ?, ?, 60000, 'done', ?, ?),
+				   ('s-helper', 'Helper Legacy', 'meeting', 'offline_bean', ?, ?, 60000, 'done', ?, ?),
+				   ('s-conflict', 'Conflict Cases', 'meeting', 'desktop_macos', ?, ?, 60000, 'done', ?, ?),
+				   ('s-revoked', 'Revoked Cases', 'meeting', 'offline_bean', ?, ?, 60000, 'done', ?, ?),
+				   ('s-otherdim', 'Non-256 Guard', 'meeting', 'offline_bean', ?, ?, 60000, 'done', ?, ?)`,
+				[]any{t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0},
+			},
+			{
+				`INSERT INTO speakers (id, display_name, is_self, notes, created_at, updated_at)
+				 VALUES
+				   ('spk-alice', 'Alice', 0, '', ?, ?),
+				   ('spk-bob', 'Bob', 0, '', ?, ?)`,
+				[]any{t0, t0, t0, t0},
+			},
+			// Case 1: Legacy Go filename-derived ID ("cnceleb_resnet34_LM") verified=1 -> must survive under canonical ID.
+			{
+				`INSERT INTO speaker_embeddings (id, speaker_id, session_id, speaker_label, source_type, model_id, dim, vector_blob, speech_ms, quality_score, verified, sample_start_ms, sample_end_ms, created_at)
+				 VALUES ('emb-cli-alice', 'spk-alice', 's-cli', 'spk_0', 'offline_bean', 'cnceleb_resnet34_LM', 256, ?, 12000, 0.92, 1, 1000, 13000, ?)`,
+				[]any{vec256A, t0},
+			},
+			// Case 2: Legacy helper default ID ("wespeaker-cnceleb-resnet34-lm") verified=1 -> must survive under canonical ID.
+			{
+				`INSERT INTO speaker_embeddings (id, speaker_id, session_id, speaker_label, source_type, model_id, dim, vector_blob, speech_ms, quality_score, verified, sample_start_ms, sample_end_ms, created_at)
+				 VALUES ('emb-helper-bob', 'spk-bob', 's-helper', 'spk_0', 'offline_bean', 'wespeaker-cnceleb-resnet34-lm', 256, ?, 15000, 0.88, 1, 500, 15500, ?)`,
+				[]any{vec256B, t0},
+			},
+			// Case 3: Conflict on (s-conflict, spk_0): legacy is verified=1, canonical is verified=0 -> legacy verified row wins!
+			{
+				`INSERT INTO speaker_embeddings (id, speaker_id, session_id, speaker_label, source_type, model_id, dim, vector_blob, speech_ms, quality_score, verified, sample_start_ms, sample_end_ms, created_at)
+				 VALUES
+				   ('emb-conf-unverified', NULL, 's-conflict', 'spk_0', 'desktop_macos', 'wespeaker-cnceleb-resnet34-lm-v1', 256, ?, 8000, 0.70, 0, 0, 8000, ?),
+				   ('emb-conf-verified-legacy', 'spk-alice', 's-conflict', 'spk_0', 'desktop_macos', 'cnceleb_resnet34_LM', 256, ?, 10000, 0.91, 1, 2000, 12000, ?)`,
+				[]any{vec256B, t1, vec256A, t0},
+			},
+			// Case 4: Conflict on (s-conflict, spk_1): canonical is already verified=1 -> canonical row wins, duplicate legacy row dropped!
+			{
+				`INSERT INTO speaker_embeddings (id, speaker_id, session_id, speaker_label, source_type, model_id, dim, vector_blob, speech_ms, quality_score, verified, sample_start_ms, sample_end_ms, created_at)
+				 VALUES
+				   ('emb-conf-canon-keep', 'spk-bob', 's-conflict', 'spk_1', 'desktop_macos', 'wespeaker-cnceleb-resnet34-lm-v1', 256, ?, 11000, 0.95, 1, 0, 11000, ?),
+				   ('emb-conf-legacy-drop', 'spk-bob', 's-conflict', 'spk_1', 'desktop_macos', 'cnceleb_resnet34_LM', 256, ?, 9000, 0.85, 1, 0, 9000, ?)`,
+				[]any{vec256C, t1, vec256B, t0},
+			},
+			// Case 5: Revocations + no-revival guard:
+			//   - (s-revoked, spk_0) revoked under legacy ID -> migrated to canonical ID.
+			//   - (s-revoked, spk_1) revoked under canonical ID AND has stale legacy embedding -> legacy embedding must be deleted, NOT revived!
+			{
+				`INSERT INTO voiceprint_revocations (session_id, speaker_label, model_id, created_at)
+				 VALUES
+				   ('s-revoked', 'spk_0', 'cnceleb_resnet34_LM', ?),
+				   ('s-revoked', 'spk_1', 'wespeaker-cnceleb-resnet34-lm-v1', ?)`,
+				[]any{t1, t2},
+			},
+			{
+				`INSERT INTO speaker_embeddings (id, speaker_id, session_id, speaker_label, source_type, model_id, dim, vector_blob, speech_ms, quality_score, verified, sample_start_ms, sample_end_ms, created_at)
+				 VALUES ('emb-revoked-stale', 'spk-alice', 's-revoked', 'spk_1', 'offline_bean', 'cnceleb_resnet34_LM', 256, ?, 10000, 0.90, 1, 0, 10000, ?)`,
+				[]any{vec256A, t0},
+			},
+			// Case 6: Non-256-dim embedding under legacy ID -> neither embedding nor its session metadata is migrated.
+			{
+				`INSERT INTO speaker_embeddings (id, speaker_id, session_id, speaker_label, source_type, model_id, dim, vector_blob, speech_ms, quality_score, verified, sample_start_ms, sample_end_ms, created_at)
+				 VALUES ('emb-other-dim', 'spk-alice', 's-otherdim', 'spk_0', 'offline_bean', 'cnceleb_resnet34_LM', 192, ?, 10000, 0.90, 1, 0, 10000, ?)`,
+				[]any{vec192, t0},
+			},
+			// Case 7: Legacy voiceprint_attempts rows (including conflict with newer canonical attempt + non-256-dim session guard).
+			{
+				`INSERT INTO voiceprint_attempts (session_id, model_id, stage, attempted_at)
+				 VALUES
+				   ('s-cli', 'cnceleb_resnet34_LM', 'done', ?),
+				   ('s-conflict', 'cnceleb_resnet34_LM', 'done_old', ?),
+				   ('s-conflict', 'wespeaker-cnceleb-resnet34-lm-v1', 'done_new', ?),
+				   ('s-otherdim', 'cnceleb_resnet34_LM', 'done_otherdim', ?)`,
+				[]any{t1, t0, t2, t1},
+			},
+		}
+		for _, st := range stmts {
+			if _, err := tx.ExecContext(ctx, st.query, st.args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed legacy voiceprint rows: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close seeded DB: %v", err)
+	}
+
+	// 2. Reopen twice to verify migration + idempotency.
+	for pass := 1; pass <= 2; pass++ {
+		upgraded, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("pass %d Open upgraded DB: %v", pass, err)
+		}
+
+		verified, err := upgraded.ListVerifiedEmbeddings(ctx, canonicalWeSpeakerModelID)
+		if err != nil {
+			_ = upgraded.Close()
+			t.Fatalf("pass %d ListVerifiedEmbeddings: %v", pass, err)
+		}
+		byID := make(map[string]SpeakerEmbedding, len(verified))
+		for _, e := range verified {
+			byID[e.ID] = e
+		}
+		if len(verified) != 4 {
+			_ = upgraded.Close()
+			t.Fatalf("pass %d verified embeddings count = %d, want 4 (%+v)", pass, len(verified), verified)
+		}
+		if got, ok := byID["emb-cli-alice"]; !ok || got.SpeakerID != "spk-alice" || got.ModelID != canonicalWeSpeakerModelID || got.VectorBlob[0] != 0xAA {
+			_ = upgraded.Close()
+			t.Fatalf("pass %d missing/corrupt migrated CLI embedding: %+v", pass, got)
+		}
+		if got, ok := byID["emb-helper-bob"]; !ok || got.SpeakerID != "spk-bob" || got.ModelID != canonicalWeSpeakerModelID || got.VectorBlob[0] != 0xBB {
+			_ = upgraded.Close()
+			t.Fatalf("pass %d missing/corrupt migrated helper embedding: %+v", pass, got)
+		}
+		if got, ok := byID["emb-conf-verified-legacy"]; !ok || got.SpeakerID != "spk-alice" || got.ModelID != canonicalWeSpeakerModelID {
+			_ = upgraded.Close()
+			t.Fatalf("pass %d verified legacy row did not win over unverified canonical row: %+v", pass, verified)
+		}
+		if got, ok := byID["emb-conf-canon-keep"]; !ok || got.SpeakerID != "spk-bob" || got.VectorBlob[0] != 0xCC {
+			_ = upgraded.Close()
+			t.Fatalf("pass %d verified canonical row was not preserved: %+v", pass, verified)
+		}
+		if _, revived := byID["emb-revoked-stale"]; revived {
+			_ = upgraded.Close()
+			t.Fatalf("pass %d revoked legacy embedding was revived!", pass)
+		}
+
+		// Verify non-256-dim row remained untouched under its original model_id.
+		otherDim, err := upgraded.ListVerifiedEmbeddings(ctx, legacyWeSpeakerModelIDFilename)
+		if err != nil || len(otherDim) != 1 || otherDim[0].ID != "emb-other-dim" || otherDim[0].Dim != 192 {
+			_ = upgraded.Close()
+			t.Fatalf("pass %d non-256-dim embedding unexpectedly changed: %+v, err=%v", pass, otherDim, err)
+		}
+
+		// Verify revocations migrated cleanly and zero legacy revocations remain.
+		var revCanonCount, revLegacyCount int
+		_ = upgraded.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM voiceprint_revocations WHERE model_id = ?`, canonicalWeSpeakerModelID).Scan(&revCanonCount)
+		_ = upgraded.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM voiceprint_revocations WHERE model_id IN (?, ?)`, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper).Scan(&revLegacyCount)
+		if revCanonCount != 2 || revLegacyCount != 0 {
+			_ = upgraded.Close()
+			t.Fatalf("pass %d revocations canon=%d legacy=%d, want 2 / 0", pass, revCanonCount, revLegacyCount)
+		}
+
+		// Verify voiceprint_attempts migrated cleanly, preserving newer canonical conflict row and non-256-dim session attempt.
+		var cliStage, confStage, otherDimStage string
+		var attemptLegacyCount int
+		_ = upgraded.Reader().QueryRowContext(ctx, `SELECT stage FROM voiceprint_attempts WHERE session_id = 's-cli' AND model_id = ?`, canonicalWeSpeakerModelID).Scan(&cliStage)
+		_ = upgraded.Reader().QueryRowContext(ctx, `SELECT stage FROM voiceprint_attempts WHERE session_id = 's-conflict' AND model_id = ?`, canonicalWeSpeakerModelID).Scan(&confStage)
+		_ = upgraded.Reader().QueryRowContext(ctx, `SELECT stage FROM voiceprint_attempts WHERE session_id = 's-otherdim' AND model_id = ?`, legacyWeSpeakerModelIDFilename).Scan(&otherDimStage)
+		_ = upgraded.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM voiceprint_attempts WHERE model_id IN (?, ?)`, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper).Scan(&attemptLegacyCount)
+		if cliStage != "done" || confStage != "done_new" || otherDimStage != "done_otherdim" || attemptLegacyCount != 1 {
+			_ = upgraded.Close()
+			t.Fatalf("pass %d attempts cli=%q conf=%q otherDim=%q legacy=%d, want done / done_new / done_otherdim / 1", pass, cliStage, confStage, otherDimStage, attemptLegacyCount)
+		}
+
+		if err := upgraded.Close(); err != nil {
+			t.Fatalf("pass %d Close: %v", pass, err)
+		}
+	}
+}

@@ -469,7 +469,7 @@ func TestBuildPipelineWorkerStartsWhenASRDisabledAndVoiceprintEnabled(t *testing
 	}
 }
 
-func TestCapabilitiesVoiceprintMatchesActiveWorkerExtractor(t *testing.T) {
+func TestCapabilitiesVoiceprintDoesNotDelegateToLocalInfer(t *testing.T) {
 	cfg, err := config.Load(nil, func(k string) string {
 		switch k {
 		case "HEARD_AUTH_TOKEN":
@@ -485,29 +485,39 @@ func TestCapabilitiesVoiceprintMatchesActiveWorkerExtractor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("config.Load: %v", err)
 	}
-	// When local_infer is offline and has not yet reported a voiceprint_model_id,
-	// voiceprint stays inactive until local_infer reports one via /healthz.
+	// Even when local_infer is configured, voiceprint does NOT delegate to local-infer;
+	// without local ONNX or an explicit external HTTP sidecar, voiceprint stays disabled.
 	mon := buildLocalInferMonitor(cfg, nil)
-	vpResolved, err := resolveVoiceprint(t.Context(), cfg, config.ResolvedONNX{}, mon)
+	vpResolved, err := resolveVoiceprint(t.Context(), cfg, config.ResolvedONNX{})
 	if err != nil {
 		t.Fatalf("resolveVoiceprint: %v", err)
 	}
-	if vpResolved.active() {
-		t.Fatalf("expected voiceprint inactive before local_infer reports voiceprint_model_id, got %+v", vpResolved)
+	if vpResolved.active() || vpResolved.mode != "disabled" {
+		t.Fatalf("expected voiceprint disabled without local ONNX or external endpoint, got %+v", vpResolved)
 	}
 	caps := buildCapabilitiesSnapshot(cfg, mon, vpResolved)
 	if !caps.LocalInferActive || caps.ASRBackend != "local_infer" || !caps.ASRConfigured {
 		t.Fatalf("unexpected local_infer capabilities: %+v", caps)
 	}
 	if caps.VoiceprintEnabled {
-		t.Fatalf("expected VoiceprintEnabled=false before local_infer reports voiceprint_model_id, got %+v", caps)
+		t.Fatalf("expected VoiceprintEnabled=false without local ONNX, got %+v", caps)
 	}
 }
 
-func TestLocalInferVoiceprintWiringAndLateStartActivation(t *testing.T) {
-	online := false
+func TestLocalONNXVoiceprintIndependentOfLocalInferAndThreadsPropagated(t *testing.T) {
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "heard-onnx-helper")
+	vadModel := filepath.Join(dir, "silero_vad.onnx")
+	spkModel := filepath.Join(dir, "cnceleb_resnet34_LM.onnx")
+	for _, p := range []string{fakeBin, vadModel, spkModel} {
+		if err := os.WriteFile(p, []byte("stub"), 0o755); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	var online atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !online {
+		if !online.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -516,12 +526,11 @@ func TestLocalInferVoiceprintWiringAndLateStartActivation(t *testing.T) {
 			"service":"heard-local-infer",
 			"status":"ok",
 			"device":"metal",
+			"asr_backend":"crispasr/vibevoice/vibevoice-asr-q4_k.gguf",
 			"models_loaded":true,
 			"active_jobs":0,
 			"queued_jobs":0,
-			"max_queue_size":1,
-			"voiceprint_model_id":"wespeaker_cnceleb_resnet34_lm",
-			"voiceprint_dim":256
+			"max_queue_size":1
 		}`))
 	}))
 	defer srv.Close()
@@ -536,6 +545,14 @@ func TestLocalInferVoiceprintWiringAndLateStartActivation(t *testing.T) {
 			return srv.URL
 		case "HEARD_LOCAL_INFER_API_KEY":
 			return "mac-secret"
+		case "HEARD_ONNX_BIN":
+			return fakeBin
+		case "HEARD_ONNX_VAD_MODEL":
+			return vadModel
+		case "HEARD_ONNX_SPEAKER_MODEL":
+			return spkModel
+		case "HEARD_ONNX_THREADS":
+			return "2"
 		default:
 			return ""
 		}
@@ -546,29 +563,50 @@ func TestLocalInferVoiceprintWiringAndLateStartActivation(t *testing.T) {
 
 	mon := buildLocalInferMonitor(cfg, nil)
 	mon.ProbeOnce(t.Context())
-	vpResolved, err := resolveVoiceprint(t.Context(), cfg, config.ResolvedONNX{}, mon)
+	resolvedONNX := cfg.ResolveONNX()
+	if resolvedONNX.Threads != 2 {
+		t.Fatalf("resolvedONNX.Threads = %d, want 2", resolvedONNX.Threads)
+	}
+	vpResolved, err := resolveVoiceprint(t.Context(), cfg, resolvedONNX)
 	if err != nil {
 		t.Fatalf("resolveVoiceprint: %v", err)
 	}
-	if !vpResolved.viaLocalInfer || vpResolved.extractor == nil {
-		t.Fatalf("expected HTTPExtractor wired via local_infer, got %+v", vpResolved)
+	if !vpResolved.active() || vpResolved.mode != "cli" || vpResolved.modelID != config.DefaultVoiceprintModelID {
+		t.Fatalf("expected active local CLI voiceprint with %q, got %+v", config.DefaultVoiceprintModelID, vpResolved)
 	}
-	// Offline initially -> VoiceprintEnabled is false until /healthz reports voiceprint_model_id.
+	// Even while local-infer is offline, local ONNX voiceprint stays active!
 	capsOff := buildCapabilitiesSnapshot(cfg, mon, vpResolved)
-	if capsOff.VoiceprintEnabled || capsOff.LocalInfer == nil || capsOff.LocalInfer.Online {
-		t.Fatalf("unexpected offline capabilities: %+v", capsOff)
+	if !capsOff.VoiceprintEnabled || capsOff.LocalInfer == nil || capsOff.LocalInfer.Online {
+		t.Fatalf("expected local voiceprint active while local-infer offline, got %+v", capsOff)
 	}
 
-	// Late-start: local-infer comes online reporting voiceprint_model_id + dim.
-	online = true
+	// Verify buildRuntimeProviders wires ONNXThreads and does NOT gate SliceReady on local-infer.
+	rp, _, _, err := buildRuntimeProviders(cfg, resolvedONNX, mon)
+	if err != nil {
+		t.Fatalf("buildRuntimeProviders: %v", err)
+	}
+	if rp.VAD.ONNXThreads != 2 {
+		t.Fatalf("rp.VAD.ONNXThreads = %d, want 2", rp.VAD.ONNXThreads)
+	}
+	if rp.SliceReady != nil {
+		t.Fatal("expected rp.SliceReady == nil now that VAD runs locally inside apps/server")
+	}
+	if rp.ASRReady == nil || rp.ASRReady() {
+		t.Fatal("expected rp.ASRReady to gate ASR on offline local-infer")
+	}
+
+	online.Store(true)
 	mon.ProbeOnce(t.Context())
 	capsOn := buildCapabilitiesSnapshot(cfg, mon, vpResolved)
-	if !capsOn.VoiceprintEnabled || capsOn.LocalInfer == nil || !capsOn.LocalInfer.Online || capsOn.LocalInfer.VoiceprintModelID != "wespeaker_cnceleb_resnet34_lm" || capsOn.LocalInfer.VoiceprintDim != 256 {
-		t.Fatalf("expected late-start voiceprint + node status active, got %+v", capsOn)
+	if !capsOn.VoiceprintEnabled || capsOn.LocalInfer == nil || !capsOn.LocalInfer.Online || capsOn.LocalInfer.ASRBackend != "crispasr/vibevoice/vibevoice-asr-q4_k.gguf" {
+		t.Fatalf("expected online local-infer + local voiceprint active, got %+v", capsOn)
+	}
+	if !rp.ASRReady() {
+		t.Fatal("expected rp.ASRReady() == true once local-infer is online")
 	}
 }
 
-func TestBuildLocalInferMonitorCrossRegionProbeTimeoutAndOriginCheck(t *testing.T) {
+func TestBuildLocalInferMonitorCrossRegionProbeTimeout(t *testing.T) {
 	// Simulate a cross-region Tailscale /healthz taking 250ms (> 150ms loopback discovery timeout).
 	var probeDelay atomic.Int64
 	probeDelay.Store(int64(250 * time.Millisecond))
@@ -619,27 +657,9 @@ func TestBuildLocalInferMonitorCrossRegionProbeTimeoutAndOriginCheck(t *testing.
 	if monAuto == nil || monAuto.ProbeTimeout() != provider.DefaultLocalInferProbeTimeout {
 		t.Fatalf("unconfigured loopback monitor ProbeTimeout = %v, want %v", monAuto.ProbeTimeout(), provider.DefaultLocalInferProbeTimeout)
 	}
-
-	// Verify strict origin matching before forwarding LocalInferAPIKey.
-	if !sameURLOrigin("http://10.0.0.1:8090", "http://10.0.0.1:8090/v1/audio/speaker-embeddings") {
-		t.Fatal("expected identical origin to match")
-	}
-	if !sameURLOrigin("http://example.com", "http://example.com:80/embed") {
-		t.Fatal("expected default http port 80 to match")
-	}
-	for _, bad := range []string{
-		"http://10.0.0.1:80909",
-		"http://10.0.0.1:8090.other.lan",
-		"https://10.0.0.1:8090",
-		"http://10.0.0.2:8090",
-	} {
-		if sameURLOrigin("http://10.0.0.1:8090", bad) {
-			t.Fatalf("expected sameURLOrigin(http://10.0.0.1:8090, %q) = false", bad)
-		}
-	}
 }
 
-func TestLateStartLocalInferActivatesServiceVoiceprint(t *testing.T) {
+func TestExternalHTTPVoiceprintSidecarAdoptsHealthzModelIDAndActivatesService(t *testing.T) {
 	ctx := t.Context()
 	dataDir := t.TempDir()
 	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
@@ -648,19 +668,13 @@ func TestLateStartLocalInferActivatesServiceVoiceprint(t *testing.T) {
 	}
 	defer store.Close()
 
-	var online atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !online.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
-			"service":"heard-local-infer",
+			"service":"heard-onnx-helper",
 			"status":"ok",
-			"models_loaded":true,
-			"voiceprint_model_id":"wespeaker_cnceleb_resnet34_lm",
-			"voiceprint_dim":4
+			"model_id":"wespeaker-cnceleb-resnet34-lm-v1",
+			"dim":4
 		}`))
 	}))
 	defer srv.Close()
@@ -671,10 +685,10 @@ func TestLateStartLocalInferActivatesServiceVoiceprint(t *testing.T) {
 			return "tok"
 		case "HEARD_DATA_DIR":
 			return dataDir
-		case "HEARD_LOCAL_INFER_URL":
+		case "HEARD_VOICEPRINT_MODE":
+			return "http"
+		case "HEARD_VOICEPRINT_ENDPOINT":
 			return srv.URL
-		case "HEARD_LOCAL_INFER_API_KEY":
-			return "late-secret"
 		default:
 			return ""
 		}
@@ -683,97 +697,78 @@ func TestLateStartLocalInferActivatesServiceVoiceprint(t *testing.T) {
 		t.Fatalf("config.Load: %v", err)
 	}
 
-	mon := buildLocalInferMonitor(cfg, nil)
-	mon.ProbeOnce(ctx)
-	vpResolved, err := resolveVoiceprint(ctx, cfg, config.ResolvedONNX{}, mon)
+	vpResolved, err := resolveVoiceprint(ctx, cfg, config.ResolvedONNX{})
 	if err != nil {
 		t.Fatalf("resolveVoiceprint: %v", err)
+	}
+	if !vpResolved.active() || vpResolved.mode != "http" || vpResolved.modelID != "wespeaker-cnceleb-resnet34-lm-v1" {
+		t.Fatalf("expected external HTTP voiceprint active with adopted model_id, got %+v", vpResolved)
 	}
 
 	vpThresholds := voiceprint.DefaultMatchThresholds()
 	appSvc, err := service.New(
 		store,
 		nil,
-		service.WithVoiceprint(buildServiceVoiceprintConfig(cfg, vpResolved, vpThresholds, mon)),
+		service.WithVoiceprint(buildServiceVoiceprintConfig(cfg, vpResolved, vpThresholds)),
 	)
 	if err != nil {
 		t.Fatalf("service.New: %v", err)
 	}
 
-	// Seed a completed session with an unverified embedding + pending rename draft + duplicate session.
 	nowStr := "2026-12-20T18:00:00Z"
 	vecBlob := make([]byte, 16)
 	binary.LittleEndian.PutUint32(vecBlob[0:], math.Float32bits(1.0))
 	for _, stmt := range []string{
 		`INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
-		 VALUES ('s-late', 'Late VP Session', 'meeting', 'desktop_macos', '` + nowStr + `', '` + nowStr + `', 10000, 'a-late', 'done', '` + nowStr + `', '` + nowStr + `'),
+		 VALUES ('s-late', 'VP Session', 'meeting', 'desktop_macos', '` + nowStr + `', '` + nowStr + `', 10000, 'a-late', 'done', '` + nowStr + `', '` + nowStr + `'),
 		        ('s-dup', 'Dup Session', 'meeting', 'offline_bean', '` + nowStr + `', '` + nowStr + `', 10000, 'a-dup', 'done', '` + nowStr + `', '` + nowStr + `')`,
 		`UPDATE sessions SET duplicate_of_session_id = 's-late' WHERE id = 's-dup'`,
 		`INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
 		 VALUES ('a-late', 's-late', 'primary', 'desktop_macos', 'dual_me_remote', '` + nowStr + `', '` + nowStr + `', 10000, 'sha-late', 100, 'archive/2026/12/late.ogg', '{}', '` + nowStr + `'),
 		        ('a-dup', 's-dup', 'primary', 'offline_bean', 'mono_mixed', '` + nowStr + `', '` + nowStr + `', 10000, 'sha-dup', 100, 'archive/2026/12/dup.ogg', '{}', '` + nowStr + `')`,
 		`INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, created_at)
-		 VALUES ('s-late', 'a-late', 0, 'spk_0', 'right', 0, 5000, '测试延迟启动声纹激活', '` + nowStr + `')`,
+		 VALUES ('s-late', 'a-late', 0, 'spk_0', 'right', 0, 5000, '测试外部 HTTP Sidecar 声纹', '` + nowStr + `')`,
 		`INSERT INTO session_speakers (session_id, speaker_label, talk_duration_ms, turn_count, talk_ratio, updated_at)
 		 VALUES ('s-late', 'spk_0', 5000, 1, 1.0, '` + nowStr + `')`,
 	} {
 		if _, err := store.Writer().ExecContext(ctx, stmt); err != nil {
-			t.Fatalf("seed late-start session: %v", err)
+			t.Fatalf("seed session: %v", err)
 		}
 	}
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO speaker_embeddings (id, session_id, speaker_label, source_type, model_id, dim, vector_blob, speech_ms, quality_score, verified, created_at)
-		VALUES ('emb-late', 's-late', 'spk_0', 'desktop_macos', 'wespeaker_cnceleb_resnet34_lm', 4, ?, 5000, 0.9, 0, ?)
+		VALUES ('emb-late', 's-late', 'spk_0', 'desktop_macos', 'wespeaker-cnceleb-resnet34-lm-v1', 4, ?, 5000, 0.9, 0, ?)
 	`, vecBlob, nowStr); err != nil {
 		t.Fatalf("seed embedding: %v", err)
 	}
 
-	// 1. Before local-infer starts: appSvc voiceprint is disabled.
-	stOff, err := appSvc.GetVoiceprintStatus(ctx)
-	if err != nil {
-		t.Fatalf("GetVoiceprintStatus offline: %v", err)
-	}
-	if stOff.Enabled || stOff.ModelID != "" {
-		t.Fatalf("expected voiceprint disabled before local-infer starts, got %+v", stOff)
-	}
-	if _, err := appSvc.TriggerVoiceprintBackfill(ctx, false); !errors.Is(err, service.ErrConflict) {
-		t.Fatalf("expected ErrConflict on backfill while disabled, got %v", err)
-	}
-
-	// 2. Late-start local-infer -> appSvc activates dynamically without restart!
-	online.Store(true)
-	mon.ProbeOnce(ctx)
-
 	stOn, err := appSvc.GetVoiceprintStatus(ctx)
 	if err != nil {
-		t.Fatalf("GetVoiceprintStatus online: %v", err)
+		t.Fatalf("GetVoiceprintStatus: %v", err)
 	}
-	if !stOn.Enabled || stOn.ModelID != "wespeaker_cnceleb_resnet34_lm" || !stOn.Health.OK {
-		t.Fatalf("expected late-start GetVoiceprintStatus enabled+healthy, got %+v", stOn)
+	if !stOn.Enabled || stOn.ModelID != "wespeaker-cnceleb-resnet34-lm-v1" || !stOn.Health.OK {
+		t.Fatalf("expected GetVoiceprintStatus enabled+healthy, got %+v", stOn)
 	}
 
-	// Backfill succeeds with late-discovered model_id.
 	bf, err := appSvc.TriggerVoiceprintBackfill(ctx, true)
 	if err != nil {
-		t.Fatalf("TriggerVoiceprintBackfill after late-start: %v", err)
+		t.Fatalf("TriggerVoiceprintBackfill: %v", err)
 	}
-	if bf.ModelID != "wespeaker_cnceleb_resnet34_lm" || bf.EnqueuedCount < 1 {
+	if bf.ModelID != "wespeaker-cnceleb-resnet34-lm-v1" || bf.EnqueuedCount < 1 {
 		t.Fatalf("unexpected backfill output: %+v", bf)
 	}
 
-	// Speaker confirmation promotes the unverified embedding into verified gallery!
 	if _, err := appSvc.RenameSessionSpeaker(ctx, "s-late", "spk_0", "张三"); err != nil {
-		t.Fatalf("RenameSessionSpeaker after late-start: %v", err)
+		t.Fatalf("RenameSessionSpeaker: %v", err)
 	}
 	var verified int
 	if err := store.Reader().QueryRowContext(ctx, `SELECT verified FROM speaker_embeddings WHERE id = 'emb-late'`).Scan(&verified); err != nil {
 		t.Fatalf("query promoted embedding: %v", err)
 	}
 	if verified != 1 {
-		t.Fatalf("expected speaker embedding promoted to verified=1 after late-start rename, got %d", verified)
+		t.Fatalf("expected speaker embedding promoted to verified=1 after rename, got %d", verified)
 	}
 
-	// Undeduplicate enqueues voiceprint job cleanly.
 	undup := true
 	if _, err := appSvc.UpdateSession(ctx, "s-dup", service.UpdateSessionInput{Undeduplicate: &undup}); err != nil {
 		t.Fatalf("UpdateSession undeduplicate: %v", err)
@@ -1391,8 +1386,8 @@ func TestBuildPipelineWorkerNearfieldFilterWiredForLocalInferAndBlockedForCloud(
 		return sawNearfield
 	}
 
-	if !runCase(t, true) {
-		t.Fatal("expected local_infer worker to send nearfield_filter=true for offline_bean")
+	if runCase(t, true) {
+		t.Fatal("expected local_infer worker to NOT send nearfield_filter after de-ONNXification")
 	}
 	if runCase(t, false) {
 		t.Fatal("expected cloud openai_compat worker to NEVER send nearfield_filter")
@@ -1613,129 +1608,40 @@ func TestColdStartValidatesAfterMergingDBRuntimeSettings(t *testing.T) {
 	}
 }
 
-func TestResolveVoiceprintPrefersUpdatedLocalInferURLOnHotSwap(t *testing.T) {
+func TestResolveVoiceprintPrefersLocalONNXOverLocalInferOnHotSwap(t *testing.T) {
 	ctx := t.Context()
-	var oldHits, newHits atomic.Int32
-	var gotNewAuth string
-
-	oldSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		oldHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok","service":"heard-local-infer","voiceprint_model_id":"vp-old"}`))
-	}))
-	defer oldSrv.Close()
-
-	newSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		newHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Path == "/v1/audio/speaker-embeddings" {
-			gotNewAuth = r.Header.Get("Authorization")
-			_, _ = w.Write([]byte(`{"model_id":"vp-new","dim":2,"results":[{"speaker_label":"spk_0","status":"ok","speech_ms":3500,"quality_score":0.9,"vector":[0.6,0.8]}]}`))
-			return
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "heard-onnx-helper")
+	vadModel := filepath.Join(dir, "silero_vad.onnx")
+	spkModel := filepath.Join(dir, "cnceleb_resnet34_LM.onnx")
+	for _, p := range []string{fakeBin, vadModel, spkModel} {
+		if err := os.WriteFile(p, []byte("stub"), 0o755); err != nil {
+			t.Fatalf("write %s: %v", p, err)
 		}
-		_, _ = w.Write([]byte(`{"status":"ok","service":"heard-local-infer","voiceprint_model_id":"vp-new"}`))
-	}))
-	defer newSrv.Close()
-
-	// Monitor is still pointing at oldSrv before commit() calls Reconfigure.
-	mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
-		URL:        oldSrv.URL,
-		Configured: true,
-	})
-	mon.ProbeOnce(ctx)
-
-	nextCfg := config.Config{
-		ASRProvider:       "local_infer",
-		LocalInferURL:     newSrv.URL,
-		LocalInferAPIKey:  "new-li-secret",
-		VoiceprintMode:    "auto",
-		VoiceprintTimeout: 5 * time.Second,
-	}
-	vpResolved, err := resolveVoiceprint(ctx, nextCfg, config.ResolvedONNX{}, mon)
-	if err != nil {
-		t.Fatalf("resolveVoiceprint: %v", err)
-	}
-	if !vpResolved.viaLocalInfer || vpResolved.extractor == nil {
-		t.Fatalf("expected viaLocalInfer HTTPExtractor, got %+v", vpResolved)
-	}
-	if vpResolved.modelID != "" {
-		t.Fatalf("modelID should NOT carry over stale vp-old from oldSrv, got %q", vpResolved.modelID)
-	}
-	st := vpResolved.extractor.Health(ctx)
-	if !st.OK || st.ModelID != "vp-new" || newHits.Load() == 0 {
-		t.Fatalf("new extractor did not hit newSrv: status=%+v newHits=%d oldHits=%d", st, newHits.Load(), oldHits.Load())
-	}
-
-	wavPath := filepath.Join(t.TempDir(), "slice.wav")
-	if err := os.WriteFile(wavPath, []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"), 0o600); err != nil {
-		t.Fatalf("write tiny wav: %v", err)
-	}
-	resp, err := vpResolved.extractor.Extract(ctx, []voiceprint.SliceInput{{SpeakerLabel: "spk_0", AudioPath: wavPath, SourceType: "manual_import"}})
-	if err != nil {
-		t.Fatalf("Extract on swapped extractor: %v", err)
-	}
-	if resp.ModelID != "vp-new" || gotNewAuth != "Bearer new-li-secret" {
-		t.Fatalf("swapped Extract got model=%q auth=%q, want (vp-new, Bearer new-li-secret)", resp.ModelID, gotNewAuth)
-	}
-}
-
-func TestResolveVoiceprintSameOriginDifferentPathDoesNotReuseStaleModelID(t *testing.T) {
-	ctx := t.Context()
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/old/healthz":
-			_, _ = w.Write([]byte(`{"status":"ok","service":"heard-local-infer","voiceprint_model_id":"vp-old"}`))
-		case "/new/healthz":
-			_, _ = w.Write([]byte(`{"status":"ok","service":"heard-local-infer","voiceprint_model_id":"vp-new"}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer proxy.Close()
-
-	mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
-		URL:        proxy.URL + "/old",
-		Configured: true,
-	})
-	if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "vp-old" {
-		t.Fatalf("initial probe = %+v, want online vp-old", st)
 	}
 
 	nextCfg := config.Config{
 		ASRProvider:       "local_infer",
-		LocalInferURL:     proxy.URL + "/new",
+		LocalInferURL:     "http://127.0.0.1:18090",
 		VoiceprintMode:    "auto",
 		VoiceprintTimeout: 5 * time.Second,
 	}
-	vpResolved, err := resolveVoiceprint(ctx, nextCfg, config.ResolvedONNX{}, mon)
+	onnx := config.ResolvedONNX{
+		Bin:          fakeBin,
+		VADModel:     vadModel,
+		SpeakerModel: spkModel,
+		Threads:      2,
+	}
+	vpResolved, err := resolveVoiceprint(ctx, nextCfg, onnx)
 	if err != nil {
 		t.Fatalf("resolveVoiceprint: %v", err)
 	}
-	if vpResolved.modelID != "" {
-		t.Fatalf("same-origin /old -> /new must NOT reuse stale vp-old modelID, got %q", vpResolved.modelID)
-	}
-
-	workerVP := buildWorkerVoiceprintConfig(nextCfg, vpResolved, voiceprint.MatchThresholds{}, mon)
-	if workerVP.ModelIDFunc() != "" {
-		t.Fatalf("new runtime ModelIDFunc must not read old /old monitor modelID, got %q", workerVP.ModelIDFunc())
-	}
-	if workerVP.Ready() {
-		t.Fatal("new runtime Ready must be false while monitor still points at /old")
-	}
-
-	// Once monitor reconfigures and probes /new, new runtime picks up vp-new cleanly.
-	mon.Reconfigure(proxy.URL+"/new", true)
-	if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "vp-new" {
-		t.Fatalf("reconfigured probe = %+v, want online vp-new", st)
-	}
-	if !workerVP.Ready() || workerVP.ModelIDFunc() != "vp-new" {
-		t.Fatalf("expected Ready=true and modelID=vp-new after monitor switches to /new, got ready=%v model=%q",
-			workerVP.Ready(), workerVP.ModelIDFunc())
+	if !vpResolved.active() || vpResolved.mode != "cli" || vpResolved.modelID != config.DefaultVoiceprintModelID {
+		t.Fatalf("expected local CLI voiceprint with %q, got %+v", config.DefaultVoiceprintModelID, vpResolved)
 	}
 }
 
-func TestInFlightVoiceprintJobSurvivesSwapToNewNodeWithDifferentModelID(t *testing.T) {
+func TestInFlightVoiceprintJobSurvivesRuntimeSwapToNewExtractor(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not found in PATH")
 	}
@@ -1775,43 +1681,33 @@ func TestInFlightVoiceprintJobSurvivesSwapToNewNodeWithDifferentModelID(t *testi
 			_, _ = w.Write([]byte(`{"model_id":"vp-a","dim":2,"results":[{"speaker_label":"spk_0","status":"ok","speech_ms":4500,"quality_score":0.9,"vector":[0.6,0.8]}]}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"status":"ok","service":"heard-local-infer","voiceprint_model_id":"vp-a"}`))
+		_, _ = w.Write([]byte(`{"status":"ok","service":"heard-onnx-helper","model_id":"vp-a","dim":2}`))
 	}))
 	defer nodeA.Close()
 
 	nodeB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok","service":"heard-local-infer","voiceprint_model_id":"vp-b"}`))
+		_, _ = w.Write([]byte(`{"status":"ok","service":"heard-onnx-helper","model_id":"vp-b","dim":2}`))
 	}))
 	defer nodeB.Close()
 
-	mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
-		URL:        nodeA.URL,
-		Configured: true,
-	})
-	// Resolve BEFORE initial probe so vpResolvedA has modelID="" and relies on ModelIDFunc.
 	cfgA := config.Config{
-		DataDir:           dataDir,
-		ASRProvider:       "local_infer",
-		LocalInferURL:     nodeA.URL,
-		VoiceprintMode:    "auto",
-		VoiceprintTimeout: 10 * time.Second,
-		PipelineWorkers:   1,
-		PipelineLeaseTTL:  time.Minute,
+		DataDir:            dataDir,
+		VoiceprintMode:     "http",
+		VoiceprintEndpoint: nodeA.URL,
+		VoiceprintTimeout:  10 * time.Second,
+		PipelineWorkers:    1,
+		PipelineLeaseTTL:   time.Minute,
 	}
-	vpResolvedA, err := resolveVoiceprint(ctx, cfgA, config.ResolvedONNX{}, mon)
+	vpResolvedA, err := resolveVoiceprint(ctx, cfgA, config.ResolvedONNX{})
 	if err != nil {
 		t.Fatalf("resolveVoiceprint A: %v", err)
 	}
-	if vpResolvedA.modelID != "" {
-		t.Fatalf("expected empty static modelID on vpResolvedA before probe, got %q", vpResolvedA.modelID)
-	}
-	// Now Node A comes online reporting vp-a.
-	if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "vp-a" {
-		t.Fatalf("probe nodeA = %+v", st)
+	if vpResolvedA.modelID != "vp-a" {
+		t.Fatalf("expected adopted modelID=vp-a, got %q", vpResolvedA.modelID)
 	}
 
-	worker, err := buildManagedPipelineWorker(cfgA, store, nil, vpResolvedA, voiceprint.MatchThresholds{}, config.ResolvedONNX{}, mon, slog.New(slog.DiscardHandler))
+	worker, err := buildManagedPipelineWorker(cfgA, store, nil, vpResolvedA, voiceprint.MatchThresholds{}, config.ResolvedONNX{}, nil, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatalf("buildManagedPipelineWorker: %v", err)
 	}
@@ -1850,28 +1746,24 @@ func TestInFlightVoiceprintJobSurvivesSwapToNewNodeWithDifferentModelID(t *testi
 
 	<-startedCh
 
-	// While Node A's extraction is in flight, hot-swap monitor + worker runtime to Node B (vp-b).
+	// While sidecar A's extraction is in flight, hot-swap worker runtime to sidecar B (vp-b).
 	cfgB := cfgA
-	cfgB.LocalInferURL = nodeB.URL
-	vpResolvedB, err := resolveVoiceprint(ctx, cfgB, config.ResolvedONNX{}, mon)
+	cfgB.VoiceprintEndpoint = nodeB.URL
+	vpResolvedB, err := resolveVoiceprint(ctx, cfgB, config.ResolvedONNX{})
 	if err != nil {
 		t.Fatalf("resolveVoiceprint B: %v", err)
 	}
-	vpCfgB := buildWorkerVoiceprintConfig(cfgB, vpResolvedB, voiceprint.MatchThresholds{}, mon)
-	mon.Reconfigure(nodeB.URL, true)
-	if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "vp-b" {
-		t.Fatalf("probe nodeB = %+v", st)
-	}
+	vpCfgB := buildWorkerVoiceprintConfig(cfgB, vpResolvedB, voiceprint.MatchThresholds{})
 	worker.SwapRuntime(pipeline.RuntimeProviders{
 		SliceOnly:  true,
 		Voiceprint: &vpCfgB,
 	})
 
-	// Release Node A's extraction; it must succeed cleanly against pinned vp-a!
+	// Release sidecar A's extraction; it must succeed cleanly against pinned vp-a!
 	close(releaseCh)
 	wg.Wait()
 	if jobErr != nil {
-		t.Fatalf("in-flight voiceprint job failed after swap to Node B: %v", jobErr)
+		t.Fatalf("in-flight voiceprint job failed after swap to sidecar B: %v", jobErr)
 	}
 
 	var attemptModel, attemptStage string
@@ -1880,121 +1772,5 @@ func TestInFlightVoiceprintJobSurvivesSwapToNewNodeWithDifferentModelID(t *testi
 	}
 	if attemptModel != "vp-a" || attemptStage != "done" {
 		t.Fatalf("voiceprint attempt = (%q, %q), want (vp-a, done)", attemptModel, attemptStage)
-	}
-}
-
-func TestBuildServiceVoiceprintConfigUsesAtomicStatusFuncSnapshot(t *testing.T) {
-	ctx := t.Context()
-	dataDir := t.TempDir()
-	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
-	if err != nil {
-		t.Fatalf("db.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-
-	var model atomic.Value
-	model.Store("model-a")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","voiceprint_model_id":"` + model.Load().(string) + `","voiceprint_dim":256}`))
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	t.Cleanup(srv.Close)
-
-	mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
-		URL:        srv.URL,
-		Configured: true,
-		HTTPClient: srv.Client(),
-		Logger:     slog.New(slog.DiscardHandler),
-	})
-
-	// Resolve BEFORE initial probe so vpResolved.modelID is empty and relies on StatusFunc.
-	cfg := config.Config{
-		DataDir:           dataDir,
-		ASRProvider:       "local_infer",
-		LocalInferURL:     srv.URL,
-		VoiceprintMode:    "auto",
-		VoiceprintTimeout: 5 * time.Second,
-	}
-	vpResolved, err := resolveVoiceprint(ctx, cfg, config.ResolvedONNX{}, mon)
-	if err != nil {
-		t.Fatalf("resolveVoiceprint: %v", err)
-	}
-	svcCfg := buildServiceVoiceprintConfig(cfg, vpResolved, voiceprint.DefaultMatchThresholds(), mon)
-	if svcCfg.StatusFunc == nil || svcCfg.EnabledFunc != nil || svcCfg.ModelIDFunc != nil {
-		t.Fatalf("expected buildServiceVoiceprintConfig to wire single StatusFunc (StatusFunc=%v EnabledFunc=%v ModelIDFunc=%v)",
-			svcCfg.StatusFunc != nil, svcCfg.EnabledFunc != nil, svcCfg.ModelIDFunc != nil)
-	}
-
-	if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "model-a" {
-		t.Fatalf("probe model-a = %+v", st)
-	}
-
-	nowStr := "2026-12-27T04:00:00Z"
-	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
-			VALUES ('s-prod-snap', 'Production Snapshot Test', 'meeting', 'manual_import', ?, ?, 10000, 'a-prod-snap', 'done', ?, ?)
-		`, nowStr, nowStr, nowStr, nowStr); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, created_at)
-			VALUES ('a-prod-snap', 's-prod-snap', 'primary', 'manual_import', 'mono_mixed', 'sha-prod-snap', 1024, 'archive/a.ogg', '{}', ?, ?, 10000, ?)
-		`, nowStr, nowStr, nowStr); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
-			VALUES ('s-prod-snap', 'a-prod-snap', 0, 'spk_0', 'mixed', 0, 5000, '测试生产声纹快照一致性。', 1.0, ?)
-		`, nowStr); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `
-			INSERT INTO voiceprint_attempts (session_id, model_id, stage, attempted_at)
-			VALUES ('s-prod-snap', 'model-a', 'done', ?)
-		`, nowStr)
-		return err
-	}); err != nil {
-		t.Fatalf("seed session: %v", err)
-	}
-
-	appSvc, err := service.New(store, nil, service.WithVoiceprint(svcCfg))
-	if err != nil {
-		t.Fatalf("service.New: %v", err)
-	}
-
-	outA, err := appSvc.TriggerVoiceprintBackfill(ctx, false)
-	if err != nil {
-		t.Fatalf("backfill while model-a active: %v", err)
-	}
-	if outA.ModelID != "model-a" || outA.EnqueuedCount != 0 {
-		t.Fatalf("backfill(model-a) = %+v, want ModelID=model-a EnqueuedCount=0", outA)
-	}
-
-	// Disable voiceprint via UpdateVoiceprint, then probe model-b on the same URL.
-	disabledCfg := cfg
-	disabledCfg.VoiceprintMode = "disabled"
-	disabledVP, err := resolveVoiceprint(ctx, disabledCfg, config.ResolvedONNX{}, mon)
-	if err != nil {
-		t.Fatalf("resolveVoiceprint disabled: %v", err)
-	}
-	appSvc.UpdateVoiceprint(buildServiceVoiceprintConfig(disabledCfg, disabledVP, voiceprint.DefaultMatchThresholds(), mon))
-
-	model.Store("model-b")
-	if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "model-b" {
-		t.Fatalf("probe model-b = %+v", st)
-	}
-
-	if outB, err := appSvc.TriggerVoiceprintBackfill(ctx, false); !errors.Is(err, service.ErrConflict) {
-		t.Fatalf("backfill after disable + model-b = (%+v, %v), want ErrConflict", outB, err)
-	}
-	var jobCnt int
-	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE job_type = 'voiceprint'`).Scan(&jobCnt)
-	if jobCnt != 0 {
-		t.Fatalf("expected 0 voiceprint jobs enqueued, got %d", jobCnt)
 	}
 }

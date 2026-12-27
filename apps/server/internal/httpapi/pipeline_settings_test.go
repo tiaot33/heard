@@ -318,7 +318,7 @@ func TestPipelineSettingsConnectivityDiagnostics(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","device":"Metal","asr_backend":"crispasr/vibevoice/vibevoice-asr-q4_k.gguf","aligner_backend":"crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf","models_loaded":true,"voiceprint_model_id":"wespeaker-cnceleb-resnet34-lm-v1","voiceprint_dim":256}`))
+		_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","device":"Metal","asr_backend":"crispasr/vibevoice/vibevoice-asr-q4_k.gguf","aligner_backend":"crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf","models_loaded":true}`))
 	}))
 	t.Cleanup(liSrv.Close)
 
@@ -881,10 +881,8 @@ func TestPipelineSettingsUntouchedDefaultsNotMarkedDBAndAlignerPropagated(t *tes
 			"device":"metal",
 			"asr_backend":"crispasr/vibevoice/vibevoice-asr-q4_k.gguf",
 			"diarizer_backend":"crispasr/native",
-			"vad_backend":"onnx/silero_vad.onnx",
 			"aligner_backend":"crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf",
-			"models_loaded":true,
-			"pipeline":{"vad_threshold":0.5,"vad_min_speech_ms":150,"vad_min_silence_ms":800,"vad_speech_pad_ms":200}
+			"models_loaded":true
 		}`))
 	}))
 	t.Cleanup(liSrv.Close)

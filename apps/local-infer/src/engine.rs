@@ -5,52 +5,28 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::audio::{self, DecodedAudio, MAX_VOICEPRINT_SLICE_SAMPLES};
-use crate::config::{Config, ModelsConfig, PipelineConfig};
+use crate::audio::DecodedAudio;
+use crate::config::{Config, ModelsConfig};
 use crate::crispasr::{
     ManagedCrispAsrServer, align_segments_with_crispasr, run_vibevoice_cli,
     write_pcm_f32_range_as_wav_16k,
 };
-use crate::download::{
-    ensure_aligner_model_gguf, ensure_asr_model_gguf, ensure_crispasr_binary,
-    ensure_onnxruntime_library, ensure_vad_onnx, ensure_voiceprint_onnx,
-};
+use crate::download::{ensure_aligner_model_gguf, ensure_asr_model_gguf, ensure_crispasr_binary};
 use crate::pipeline::{
-    EngineError, PipelineMetrics, ResponseFormat, SampleSpan, TranscriptionResponse, VadParams,
-    filter_nearfield_sample_spans, filter_segments_by_nearfield, finalize_crispasr_segments,
-    join_transcript_texts,
+    EngineError, PipelineMetrics, ResponseFormat, TranscriptionResponse, finalize_crispasr_segments,
 };
 use crate::server::ActivePermit;
-use crate::vad::SileroOnnxVad;
-use crate::voiceprint::{
-    DEFAULT_VOICEPRINT_DIM, EmbeddingBackend, OnnxSpeakerEmbedder, SpeakerEmbeddingResult,
-    SpeakerEmbeddingsResponse, get_or_init_ort_env, process_slice_waveform,
-};
 
 #[derive(Debug, Clone)]
 pub struct HealthEngineSnapshot {
     pub device: String,
     pub asr_backend: String,
     pub diarizer_backend: String,
-    pub vad_backend: String,
     pub aligner_backend: Option<String>,
     pub models_loaded: bool,
-    pub voiceprint_dim: Option<usize>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct VadSegment {
-    pub start_ms: i64,
-    pub end_ms: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VadResponse {
-    pub segments: Vec<VadSegment>,
 }
 
 pub struct TranscribeJob {
@@ -60,30 +36,6 @@ pub struct TranscribeJob {
     pub format: ResponseFormat,
     pub language: Option<String>,
     pub hotwords: Vec<String>,
-    pub nearfield_filter: bool,
-    pub cancel: Arc<AtomicBool>,
-    pub permit: Option<ActivePermit>,
-    pub temp_guard: Option<Box<dyn Send + Sync>>,
-}
-
-pub struct VadChunkJob {
-    pub pcm_file: PathBuf,
-    pub sample_count: usize,
-    pub threshold: Option<f64>,
-    pub cancel: Arc<AtomicBool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SpeakerSlicePcm {
-    pub speaker_label: String,
-    pub pcm_file: PathBuf,
-    pub sample_count: usize,
-    pub is_silent: bool,
-}
-
-pub struct SpeakerEmbeddingsJob {
-    pub slices: Vec<SpeakerSlicePcm>,
-    pub vad_threshold: f64,
     pub cancel: Arc<AtomicBool>,
     pub permit: Option<ActivePermit>,
     pub temp_guard: Option<Box<dyn Send + Sync>>,
@@ -97,54 +49,7 @@ pub trait InferenceService: Send + Sync + 'static {
         job: TranscribeJob,
     ) -> oneshot::Receiver<Result<(TranscriptionResponse, PipelineMetrics), EngineError>>;
 
-    fn run_vad_chunk(
-        &self,
-        _job: VadChunkJob,
-    ) -> oneshot::Receiver<Result<Vec<SampleSpan>, EngineError>> {
-        let (tx, rx) = oneshot::channel();
-        let _ = tx.send(Err(EngineError::Internal(
-            "VAD endpoint not supported by this inference service".to_owned(),
-        )));
-        rx
-    }
-
-    fn extract_speaker_embeddings(
-        &self,
-        _job: SpeakerEmbeddingsJob,
-    ) -> oneshot::Receiver<Result<SpeakerEmbeddingsResponse, EngineError>> {
-        let (tx, rx) = oneshot::channel();
-        let _ = tx.send(Err(EngineError::Internal(
-            "speaker-embeddings endpoint not supported by this inference service".to_owned(),
-        )));
-        rx
-    }
-
     fn signal_shutdown(&self) {}
-}
-
-/// Stitches chunk-level millisecond speech spans (from overlapping chunked VAD) into sorted,
-/// non-overlapping spans, merging across chunk boundaries when gap <= `min_silence_ms`.
-pub fn stitch_vad_segments(mut spans_ms: Vec<(i64, i64)>, min_silence_ms: i64) -> Vec<VadSegment> {
-    spans_ms.retain(|&(s, e)| s >= 0 && e > s);
-    if spans_ms.is_empty() {
-        return Vec::new();
-    }
-    spans_ms.sort_by_key(|&(s, e)| (s, e));
-    let merge_gap = min_silence_ms.max(0);
-    let mut out: Vec<VadSegment> = Vec::with_capacity(spans_ms.len());
-    for (s, e) in spans_ms {
-        if let Some(prev) = out.last_mut()
-            && s <= prev.end_ms.saturating_add(merge_gap)
-        {
-            prev.end_ms = prev.end_ms.max(e);
-        } else {
-            out.push(VadSegment {
-                start_ms: s,
-                end_ms: e,
-            });
-        }
-    }
-    out
 }
 
 enum EngineCmd {
@@ -152,190 +57,37 @@ enum EngineCmd {
         job: TranscribeJob,
         reply: oneshot::Sender<Result<(TranscriptionResponse, PipelineMetrics), EngineError>>,
     },
-    VadChunk {
-        job: VadChunkJob,
-        reply: oneshot::Sender<Result<Vec<SampleSpan>, EngineError>>,
-    },
-    SpeakerEmbeddings {
-        job: SpeakerEmbeddingsJob,
-        reply: oneshot::Sender<Result<SpeakerEmbeddingsResponse, EngineError>>,
-    },
     Shutdown,
 }
 
 struct WorkerRuntimeState {
     models_cfg: ModelsConfig,
-    pipeline_cfg: PipelineConfig,
     temp_dir: PathBuf,
-    vad: Option<SileroOnnxVad>,
-    voiceprint: Option<OnnxSpeakerEmbedder>,
     managed_server: Option<ManagedCrispAsrServer>,
-    // Held for the lifetime of the engine worker thread so ONNX sessions can unload/reload
-    // across `idle_unload_sec` without recreating `OrtEnv` (ORT allows only one env per process),
-    // and dropped cleanly AFTER `vad`/`voiceprint` when the worker exits on `SIGTERM` (preventing
-    // macOS ORT static-destructor `SIGABRT`).
-    ort_env: Option<Arc<ort::environment::Environment>>,
 }
 
 impl WorkerRuntimeState {
     fn new(cfg: &Config, temp_dir: PathBuf) -> Self {
         Self {
             models_cfg: cfg.models.clone(),
-            pipeline_cfg: cfg.pipeline.clone(),
             temp_dir,
-            vad: None,
-            voiceprint: None,
             managed_server: None,
-            ort_env: None,
         }
     }
 
     fn has_resident_resources(&self) -> bool {
-        self.managed_server.is_some() || self.vad.is_some() || self.voiceprint.is_some()
+        self.managed_server.is_some()
     }
 
     fn unload_idle(&mut self) -> bool {
         let had = self.has_resident_resources();
         if let Some(mut srv) = self.managed_server.take() {
-            tracing::info!("idle_unload_sec expired; killing managed crispasr --server subprocess to release memory");
+            tracing::info!(
+                "idle_unload_sec expired; killing managed crispasr --server subprocess to release memory"
+            );
             srv.kill_and_reap();
         }
-        self.vad = None;
-        self.voiceprint = None;
         had
-    }
-
-    fn ensure_vad_loaded(&mut self, cancel: &AtomicBool) -> Result<&mut SileroOnnxVad, EngineError> {
-        if self.vad.is_none() {
-            let dylib = ensure_onnxruntime_library(&self.models_cfg)
-                .map_err(|e| EngineError::Internal(e.to_string()))?;
-            if self.ort_env.is_none() {
-                let env = get_or_init_ort_env(&dylib).map_err(EngineError::Internal)?;
-                self.ort_env = Some(env);
-            }
-            let model_path = ensure_vad_onnx(&self.models_cfg, Some(cancel)).map_err(|e| {
-                if cancel.load(Ordering::Acquire) {
-                    EngineError::Cancelled
-                } else {
-                    EngineError::Internal(e.to_string())
-                }
-            })?;
-            let vad = SileroOnnxVad::load(&dylib, &model_path, self.models_cfg.threads)
-                .map_err(EngineError::Internal)?;
-            self.vad = Some(vad);
-        }
-        Ok(self.vad.as_mut().expect("vad loaded"))
-    }
-
-    fn ensure_voiceprint_loaded(
-        &mut self,
-        cancel: &AtomicBool,
-    ) -> Result<&mut OnnxSpeakerEmbedder, EngineError> {
-        if self.voiceprint.is_none() {
-            let dylib = ensure_onnxruntime_library(&self.models_cfg)
-                .map_err(|e| EngineError::Internal(e.to_string()))?;
-            if self.ort_env.is_none() {
-                let env = get_or_init_ort_env(&dylib).map_err(EngineError::Internal)?;
-                self.ort_env = Some(env);
-            }
-            let model_path =
-                ensure_voiceprint_onnx(&self.models_cfg, Some(cancel)).map_err(|e| {
-                    if cancel.load(Ordering::Acquire) {
-                        EngineError::Cancelled
-                    } else {
-                        EngineError::Internal(e.to_string())
-                    }
-                })?;
-            let embedder = OnnxSpeakerEmbedder::load(
-                &dylib,
-                &model_path,
-                &self.models_cfg.voiceprint_model_id,
-                self.models_cfg.threads,
-            )
-            .map_err(EngineError::Internal)?;
-            self.voiceprint = Some(embedder);
-        }
-        Ok(self.voiceprint.as_mut().expect("voiceprint loaded"))
-    }
-
-    fn run_vad_on_pcm(
-        &mut self,
-        pcm: &[f32],
-        threshold: Option<f64>,
-        cancel: &AtomicBool,
-    ) -> Result<Vec<SampleSpan>, EngineError> {
-        let mut params = VadParams {
-            threshold: threshold.unwrap_or(self.pipeline_cfg.vad_threshold),
-            min_speech_ms: self.pipeline_cfg.vad_min_speech_ms,
-            min_silence_ms: self.pipeline_cfg.vad_min_silence_ms,
-            speech_pad_ms: self.pipeline_cfg.vad_speech_pad_ms,
-            max_speech_ms: 0,
-        };
-        if !params.threshold.is_finite() || params.threshold <= 0.0 || params.threshold >= 1.0 {
-            params.threshold = self.pipeline_cfg.vad_threshold;
-        }
-        let vad = self.ensure_vad_loaded(cancel)?;
-        vad.detect(pcm, &params, cancel)
-    }
-
-    fn handle_vad_chunk(&mut self, job: VadChunkJob) -> Result<Vec<SampleSpan>, EngineError> {
-        if job.cancel.load(Ordering::Acquire) {
-            return Err(EngineError::Cancelled);
-        }
-        let pcm = audio::read_pcm_f32_file(&job.pcm_file, Some(job.sample_count))
-            .map_err(|e| EngineError::Internal(format!("failed reading VAD chunk PCM: {e}")))?;
-        self.run_vad_on_pcm(&pcm, job.threshold, &job.cancel)
-    }
-
-    fn handle_speaker_embeddings(
-        &mut self,
-        job: SpeakerEmbeddingsJob,
-    ) -> Result<SpeakerEmbeddingsResponse, EngineError> {
-        let _permit = job.permit;
-        let _temp_guard = job.temp_guard;
-        if job.cancel.load(Ordering::Acquire) {
-            return Err(EngineError::Cancelled);
-        }
-
-        self.ensure_vad_loaded(&job.cancel)?;
-        self.ensure_voiceprint_loaded(&job.cancel)?;
-
-        let mut results: Vec<SpeakerEmbeddingResult> = Vec::with_capacity(job.slices.len());
-        for slice in &job.slices {
-            if job.cancel.load(Ordering::Acquire) {
-                return Err(EngineError::Cancelled);
-            }
-            if slice.is_silent || slice.sample_count == 0 {
-                results.push(SpeakerEmbeddingResult {
-                    speaker_label: slice.speaker_label.clone(),
-                    status: "insufficient_speech".to_owned(),
-                    vector_f32_b64: None,
-                    speech_ms: 0,
-                    window_count: 0,
-                    dropped_outliers: 0,
-                    quality_score: 0.0,
-                });
-                continue;
-            }
-            let pcm = audio::read_pcm_f32_file_bounded(
-                &slice.pcm_file,
-                Some(slice.sample_count),
-                MAX_VOICEPRINT_SLICE_SAMPLES,
-            )
-            .map_err(|e| EngineError::Internal(format!("failed reading slice PCM: {e}")))?;
-            let spans = self.run_vad_on_pcm(&pcm, Some(job.vad_threshold), &job.cancel)?;
-            let embedder = self.voiceprint.as_mut().expect("voiceprint loaded");
-            let res = process_slice_waveform(&slice.speaker_label, &pcm, &spans, embedder)
-                .map_err(EngineError::Internal)?;
-            results.push(res);
-        }
-
-        let embedder = self.voiceprint.as_ref().expect("voiceprint loaded");
-        Ok(SpeakerEmbeddingsResponse {
-            model_id: embedder.model_id().to_owned(),
-            dim: embedder.dim(),
-            results,
-        })
     }
 
     fn handle_transcribe(
@@ -376,29 +128,6 @@ impl WorkerRuntimeState {
                 },
                 metrics,
             ));
-        };
-
-        // Optional dual-threshold near-field anchor check (57da6ad) without audio splicing (#64).
-        let kept_nearfield_spans = if job.nearfield_filter {
-            let t_vad = Instant::now();
-            let pcm = audio::read_pcm_f32_file(pcm_file, Some(job.sample_count))
-                .map_err(|e| EngineError::Internal(format!("failed reading PCM for nearfield VAD: {e}")))?;
-            let raw_spans = self.run_vad_on_pcm(&pcm, None, &job.cancel)?;
-            metrics.vad_ms = t_vad.elapsed().as_secs_f64() * 1000.0;
-            let (kept, _) = filter_nearfield_sample_spans(&raw_spans, &pcm, &self.pipeline_cfg);
-            if kept.is_empty() {
-                return Ok((
-                    TranscriptionResponse {
-                        text: String::new(),
-                        duration,
-                        segments: Vec::new(),
-                    },
-                    metrics,
-                ));
-            }
-            Some(kept)
-        } else {
-            None
         };
 
         // Resolve CrispASR binary & ASR model GGUF.
@@ -483,11 +212,6 @@ impl WorkerRuntimeState {
 
         let mut response = finalize_crispasr_segments(raw_segments, duration, job.format);
 
-        if let Some(kept_spans) = kept_nearfield_spans {
-            response.segments = filter_segments_by_nearfield(response.segments, &kept_spans);
-            response.text = join_transcript_texts(&response.segments);
-        }
-
         // Optional word-level alignment via `crispasr --align-only` on clean non-placeholder
         // segments, with lossless fallback to segment-level timestamps on error / RC=10.
         if !response.segments.is_empty() {
@@ -570,10 +294,8 @@ impl CrispAsrEngine {
             device: host_device_label(),
             asr_backend: cfg.models.asr_model_label(),
             diarizer_backend: cfg.models.diarizer_label(),
-            vad_backend: cfg.models.vad_label(),
             aligner_backend: cfg.models.aligner_label(),
             models_loaded: false,
-            voiceprint_dim: Some(DEFAULT_VOICEPRINT_DIM),
         };
 
         let health = Arc::new(RwLock::new(initial_health));
@@ -616,7 +338,7 @@ impl CrispAsrEngine {
                         }
                         Ok(())
                     })();
-                    update_health_loaded(&health_worker, state.has_resident_resources(), None);
+                    update_health_loaded(&health_worker, state.has_resident_resources());
                     if let Err(err) = preload_res {
                         let _ = ready_tx.send(Err(err));
                         return;
@@ -630,45 +352,20 @@ impl CrispAsrEngine {
                 loop {
                     if shutdown_worker.load(Ordering::Acquire) {
                         state.unload_idle();
-                        update_health_loaded(&health_worker, false, None);
+                        update_health_loaded(&health_worker, false);
                         break;
                     }
 
                     match rx.recv_timeout(poll) {
                         Ok(EngineCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                             state.unload_idle();
-                            update_health_loaded(&health_worker, false, None);
+                            update_health_loaded(&health_worker, false);
                             break;
                         }
                         Ok(EngineCmd::Transcribe { job, reply }) => {
                             let res = state.handle_transcribe(job, &shutdown_worker);
                             last_activity = Instant::now();
-                            update_health_loaded(
-                                &health_worker,
-                                state.has_resident_resources(),
-                                None,
-                            );
-                            let _ = reply.send(res);
-                        }
-                        Ok(EngineCmd::VadChunk { job, reply }) => {
-                            let res = state.handle_vad_chunk(job);
-                            last_activity = Instant::now();
-                            update_health_loaded(
-                                &health_worker,
-                                state.has_resident_resources(),
-                                None,
-                            );
-                            let _ = reply.send(res);
-                        }
-                        Ok(EngineCmd::SpeakerEmbeddings { job, reply }) => {
-                            let res = state.handle_speaker_embeddings(job);
-                            last_activity = Instant::now();
-                            let dim = state.voiceprint.as_ref().map(|v| v.dim());
-                            update_health_loaded(
-                                &health_worker,
-                                state.has_resident_resources(),
-                                dim,
-                            );
+                            update_health_loaded(&health_worker, state.has_resident_resources());
                             let _ = reply.send(res);
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -677,7 +374,7 @@ impl CrispAsrEngine {
                                 && last_activity.elapsed() >= Duration::from_secs(idle_unload_sec)
                             {
                                 state.unload_idle();
-                                update_health_loaded(&health_worker, false, None);
+                                update_health_loaded(&health_worker, false);
                             }
                         }
                     }
@@ -698,16 +395,9 @@ impl CrispAsrEngine {
     }
 }
 
-fn update_health_loaded(
-    health: &RwLock<HealthEngineSnapshot>,
-    models_loaded: bool,
-    voiceprint_dim: Option<usize>,
-) {
+fn update_health_loaded(health: &RwLock<HealthEngineSnapshot>, models_loaded: bool) {
     if let Ok(mut g) = health.write() {
         g.models_loaded = models_loaded;
-        if let Some(dim) = voiceprint_dim.filter(|&d| d > 0) {
-            g.voiceprint_dim = Some(dim);
-        }
     }
 }
 
@@ -734,10 +424,8 @@ impl InferenceService for CrispAsrEngine {
                 device: host_device_label(),
                 asr_backend: "crispasr".to_owned(),
                 diarizer_backend: "crispasr/native".to_owned(),
-                vad_backend: "onnx/silero_vad.onnx".to_owned(),
                 aligner_backend: None,
                 models_loaded: false,
-                voiceprint_dim: Some(DEFAULT_VOICEPRINT_DIM),
             })
     }
 
@@ -762,48 +450,6 @@ impl InferenceService for CrispAsrEngine {
         rx
     }
 
-    fn run_vad_chunk(
-        &self,
-        job: VadChunkJob,
-    ) -> oneshot::Receiver<Result<Vec<SampleSpan>, EngineError>> {
-        let (reply, rx) = oneshot::channel();
-        let sent = self
-            .tx
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().cloned())
-            .is_some_and(|tx| tx.send(EngineCmd::VadChunk { job, reply }).is_ok());
-        if !sent {
-            let (err_tx, err_rx) = oneshot::channel();
-            let _ = err_tx.send(Err(EngineError::Internal(
-                "crispasr engine worker is shut down".to_owned(),
-            )));
-            return err_rx;
-        }
-        rx
-    }
-
-    fn extract_speaker_embeddings(
-        &self,
-        job: SpeakerEmbeddingsJob,
-    ) -> oneshot::Receiver<Result<SpeakerEmbeddingsResponse, EngineError>> {
-        let (reply, rx) = oneshot::channel();
-        let sent = self
-            .tx
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().cloned())
-            .is_some_and(|tx| tx.send(EngineCmd::SpeakerEmbeddings { job, reply }).is_ok());
-        if !sent {
-            let (err_tx, err_rx) = oneshot::channel();
-            let _ = err_tx.send(Err(EngineError::Internal(
-                "crispasr engine worker is shut down".to_owned(),
-            )));
-            return err_rx;
-        }
-        rx
-    }
-
     fn signal_shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::Release);
         if let Ok(g) = self.tx.lock()
@@ -811,31 +457,5 @@ impl InferenceService for CrispAsrEngine {
         {
             let _ = tx.send(EngineCmd::Shutdown);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stitches_overlapping_vad_segments_across_chunks() {
-        let stitched = stitch_vad_segments(
-            vec![(100, 1200), (1100, 2400), (2700, 3100), (5000, 6200)],
-            400,
-        );
-        assert_eq!(
-            stitched,
-            vec![
-                VadSegment {
-                    start_ms: 100,
-                    end_ms: 3100
-                },
-                VadSegment {
-                    start_ms: 5000,
-                    end_ms: 6200
-                },
-            ]
-        );
     }
 }

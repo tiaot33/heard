@@ -6,5 +6,3 @@ pub mod engine;
 pub mod hotwords;
 pub mod pipeline;
 pub mod server;
-pub mod vad;
-pub mod voiceprint;

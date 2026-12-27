@@ -16,12 +16,7 @@ on:
         type: string
         default: ""
       publish_latest:
-        description: "Also update :latest and :onnx tags on GHCR"
-        required: true
-        type: boolean
-        default: true
-      build_onnx:
-        description: "Also build and publish the glibc ONNX variant (:onnx)"
+        description: "Also update :latest (and transitional :onnx alias) tags on GHCR"
         required: true
         type: boolean
         default: true
@@ -42,45 +37,19 @@ jobs:
     name: Test Server & ONNX Helper
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.meta.outputs.matrix }}
       version: ${{ steps.meta.outputs.version }}
       minor_version: ${{ steps.meta.outputs.minor_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve build matrix and optional version metadata
+      - name: Resolve optional version metadata
         id: meta
         env:
-          EVENT_NAME: ${{ github.event_name }}
           INPUT_VERSION: ${{ inputs.version }}
-          INPUT_BUILD_ONNX: ${{ inputs.build_onnx }}
         run: |
           python3 - <<'PY'
-          import json, os, re, sys
-
-          event = os.environ["EVENT_NAME"]
-          build_onnx = True
-          if event == "workflow_dispatch":
-              build_onnx = os.environ.get("INPUT_BUILD_ONNX", "true").lower() == "true"
-
-          include = [
-              {
-                  "variant": "alpine",
-                  "dockerfile": "apps/server/Dockerfile",
-                  "suffix": "",
-                  "latest_tag": "latest",
-              }
-          ]
-          if build_onnx:
-              include.append(
-                  {
-                      "variant": "onnx",
-                      "dockerfile": "apps/server/Dockerfile.onnx",
-                      "suffix": "-onnx",
-                      "latest_tag": "onnx",
-                  }
-              )
+          import os, re, sys
 
           version = os.environ.get("INPUT_VERSION", "").strip().lstrip("v")
           minor_version = ""
@@ -92,7 +61,6 @@ jobs:
                   minor_version = f"{m.group(1)}.{m.group(2)}"
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"matrix={json.dumps({'include': include}, separators=(',', ':'))}\n")
               fh.write(f"version={version}\n")
               fh.write(f"minor_version={minor_version}\n")
           PY
@@ -126,15 +94,12 @@ jobs:
           uv run pytest
 
   docker:
-    name: Build Docker (${{ matrix.variant }})
+    name: Build Unified Server Docker Image
     needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.test.outputs.matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -162,22 +127,23 @@ jobs:
           flavor: |
             latest=false
           tags: |
-            type=semver,pattern={{version}}${{ matrix.suffix }}
-            type=semver,pattern={{major}}.{{minor}}${{ matrix.suffix }}
-            type=sha,prefix=sha-,suffix=${{ matrix.suffix }}
-            type=raw,value=${{ needs.test.outputs.version }}${{ matrix.suffix }},enable=${{ github.event_name == 'workflow_dispatch' && needs.test.outputs.version != '' }}
-            type=raw,value=${{ needs.test.outputs.minor_version }}${{ matrix.suffix }},enable=${{ github.event_name == 'workflow_dispatch' && needs.test.outputs.minor_version != '' }}
-            type=raw,value=main${{ matrix.suffix }},enable=${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
-            type=raw,value=${{ matrix.latest_tag }},enable=${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.publish_latest) }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=${{ needs.test.outputs.version }},enable=${{ github.event_name == 'workflow_dispatch' && needs.test.outputs.version != '' }}
+            type=raw,value=${{ needs.test.outputs.minor_version }},enable=${{ github.event_name == 'workflow_dispatch' && needs.test.outputs.minor_version != '' }}
+            type=raw,value=main,enable=${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.publish_latest) }}
+            type=raw,value=onnx,enable=${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.publish_latest) }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
         with:
           context: apps/server
-          file: ${{ matrix.dockerfile }}
+          file: apps/server/Dockerfile
           platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=server-${{ matrix.variant }}
-          cache-to: type=gha,mode=max,scope=server-${{ matrix.variant }}
+          cache-from: type=gha,scope=server-unified
+          cache-to: type=gha,mode=max,scope=server-unified

@@ -52,13 +52,6 @@ type LocalInferRuntime struct {
 	AutoDownload     bool   `json:"auto_download"`
 }
 
-type LocalInferPipeline struct {
-	VADThreshold    float64 `json:"vad_threshold"`
-	VADMinSpeechMs  int     `json:"vad_min_speech_ms"`
-	VADMinSilenceMs int     `json:"vad_min_silence_ms"`
-	VADSpeechPadMs  int     `json:"vad_speech_pad_ms"`
-}
-
 func cloneLocalInferRuntime(in *LocalInferRuntime) *LocalInferRuntime {
 	if in == nil {
 		return nil
@@ -67,54 +60,38 @@ func cloneLocalInferRuntime(in *LocalInferRuntime) *LocalInferRuntime {
 	return &cp
 }
 
-func cloneLocalInferPipeline(in *LocalInferPipeline) *LocalInferPipeline {
-	if in == nil {
-		return nil
-	}
-	cp := *in
-	return &cp
-}
-
 type LocalInferHealth struct {
-	Service           string              `json:"service"`
-	Status            string              `json:"status"`
-	Device            string              `json:"device,omitempty"`
-	VADBackend        string              `json:"vad_backend,omitempty"`
-	ASRBackend        string              `json:"asr_backend,omitempty"`
-	DiarizerBackend   string              `json:"diarizer_backend,omitempty"`
-	AlignerBackend    string              `json:"aligner_backend,omitempty"`
-	ModelsLoaded      bool                `json:"models_loaded"`
-	ActiveJobs        int                 `json:"active_jobs"`
-	QueuedJobs        int                 `json:"queued_jobs"`
-	MaxQueueSize      int                 `json:"max_queue_size"`
-	VoiceprintModelID string              `json:"voiceprint_model_id,omitempty"`
-	VoiceprintDim     int                 `json:"voiceprint_dim,omitzero"`
-	Runtime           *LocalInferRuntime  `json:"runtime,omitempty"`
-	Pipeline          *LocalInferPipeline `json:"pipeline,omitempty"`
+	Service         string             `json:"service"`
+	Status          string             `json:"status"`
+	Device          string             `json:"device,omitempty"`
+	ASRBackend      string             `json:"asr_backend,omitempty"`
+	DiarizerBackend string             `json:"diarizer_backend,omitempty"`
+	AlignerBackend  string             `json:"aligner_backend,omitempty"`
+	ModelsLoaded    bool               `json:"models_loaded"`
+	ActiveJobs      int                `json:"active_jobs"`
+	QueuedJobs      int                `json:"queued_jobs"`
+	MaxQueueSize    int                `json:"max_queue_size"`
+	Runtime         *LocalInferRuntime `json:"runtime,omitempty"`
 }
 
 type LocalInferStatus struct {
-	URL               string
-	Configured        bool
-	Discovered        bool
-	Active            bool
-	Online            bool
-	Device            string
-	VADBackend        string
-	ASRBackend        string
-	DiarizerBackend   string
-	AlignerBackend    string
-	ModelsLoaded      bool
-	ActiveJobs        int
-	QueuedJobs        int
-	MaxQueueSize      int
-	QueueDepth        int
-	VoiceprintModelID string
-	VoiceprintDim     int
-	Runtime           *LocalInferRuntime
-	Pipeline          *LocalInferPipeline
-	LastCheckedAt     time.Time
-	LastError         string
+	URL             string
+	Configured      bool
+	Discovered      bool
+	Active          bool
+	Online          bool
+	Device          string
+	ASRBackend      string
+	DiarizerBackend string
+	AlignerBackend  string
+	ModelsLoaded    bool
+	ActiveJobs      int
+	QueuedJobs      int
+	MaxQueueSize    int
+	QueueDepth      int
+	Runtime         *LocalInferRuntime
+	LastCheckedAt   time.Time
+	LastError       string
 }
 
 // ProbeLocalInferHealth checks <rootURL>/healthz and returns true ONLY when the endpoint responds
@@ -166,11 +143,9 @@ func ProbeLocalInferHealthDetail(ctx context.Context, rootURL string, client *ht
 		return LocalInferHealth{}, fmt.Errorf("unexpected service identity %q", strings.TrimSpace(health.Service))
 	}
 	health.Device = strings.TrimSpace(health.Device)
-	health.VADBackend = strings.TrimSpace(health.VADBackend)
 	health.ASRBackend = strings.TrimSpace(health.ASRBackend)
 	health.DiarizerBackend = strings.TrimSpace(health.DiarizerBackend)
 	health.AlignerBackend = strings.TrimSpace(health.AlignerBackend)
-	health.VoiceprintModelID = strings.TrimSpace(health.VoiceprintModelID)
 	if health.Runtime != nil {
 		health.Runtime.Backend = strings.TrimSpace(health.Runtime.Backend)
 	}
@@ -191,32 +166,28 @@ type LocalInferMonitor struct {
 	pollInterval time.Duration
 	logger       *slog.Logger
 
-	mu                sync.RWMutex
-	url               string
-	configured        bool
-	probeTimeout      time.Duration
-	client            *http.Client
-	customHTTPClient  bool
-	gen               uint64
-	onOnline          func(LocalInferStatus)
-	probeFlight       *localInferProbeFlight
-	discovered        bool
-	online            bool
-	device            string
-	vadBackend        string
-	asrBackend        string
-	diarizerBackend   string
-	alignerBackend    string
-	modelsLoaded      bool
-	activeJobs        int
-	queuedJobs        int
-	maxQueueSize      int
-	voiceprintModelID string
-	voiceprintDim     int
-	runtime           *LocalInferRuntime
-	pipeline          *LocalInferPipeline
-	lastCheckedAt     time.Time
-	lastError         string
+	mu               sync.RWMutex
+	url              string
+	configured       bool
+	probeTimeout     time.Duration
+	client           *http.Client
+	customHTTPClient bool
+	gen              uint64
+	onOnline         func(LocalInferStatus)
+	probeFlight      *localInferProbeFlight
+	discovered       bool
+	online           bool
+	device           string
+	asrBackend       string
+	diarizerBackend  string
+	alignerBackend   string
+	modelsLoaded     bool
+	activeJobs       int
+	queuedJobs       int
+	maxQueueSize     int
+	runtime          *LocalInferRuntime
+	lastCheckedAt    time.Time
+	lastError        string
 }
 
 func NewLocalInferMonitor(cfg LocalInferMonitorConfig) *LocalInferMonitor {
@@ -296,7 +267,6 @@ func (m *LocalInferMonitor) Reconfigure(rawURL string, configured bool) {
 	m.discovered = false
 	m.online = false
 	m.device = ""
-	m.vadBackend = ""
 	m.asrBackend = ""
 	m.diarizerBackend = ""
 	m.alignerBackend = ""
@@ -304,10 +274,7 @@ func (m *LocalInferMonitor) Reconfigure(rawURL string, configured bool) {
 	m.activeJobs = 0
 	m.queuedJobs = 0
 	m.maxQueueSize = 0
-	m.voiceprintModelID = ""
-	m.voiceprintDim = 0
 	m.runtime = nil
-	m.pipeline = nil
 	m.lastCheckedAt = time.Time{}
 	m.lastError = ""
 }
@@ -435,7 +402,6 @@ func (m *LocalInferMonitor) ProbeOnce(ctx context.Context) LocalInferStatus {
 		if ok {
 			m.online = true
 			m.device = health.Device
-			m.vadBackend = health.VADBackend
 			m.asrBackend = health.ASRBackend
 			m.diarizerBackend = health.DiarizerBackend
 			m.alignerBackend = health.AlignerBackend
@@ -443,14 +409,7 @@ func (m *LocalInferMonitor) ProbeOnce(ctx context.Context) LocalInferStatus {
 			m.activeJobs = health.ActiveJobs
 			m.queuedJobs = health.QueuedJobs
 			m.maxQueueSize = health.MaxQueueSize
-			if health.VoiceprintModelID != "" {
-				m.voiceprintModelID = health.VoiceprintModelID
-			}
-			if health.VoiceprintDim > 0 {
-				m.voiceprintDim = health.VoiceprintDim
-			}
 			m.runtime = cloneLocalInferRuntime(health.Runtime)
-			m.pipeline = cloneLocalInferPipeline(health.Pipeline)
 			m.lastError = ""
 			if !m.configured {
 				m.discovered = true
@@ -475,7 +434,7 @@ func (m *LocalInferMonitor) ProbeOnce(ctx context.Context) LocalInferStatus {
 			m.logger.Info("discovered local heard-local-infer service",
 				"url", targetURL,
 				"device", cmp.Or(health.Device, "unknown"),
-				"voiceprint_model_id", health.VoiceprintModelID,
+				"asr_backend", health.ASRBackend,
 			)
 		} else if ok && !wasOnline && (configured || wasDiscovered) {
 			m.logger.Info("heard-local-infer online", "url", targetURL)
@@ -528,26 +487,22 @@ func (m *LocalInferMonitor) IsOnline() bool {
 
 func (m *LocalInferMonitor) statusLocked() LocalInferStatus {
 	return LocalInferStatus{
-		URL:               m.url,
-		Configured:        m.configured,
-		Discovered:        m.discovered,
-		Active:            m.configured || m.discovered,
-		Online:            m.online,
-		Device:            m.device,
-		VADBackend:        m.vadBackend,
-		ASRBackend:        m.asrBackend,
-		DiarizerBackend:   m.diarizerBackend,
-		AlignerBackend:    m.alignerBackend,
-		ModelsLoaded:      m.modelsLoaded,
-		ActiveJobs:        m.activeJobs,
-		QueuedJobs:        m.queuedJobs,
-		MaxQueueSize:      m.maxQueueSize,
-		QueueDepth:        m.queuedJobs,
-		VoiceprintModelID: m.voiceprintModelID,
-		VoiceprintDim:     m.voiceprintDim,
-		Runtime:           cloneLocalInferRuntime(m.runtime),
-		Pipeline:          cloneLocalInferPipeline(m.pipeline),
-		LastCheckedAt:     m.lastCheckedAt,
-		LastError:         m.lastError,
+		URL:             m.url,
+		Configured:      m.configured,
+		Discovered:      m.discovered,
+		Active:          m.configured || m.discovered,
+		Online:          m.online,
+		Device:          m.device,
+		ASRBackend:      m.asrBackend,
+		DiarizerBackend: m.diarizerBackend,
+		AlignerBackend:  m.alignerBackend,
+		ModelsLoaded:    m.modelsLoaded,
+		ActiveJobs:      m.activeJobs,
+		QueuedJobs:      m.queuedJobs,
+		MaxQueueSize:    m.maxQueueSize,
+		QueueDepth:      m.queuedJobs,
+		Runtime:         cloneLocalInferRuntime(m.runtime),
+		LastCheckedAt:   m.lastCheckedAt,
+		LastError:       m.lastError,
 	}
 }

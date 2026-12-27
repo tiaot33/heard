@@ -3,10 +3,6 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::audio::TARGET_SAMPLE_RATE;
-use crate::config::PipelineConfig;
-
-const SAMPLE_RATE_F64: f64 = TARGET_SAMPLE_RATE as f64;
 /// Maximum audio window fed into `Qwen3-ForcedAligner-0.6B` (`crispasr` caps at 120 s; leave margin).
 pub const MAX_ALIGN_WINDOW_SEC: f64 = 110.0;
 pub const MAX_ALIGN_WINDOW_SEGMENTS: usize = 20;
@@ -30,21 +26,6 @@ impl ResponseFormat {
             )),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SampleSpan {
-    pub start_sample: usize,
-    pub end_sample: usize,
-}
-
-#[derive(Debug, Clone)]
-pub struct VadParams {
-    pub threshold: f64,
-    pub min_speech_ms: i32,
-    pub min_silence_ms: i32,
-    pub speech_pad_ms: i32,
-    pub max_speech_ms: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -76,7 +57,6 @@ pub struct TranscriptionResponse {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PipelineMetrics {
-    pub vad_ms: f64,
     pub asr_ms: f64,
     pub diar_ms: f64,
     pub align_ms: f64,
@@ -420,35 +400,6 @@ pub fn plan_alignment_windows(
     windows
 }
 
-/// Filters ASR segments against kept near-field VAD sample spans (zero audio splicing; preserves
-/// original timestamps). Keeps any segment that overlaps at least one kept near-field span.
-pub fn filter_segments_by_nearfield(
-    segments: Vec<TranscriptSegment>,
-    kept_spans: &[SampleSpan],
-) -> Vec<TranscriptSegment> {
-    if kept_spans.is_empty() {
-        return Vec::new();
-    }
-    let kept_sec: Vec<(f64, f64)> = kept_spans
-        .iter()
-        .map(|sp| {
-            (
-                sp.start_sample as f64 / SAMPLE_RATE_F64,
-                sp.end_sample as f64 / SAMPLE_RATE_F64,
-            )
-        })
-        .collect();
-
-    segments
-        .into_iter()
-        .filter(|seg| {
-            kept_sec
-                .iter()
-                .any(|&(ks, ke)| seg.start <= ke + 0.15 && seg.end >= ks - 0.15)
-        })
-        .collect()
-}
-
 pub fn join_transcript_texts(segments: &[TranscriptSegment]) -> String {
     let mut out = String::new();
     for seg in segments {
@@ -474,208 +425,6 @@ fn sanitize_confidence(c: Option<f64>) -> Option<f64> {
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
-}
-
-// =============================================================================
-// Dual-threshold near-field anchor filter (57da6ad — preserved intact)
-// =============================================================================
-
-const NEARFIELD_FRAME_SAMPLES: usize = 800; // 50 ms @ 16 kHz
-const NEARFIELD_MIN_TAIL_SAMPLES: usize = 200; // 12.5 ms @ 16 kHz
-
-fn compute_frame_dbfs(frame: &[f32]) -> f64 {
-    if frame.is_empty() {
-        return -100.0;
-    }
-    let sum_sq: f64 = frame
-        .iter()
-        .map(|&x| {
-            let v = f64::from(x);
-            if v.is_finite() { v * v } else { 0.0 }
-        })
-        .sum();
-    let rms = (sum_sq / (frame.len() as f64)).sqrt();
-    20.0 * rms.max(1e-10).log10()
-}
-
-/// Computes both the 90th-percentile 50 ms frame RMS loudness (`p90_db` in dBFS) and the
-/// cumulative duration (`loud_ms` in milliseconds) of evaluated frames reaching `>= anchor_db`
-/// across a 16 kHz mono PCM span.
-pub fn compute_span_loudness(pcm: &[f32], anchor_db: f64) -> (f64, i64) {
-    if pcm.is_empty() {
-        return (-100.0, 0);
-    }
-    if pcm.len() < NEARFIELD_MIN_TAIL_SAMPLES {
-        let db = compute_frame_dbfs(pcm);
-        let loud_ms = if anchor_db.is_finite() && db.is_finite() && db >= anchor_db {
-            ((pcm.len() as f64 * 1000.0) / SAMPLE_RATE_F64).round() as i64
-        } else {
-            0
-        };
-        return (db, loud_ms);
-    }
-
-    let mut frame_dbs = Vec::with_capacity(pcm.len().div_ceil(NEARFIELD_FRAME_SAMPLES));
-    let mut loud_samples: usize = 0;
-    for chunk in pcm.chunks(NEARFIELD_FRAME_SAMPLES) {
-        if chunk.len() == NEARFIELD_FRAME_SAMPLES || chunk.len() >= NEARFIELD_MIN_TAIL_SAMPLES {
-            let db = compute_frame_dbfs(chunk);
-            if anchor_db.is_finite() && db.is_finite() && db >= anchor_db {
-                loud_samples += chunk.len();
-            }
-            frame_dbs.push(db);
-        }
-    }
-    if frame_dbs.is_empty() {
-        return (-100.0, 0);
-    }
-
-    frame_dbs.sort_by(f64::total_cmp);
-    let n = frame_dbs.len();
-    let p90_db = if n == 1 {
-        frame_dbs[0]
-    } else {
-        let idx = (n - 1) as f64 * 0.90;
-        let lo = idx.floor() as usize;
-        let hi = (lo + 1).min(n - 1);
-        let frac = idx - (lo as f64);
-        frame_dbs[lo] + frac * (frame_dbs[hi] - frame_dbs[lo])
-    };
-    let loud_ms = ((loud_samples as f64 * 1000.0) / SAMPLE_RATE_F64).round() as i64;
-    (p90_db, loud_ms)
-}
-
-/// Computes the 90th-percentile 50 ms frame RMS loudness (in dBFS) across a 16 kHz mono PCM span.
-pub fn compute_span_p90_dbfs(pcm: &[f32]) -> f64 {
-    compute_span_loudness(pcm, f64::INFINITY).0
-}
-
-fn compute_nearfield_retention_mask(
-    spans: &[(i64, i64, f64, i64)],
-    cfg: &PipelineConfig,
-) -> Vec<bool> {
-    let anchor_min_ms = i64::from(cfg.nearfield_anchor_min_ms.max(0));
-    let window_ms = (cfg.nearfield_window_sec.max(0.0) * 1000.0).round() as i64;
-
-    let mut raw_windows: Vec<(i64, i64)> = Vec::new();
-    for &(s, e, db, loud_ms) in spans {
-        if e > s && db.is_finite() && db >= cfg.nearfield_anchor_db && loud_ms >= anchor_min_ms {
-            let w_start = s.saturating_sub(window_ms).max(0);
-            let w_end = e.saturating_add(window_ms);
-            raw_windows.push((w_start, w_end));
-        }
-    }
-
-    raw_windows.sort_by_key(|&(ws, we)| (ws, we));
-    let mut windows: Vec<(i64, i64)> = Vec::with_capacity(raw_windows.len());
-    for (ws, we) in raw_windows {
-        if let Some(last) = windows.last_mut()
-            && ws <= last.1
-        {
-            last.1 = last.1.max(we);
-        } else {
-            windows.push((ws, we));
-        }
-    }
-
-    spans
-        .iter()
-        .map(|&(s, e, db, _)| {
-            if e <= s || !db.is_finite() {
-                return false;
-            }
-            if db >= cfg.nearfield_anchor_db {
-                return true;
-            }
-            db >= cfg.nearfield_keep_db && windows.iter().any(|&(ws, we)| s <= we && e >= ws)
-        })
-        .collect()
-}
-
-/// Dual-threshold near-field anchor filter over millisecond VAD spans
-/// `(start_ms, end_ms, p90_db, loud_ms)`.
-pub fn filter_nearfield_spans_ms(
-    spans: &[(i64, i64, f64, i64)],
-    cfg: &PipelineConfig,
-) -> Vec<(i64, i64)> {
-    let mut cleaned: Vec<(i64, i64, f64, i64)> = spans
-        .iter()
-        .filter_map(|&(s, e, db, loud_ms)| {
-            let start = s.max(0);
-            if e <= start || !db.is_finite() {
-                return None;
-            }
-            Some((start, e, db, loud_ms.max(0)))
-        })
-        .collect();
-
-    if cleaned.is_empty() {
-        return Vec::new();
-    }
-
-    cleaned.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mask = compute_nearfield_retention_mask(&cleaned, cfg);
-
-    cleaned
-        .into_iter()
-        .zip(mask)
-        .filter_map(|((s, e, _, _), keep)| keep.then_some((s, e)))
-        .collect()
-}
-
-/// Sample-accurate near-field partitioner for full-clip 16 kHz PCM VAD spans, returning
-/// `(kept_spans, rejected_spans)`.
-pub fn filter_nearfield_sample_spans(
-    raw_spans: &[SampleSpan],
-    pcm: &[f32],
-    cfg: &PipelineConfig,
-) -> (Vec<SampleSpan>, Vec<SampleSpan>) {
-    if raw_spans.is_empty() || pcm.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-
-    let total_samples = pcm.len();
-    let mut cleaned: Vec<SampleSpan> = raw_spans
-        .iter()
-        .filter_map(|s| {
-            let start = s.start_sample.min(total_samples);
-            let end = s.end_sample.min(total_samples);
-            (end > start).then_some(SampleSpan {
-                start_sample: start,
-                end_sample: end,
-            })
-        })
-        .collect();
-
-    if cleaned.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-
-    cleaned.sort_by_key(|s| (s.start_sample, s.end_sample));
-
-    let mut ms_entries: Vec<(i64, i64, f64, i64)> = Vec::with_capacity(cleaned.len());
-    for sp in &cleaned {
-        let (p90_db, loud_ms) =
-            compute_span_loudness(&pcm[sp.start_sample..sp.end_sample], cfg.nearfield_anchor_db);
-        let start_ms = ((sp.start_sample as u64 * 1000) / u64::from(TARGET_SAMPLE_RATE)) as i64;
-        let dur_ms =
-            (((sp.end_sample - sp.start_sample) as u64 * 1000) / u64::from(TARGET_SAMPLE_RATE))
-                as i64;
-        let end_ms = start_ms.saturating_add(dur_ms.max(1));
-        ms_entries.push((start_ms, end_ms, p90_db, loud_ms));
-    }
-
-    let mask = compute_nearfield_retention_mask(&ms_entries, cfg);
-    let mut kept = Vec::with_capacity(cleaned.len());
-    let mut rejected = Vec::new();
-    for (sp, keep) in cleaned.into_iter().zip(mask) {
-        if keep {
-            kept.push(sp);
-        } else {
-            rejected.push(sp);
-        }
-    }
-    (kept, rejected)
 }
 
 #[cfg(test)]
@@ -820,23 +569,5 @@ mod tests {
             end: 5.0,
         }];
         assert!(validate_monotonic_words(out_of_bounds, 2.0).is_none());
-    }
-
-    #[test]
-    fn dual_threshold_nearfield_anchor_filter_preserves_57da6ad_semantics() {
-        let cfg = PipelineConfig::default();
-        // Distant background (-30 dB) with no anchor -> dropped.
-        let far_only = vec![(0, 2000, -30.0, 0), (5000, 7000, -32.0, 0)];
-        assert!(filter_nearfield_spans_ms(&far_only, &cfg).is_empty());
-
-        // Near-field anchor (-20 dB, 1000 ms loud) opens ±45s window, keeping -30 dB partner
-        // inside window while dropping distant -30 dB outside window (at 100s).
-        let mixed = vec![
-            (10_000, 12_000, -20.0, 1000),
-            (20_000, 22_000, -30.0, 0),
-            (100_000, 102_000, -30.0, 0),
-        ];
-        let kept = filter_nearfield_spans_ms(&mixed, &cfg);
-        assert_eq!(kept, vec![(10_000, 12_000), (20_000, 22_000)]);
     }
 }

@@ -1,8 +1,8 @@
 # 服务端自闭环声纹识别与可选本地推理端（`apps/local-infer`）架构设计
 
 > **核心定位与落地现状**：
-> * **跨场声纹识别归属 `apps/server` 自闭环（已落地，`voiceprint.mode: "auto"` 按环境自动开启）**：轻量的声纹向量提取、多原型底库存储、余弦匹配、规范本人（`is_self = 1`）单双轨统一归口、跨设备 `[我]` 冷启动、LLM 交叉印证、历史追认、离线 Web 管理台声纹治理、`apps/server/tools/onnx-helper`（含 `vad` / `embed` / `serve` 与离线标定脚本 `calibrate.py`）及 glibc 镜像 `apps/server/Dockerfile.onnx` 均已在 `apps/server` 完成实现（Go 主进程保持 `CGO_ENABLED=0` 零 CGO）。**即使完全不部署 `apps/local-infer`，单靠 `apps/server` + 云端 ASR 也能实现全功能 7×24 自闭环**（含录音豆单轨跨场认出 `[我]` 与常联系人物）。详细组件架构见 [`apps/server/docs/architecture.md`](../apps/server/docs/architecture.md)。
-> * **可选 `apps/local-infer` 专注重算力替代云端 ASR（已落地，Rust 薄守护进程 + 托管官方预编译 `CrispStrobe/CrispASR` `v0.8.61`，零 Python、零 C-ABI FFI）**：作为完全可选、被动监听 HTTP 端口的本地重算力推理节点，默认采用 `VibeVoice-ASR`（MIT，默认 `Q4_K_M` ~4.59 GB / 可选 `Q8_0` ~9.01 GB，通过 CLI 子进程原生 24 kHz 解码规避 `v0.8.61 --server` 16 kHz→24 kHz 升速缺陷）+ `Qwen3-ForcedAligner-0.6B`（Apache-2.0，~504 MB，对洁净非占位段调用 `--align-only` 输出词级时间戳并在 `RC=10` 时无损降级为段级时间轴）+ `Silero VAD` ONNX（MIT）与无状态 `WeSpeaker` 256 维 ONNX 声纹提取；也支持 16 kHz 通用后端走托管 `crispasr --server`（含 `idle_unload_sec` 直接 `kill` 归还 100% 内存，及可选 `foxnose` CC-BY-4.0 / `sortformer` OpenMDW-1.1 后处理分离）。由 `apps/server` 通过标准 OpenAI 兼容转写协议（`diarized_json` / `verbose_json`，含段内 `words`）零代码主动调用，不碰数据库、不维护声纹底库。详细组件架构与使用请见 [`apps/local-infer/docs/architecture.md`](../apps/local-infer/docs/architecture.md) 与 [`apps/local-infer/docs/usage.md`](../apps/local-infer/docs/usage.md)。
+> * **跨场声纹识别与 Silero VAD 统一归属 `apps/server` 自闭环（已落地，`voiceprint.mode: "auto"` 按环境自动开启）**：轻量的声纹向量提取、多原型底库存储、余弦匹配、规范本人（`is_self = 1`）单双轨统一归口、跨设备 `[我]` 冷启动、LLM 交叉印证、历史追认、离线 Web 管理台声纹治理、`apps/server/tools/onnx-helper`（含 `vad` / `embed` / `serve` 与离线标定脚本 `calibrate.py`，支持 `onnx.threads` 配置线程数）以及统一 `debian:bookworm-slim` 单镜像 `apps/server/Dockerfile`（内置经 SHA256 校验的 `/models/silero_vad.onnx` 与 `/models/cnceleb_resnet34_LM.onnx`，默认 `wespeaker-cnceleb-resnet34-lm-v1`）均已在 `apps/server` 完成实现（Go 主进程保持 `CGO_ENABLED=0` 零 CGO）。**即使完全不部署 `apps/local-infer`，单靠 `apps/server` + 云端 ASR 也能实现全功能 7×24 自闭环**（含录音豆单轨跨场认出 `[我]` 与常联系人物）。详细组件架构见 [`apps/server/docs/architecture.md`](../apps/server/docs/architecture.md)。
+> * **可选 `apps/local-infer` 专注重算力替代云端 ASR（已落地，Rust 薄守护进程 + 托管官方预编译 `CrispStrobe/CrispASR` `v0.8.61`，零 Python、零 ONNX、零 C-ABI FFI）**：作为完全可选、被动监听 HTTP 端口的本地重算力推理节点，默认采用 `VibeVoice-ASR`（MIT，默认 `Q4_K_M` ~4.59 GB / 可选 `Q8_0` ~9.01 GB，通过 CLI 子进程原生 24 kHz 解码规避 `v0.8.61 --server` 16 kHz→24 kHz 升速缺陷）+ `Qwen3-ForcedAligner-0.6B`（Apache-2.0，~504 MB，对洁净非占位段调用 `--align-only` 输出词级时间戳并在 `RC=10` 时无损降级为段级时间轴）；也支持 16 kHz 通用后端走托管 `crispasr --server`（含 `idle_unload_sec` 直接 `kill` 归还 100% 内存，及可选 `foxnose` CC-BY-4.0 / `sortformer` OpenMDW-1.1 后处理分离）。由 `apps/server` 通过标准 OpenAI 兼容转写协议（`diarized_json` / `verbose_json`，含段内 `words`）零代码主动调用，对外仅暴露 `/v1/audio/transcriptions` 与 `/healthz`，不承载 VAD / 声纹、不碰数据库、不维护声纹底库。详细组件架构与使用请见 [`apps/local-infer/docs/architecture.md`](../apps/local-infer/docs/architecture.md) 与 [`apps/local-infer/docs/usage.md`](../apps/local-infer/docs/usage.md)。
 
 ---
 
@@ -72,7 +72,7 @@ flowchart LR
 
 * **CLI 批量子进程模式（默认推荐）**：
   * 每场会议异步进入声纹阶段时，`server` 先为本场需要提取的 1~N 个说话人裁出临时 `16kHz mono WAV` 短切片，**单次调用** Helper CLI 一次性算完本场全部说话人，避免反复冷启动加载模型；算完子进程立即退出，空闲内存占用为 **0 MB**。
-  * 固定注入单线程环保变量（`OMP_NUM_THREADS=1`、`ORT_INTRA_OP_NUM_THREADS=1`、`ORT_INTER_OP_NUM_THREADS=1`），确保低配 VPS 串行运行时不抢占主服务 CPU 与内存。
+  * 注入可控线程环境变量（由 `onnx.threads` / `HEARD_ONNX_THREADS` 控制，默认 `1`，多核宿主机可配 `2`：`OMP_NUM_THREADS`、`ORT_INTRA_OP_NUM_THREADS` 等与目标线程数一致，`ORT_INTER_OP_NUM_THREADS=1`），兼顾低配 VPS 稳定运行与多核吞吐。
   * **CLI 约定示例**：
     ```bash
     # 1) 兼容现有 vad.silero_bin 契约（长录音切分）
@@ -107,9 +107,9 @@ flowchart LR
     ```
 * **同机 Sidecar HTTP 模式（可选）**：
   * 若部署在 2C4G+ 机器并希望免去 ~300 ms 子进程冷启动，可将同一 Helper 以本地回环 HTTP 服务（`http://127.0.0.1:<port>/embed`）随 Docker Compose 同机启动，`server` 侧抽象统一的 `VoiceprintExtractor` Go 接口，平滑兼容 CLI 与同机 HTTP 两种模式。
-* **容器镜像注意（glibc vs musl）**：
-  * 当前 [apps/server/Dockerfile](../apps/server/Dockerfile) 基于 `alpine:3.21`（musl），而官方预编译的 `ONNX Runtime` / `sherpa-onnx` Linux 二进制依赖 `glibc`。
-  * 保持默认精简版 Alpine 镜像（关闭声纹时体积最小），同时提供启用内置声纹/Silero VAD 的 `debian:bookworm-slim` 镜像（或独立 Sidecar 镜像），规避 musl 兼容性问题。
+* **容器镜像统一（glibc 单镜像）**：
+  * 官方预编译的 `ONNX Runtime` Linux 二进制依赖 `glibc`。
+  * [apps/server/Dockerfile](../apps/server/Dockerfile) 已统一为 `debian:bookworm-slim` 单镜像（内置 `heard`、`ffmpeg`、`heard-onnx-helper` 与经 SHA256 校验的 `/models/silero_vad.onnx`、`/models/cnceleb_resnet34_LM.onnx`），开箱即用，彻底消除 Alpine 与 `Dockerfile.onnx` 双变体维护成本（历史 `:onnx` tag 保留为指向同一镜像的过渡别名）。
 
 ### 3.2 单切片推理流水线与“子窗离群过滤”
 
@@ -287,7 +287,7 @@ flowchart LR
 **关键设计点**：
 * **利用 `response_format` 自动省算力**：对照 [openai_asr.go](../apps/server/internal/provider/openai_asr.go#L231-L238)，`apps/server` 处理电脑双轨左轨（`[我]`，`Diarize: false`）时会发 `response_format=verbose_json`，处理单轨或双轨右轨（`Diarize: true`）时会发 `response_format=diarized_json`。在 `verbose_json` 模式下按需跳过额外分离并省略 `speaker` 字段。
 * **默认单遍原生分离 + 可选无损降级词级对齐**：默认 `VibeVoice-ASR`（MIT）以 24 kHz CLI 子进程单遍完成转写与场内说话人分离；随后仅对非占位洁净段按 `<= 110 s` 窗口调用 `Qwen3-ForcedAligner-0.6B`（`--align-only`）补齐词级时间戳，遇占位符、`RC=10` 坍缩或超时无损保留段级时间戳不丢字。
-* **严格有界并发与空闲零负担**：固定单槽推理串行 + 默认 `max_queue_size = 1`（前置总准入 `1 + max_queue_size`，吸收双轨左右声道并发，第 3 路请求在上传落盘前直接返回 `503 Service Unavailable` + `Retry-After: 5`）；默认 `vibevoice` CLI 子进程每次请求结束即退出归还全部模型内存，16 kHz 备选栈托管 `crispasr --server` 并在闲置满 `idle_unload_sec`（默认 180 秒）后直接 `kill` 回收（同时释放缓存的 ONNX 会话），使待机内存回落至 `~8 MB` RSS。
+* **严格有界并发与空闲零负担**：固定单槽推理串行 + 默认 `max_queue_size = 1`（前置总准入 `1 + max_queue_size`，吸收双轨左右声道并发，第 3 路请求在上传落盘前直接返回 `503 Service Unavailable` + `Retry-After: 5`）；默认 `vibevoice` CLI 子进程每次请求结束即退出归还全部模型内存，16 kHz 备选栈托管 `crispasr --server` 并在闲置满 `idle_unload_sec`（默认 180 秒）后直接 `kill` 回收，使待机内存回落至 `~8 MB` RSS。
 * **零留存隐私边界**：上传音频仅落在带实例文件锁的隔离临时目录，解码完成后或异常中断后立即清理，推理节点本地不持久化任何原始音频与逐字稿。
 
 ### 4.2 与 `apps/server` 的接口契约（顶层 `local_infer:` 一键接入）
@@ -310,14 +310,11 @@ local_infer:
     "device": "metal",
     "asr_backend": "crispasr/vibevoice/vibevoice-asr-q4_k.gguf",
     "diarizer_backend": "crispasr/native",
-    "vad_backend": "onnx/silero_vad.onnx",
     "aligner_backend": "crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf",
     "models_loaded": false,
     "active_jobs": 0,
     "queued_jobs": 0,
-    "max_queue_size": 1,
-    "voiceprint_model_id": "wespeaker-cnceleb-resnet34-lm-v1",
-    "voiceprint_dim": 256
+    "max_queue_size": 1
   }
   ```
 

@@ -216,7 +216,7 @@ stateDiagram-v2
 - **备选方案与取舍**：
   - *在 Go 内通过 CGO 链接 ONNX Runtime*：失去 `CGO_ENABLED=0` 静态编译能力，且常驻内存难回收；
   - *放到 `apps/local-infer`*：强绑定重算力机器，纯云端 API 用户无法使用跨场认人；
-  - *最终选择*：默认关闭（零依赖），开启后走 `heard-onnx-helper`（`cli` 模式按需拉起单线程子进程算完即退，`http` 模式支持回环 Sidecar 免冷启动），同时在 `Dockerfile.onnx` 中提供开箱即用的 glibc 镜像。
+  - *最终选择*：`voiceprint.mode: "auto"` 按环境自动启用，走 `heard-onnx-helper`（`cli` 模式按需拉起短命子进程算完即退，线程数由 `onnx.threads` 控制默认 `1`；可选 `http` 模式支持外部 Sidecar 免冷启动），并在统一 [Dockerfile](../Dockerfile)（`debian:bookworm-slim`）中内置 `heard-onnx-helper` 与经 SHA256 校验的 Silero VAD / WeSpeaker 模型，开箱即用。
 
 ### 决策 3：原始逐字稿不可变，所有修订走 `edit_drafts` 审核流，校对另存 `corrected_text`
 

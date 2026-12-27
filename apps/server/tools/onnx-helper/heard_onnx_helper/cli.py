@@ -14,6 +14,23 @@ from pathlib import Path
 from typing import Any, TextIO
 
 
+def resolve_threads(cli_threads: int | None) -> int:
+    if cli_threads is not None:
+        if int(cli_threads) < 1:
+            raise ValueError("--threads must be >= 1")
+        return int(cli_threads)
+    raw = os.environ.get("HEARD_ONNX_THREADS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"invalid HEARD_ONNX_THREADS={raw!r}: must be a positive integer") from exc
+        if val < 1:
+            raise ValueError(f"invalid HEARD_ONNX_THREADS={raw!r}: must be >= 1")
+        return val
+    return 1
+
+
 def enforce_thread_env(threads: int) -> None:
     t = str(max(1, int(threads)))
     for var in (
@@ -47,11 +64,12 @@ def _write_segments_json_stream(segments: Iterable[Any], out: TextIO) -> None:
 
 
 def run_vad_command(args: argparse.Namespace) -> int:
-    enforce_thread_env(args.threads)
+    threads = resolve_threads(args.threads)
+    enforce_thread_env(threads)
     from .audio import iter_audio_16k_mono_chunks
     from .embed import build_vad_runner
 
-    runner = build_vad_runner(args.model, threads=args.threads)
+    runner = build_vad_runner(args.model, threads=threads)
     stream_fn = getattr(runner, "iter_detect_stream", runner.detect_stream)
     segments = stream_fn(
         iter_audio_16k_mono_chunks(args.input),
@@ -62,7 +80,8 @@ def run_vad_command(args: argparse.Namespace) -> int:
 
 
 def run_embed_command(args: argparse.Namespace) -> int:
-    _enforce_thread_env(args.threads)
+    threads = resolve_threads(args.threads)
+    _enforce_thread_env(threads)
     from .embed import OnnxSpeakerEmbedder, build_vad_runner, extract_manifest_slices
 
     manifest_raw = Path(args.manifest).read_text(encoding="utf-8")
@@ -70,8 +89,8 @@ def run_embed_command(args: argparse.Namespace) -> int:
     slices = manifest.get("slices", [])
     if not isinstance(slices, list):
         raise ValueError("manifest.slices must be an array")
-    embedder = OnnxSpeakerEmbedder(args.model, model_id=args.model_id or "", threads=args.threads)
-    vad_runner = build_vad_runner(args.vad_model, threads=args.threads)
+    embedder = OnnxSpeakerEmbedder(args.model, model_id=args.model_id or "", threads=threads)
+    vad_runner = build_vad_runner(args.vad_model, threads=threads)
     resp = extract_manifest_slices(
         slices,
         embedder=embedder,
@@ -83,12 +102,13 @@ def run_embed_command(args: argparse.Namespace) -> int:
 
 
 def run_serve_command(args: argparse.Namespace) -> int:
-    _enforce_thread_env(args.threads)
+    threads = resolve_threads(args.threads)
+    _enforce_thread_env(threads)
     from .embed import OnnxSpeakerEmbedder, build_vad_runner
     from .server import create_sidecar_server
 
-    embedder = OnnxSpeakerEmbedder(args.model, model_id=args.model_id or "", threads=args.threads)
-    vad_runner = build_vad_runner(args.vad_model, threads=args.threads)
+    embedder = OnnxSpeakerEmbedder(args.model, model_id=args.model_id or "", threads=threads)
+    vad_runner = build_vad_runner(args.vad_model, threads=threads)
     api_key = (args.api_key or os.environ.get("HEARD_ONNX_API_KEY", "")).strip()
     srv = create_sidecar_server(
         host=args.host,
@@ -116,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vad.add_argument("--input", required=True, help="Path to audio file")
     p_vad.add_argument("--model", default="", help="Path to silero_vad.onnx (required)")
     p_vad.add_argument("--threshold", type=float, default=0.5, help="Speech probability threshold")
-    p_vad.add_argument("--threads", type=int, default=1, help="ONNX intra-op threads")
+    p_vad.add_argument("--threads", type=int, default=None, help="ONNX intra-op threads (default: HEARD_ONNX_THREADS or 1)")
     p_vad.set_defaults(func=run_vad_command)
 
     p_embed = sub.add_parser("embed", help="Batch-extract speaker embeddings from a manifest JSON")
@@ -125,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_embed.add_argument("--model-id", default="", help="Optional stable model_id override")
     p_embed.add_argument("--vad-model", default="", help="Path to silero_vad.onnx (required)")
     p_embed.add_argument("--vad-threshold", type=float, default=0.5, help="VAD threshold")
-    p_embed.add_argument("--threads", type=int, default=1, help="ONNX intra-op threads")
+    p_embed.add_argument("--threads", type=int, default=None, help="ONNX intra-op threads (default: HEARD_ONNX_THREADS or 1)")
     p_embed.set_defaults(func=run_embed_command)
 
     p_serve = sub.add_parser("serve", help="Run HTTP sidecar exposing POST /v1/audio/speaker-embeddings")
@@ -137,7 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=8091, help="Bind port (default 8091)")
     p_serve.add_argument("--api-key", default="", help="Optional Bearer API key (or HEARD_ONNX_API_KEY)")
     p_serve.add_argument("--allow-non-loopback", action="store_true", help="Allow binding to non-loopback host")
-    p_serve.add_argument("--threads", type=int, default=1, help="ONNX intra-op threads")
+    p_serve.add_argument("--threads", type=int, default=None, help="ONNX intra-op threads (default: HEARD_ONNX_THREADS or 1)")
     p_serve.set_defaults(func=run_serve_command)
 
     return parser

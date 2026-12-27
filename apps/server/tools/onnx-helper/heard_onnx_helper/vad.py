@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+import math
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +14,10 @@ from .audio import TARGET_SAMPLE_RATE
 
 SILERO_WINDOW_SAMPLES = 512
 SILERO_FRAME_MS = 32.0
+DEFAULT_VAD_THRESHOLD = 0.5
+DEFAULT_VAD_MIN_SPEECH_MS = 150
+DEFAULT_VAD_MIN_SILENCE_MS = 800
+DEFAULT_VAD_PAD_MS = 200
 
 
 @dataclass(frozen=True)
@@ -36,106 +40,137 @@ class VADRunner(Protocol):
 
 
 class _SegmentStreamAccumulator:
-    """Streaming hysteresis state machine yielding finalized segments in O(1) memory."""
+    """Streaming Silero VAD hysteresis state machine yielding finalized segments in O(1) memory.
+
+    Matches upstream Silero VAD / transcribe.cpp v0.6.0 semantics:
+    - Filters candidate speech spans by unpadded duration (`> min_speech_ms`) BEFORE applying `pad_ms`,
+      so brief noise spikes cannot survive by being inflated by padding.
+    - Resets silence tracking (`_temp_end_ms`) only when `prob >= threshold` (not on midband
+      probabilities in `[neg_threshold, threshold)`).
+    - Applies symmetric gap-splitting padding between adjacent spans when `silence < 2 * pad_ms`.
+    """
 
     def __init__(
         self,
         frame_ms: float = SILERO_FRAME_MS,
-        threshold: float = 0.5,
-        min_speech_ms: int = 250,
-        min_silence_ms: int = 300,
-        pad_ms: int = 60,
+        threshold: float = DEFAULT_VAD_THRESHOLD,
+        min_speech_ms: int = DEFAULT_VAD_MIN_SPEECH_MS,
+        min_silence_ms: int = DEFAULT_VAD_MIN_SILENCE_MS,
+        pad_ms: int = DEFAULT_VAD_PAD_MS,
     ) -> None:
         self._frame_ms = float(frame_ms)
-        self._threshold = float(threshold)
-        self._neg_threshold = max(0.05, self._threshold - 0.15)
-        self._min_speech_ms = int(min_speech_ms)
-        self._min_silence_frames = max(1, int(round(min_silence_ms / self._frame_ms)))
-        self._pad_ms = int(pad_ms)
+        th = float(threshold)
+        if not math.isfinite(th):
+            th = DEFAULT_VAD_THRESHOLD
+        self._threshold = min(0.99, max(0.01, th))
+        self._neg_threshold = max(0.01, self._threshold - 0.15)
+        self._min_speech_ms = max(0, int(min_speech_ms))
+        self._min_silence_ms = max(0, int(min_silence_ms))
+        self._pad_ms = max(0, int(pad_ms))
 
         self._frame_idx = 0
         self._triggered = False
-        self._start_frame = 0
-        self._silence_run = 0
-        self._pending: deque[tuple[int, int]] = deque()
-        self._tail: SpeechSegment | None = None
+        self._cur_start_ms = 0.0
+        self._temp_end_ms: float | None = None
+        self._prev_raw: tuple[int, int] | None = None
+        self._prev_start_ms = 0
 
-    def _merge_one(self, s_ms: int, e_ms: int) -> SpeechSegment | None:
-        if e_ms - s_ms < self._min_speech_ms:
-            return None
-        if self._tail is None:
-            self._tail = SpeechSegment(s_ms, e_ms)
-            return None
-        if s_ms <= self._tail.end_ms:
-            self._tail = SpeechSegment(self._tail.start_ms, max(self._tail.end_ms, e_ms))
-            return None
-        emitted = self._tail
-        self._tail = SpeechSegment(s_ms, e_ms)
-        return emitted
+    def _accept_raw(self, raw_s: int, raw_e: int) -> Iterator[SpeechSegment]:
+        if raw_e <= raw_s:
+            return
+        if self._prev_raw is None:
+            self._prev_start_ms = max(0, raw_s - self._pad_ms)
+            self._prev_raw = (raw_s, raw_e)
+            return
 
-    def _flush_confirmed(self, guaranteed_ms: int) -> Iterator[SpeechSegment]:
-        while self._pending and self._pending[0][1] <= guaranteed_ms:
-            s_ms, raw_e_ms = self._pending.popleft()
-            emitted = self._merge_one(s_ms, raw_e_ms)
-            if emitted is not None:
-                yield emitted
+        _, prev_e = self._prev_raw
+        silence = raw_s - prev_e
+        if silence < 2 * self._pad_ms:
+            half = max(0, silence // 2)
+            prev_end = prev_e + half
+            if prev_end > self._prev_start_ms:
+                yield SpeechSegment(self._prev_start_ms, prev_end)
+            self._prev_start_ms = max(0, raw_s - half)
+        else:
+            prev_end = prev_e + self._pad_ms
+            if prev_end > self._prev_start_ms:
+                yield SpeechSegment(self._prev_start_ms, prev_end)
+            self._prev_start_ms = max(0, raw_s - self._pad_ms)
+        self._prev_raw = (raw_s, raw_e)
 
     def feed(self, prob: float) -> Iterator[SpeechSegment]:
-        i = self._frame_idx
+        cur_ms = self._frame_idx * self._frame_ms
         self._frame_idx += 1
 
-        if not self._triggered:
-            if prob >= self._threshold:
-                self._triggered = True
-                self._start_frame = i
-                self._silence_run = 0
-            elif self._pending:
-                yield from self._flush_confirmed(int(i * self._frame_ms))
-        else:
-            if prob < self._neg_threshold:
-                self._silence_run += 1
-                if self._silence_run >= self._min_silence_frames:
-                    end_frame = i - self._silence_run + 1
-                    s_ms = max(0, int(round(self._start_frame * self._frame_ms)) - self._pad_ms)
-                    raw_e_ms = int(round(end_frame * self._frame_ms)) + self._pad_ms
-                    self._pending.append((s_ms, raw_e_ms))
-                    self._triggered = False
-                    self._silence_run = 0
-                    yield from self._flush_confirmed(int(i * self._frame_ms))
-            else:
-                self._silence_run = 0
+        if not math.isfinite(prob):
+            prob = 0.0
+
+        # Speech returns after a pending silence start: reset silence timer.
+        if prob >= self._threshold and self._temp_end_ms is not None:
+            self._temp_end_ms = None
+
+        # Start of speech.
+        if prob >= self._threshold and not self._triggered:
+            self._triggered = True
+            self._cur_start_ms = cur_ms
+            self._temp_end_ms = None
+            return
+
+        # Silence while in speech.
+        if prob < self._neg_threshold and self._triggered:
+            if self._temp_end_ms is None:
+                self._temp_end_ms = cur_ms
+            if cur_ms - self._temp_end_ms >= self._min_silence_ms:
+                raw_s = int(round(self._cur_start_ms))
+                raw_e = int(round(self._temp_end_ms))
+                self._triggered = False
+                self._temp_end_ms = None
+                if raw_e - raw_s > self._min_speech_ms:
+                    yield from self._accept_raw(raw_s, raw_e)
+
+        # Incrementally emit the buffered previous segment once no future segment can fall within
+        # 2 * pad_ms of its unpadded end (preserves exact symmetric padding with O(1) memory).
+        if (
+            not self._triggered
+            and self._prev_raw is not None
+            and cur_ms >= self._prev_raw[1] + 2 * self._pad_ms
+        ):
+            prev_end = self._prev_raw[1] + self._pad_ms
+            if prev_end > self._prev_start_ms:
+                yield SpeechSegment(self._prev_start_ms, prev_end)
+            self._prev_raw = None
 
     def finalize(self, total_ms: int) -> Iterator[SpeechSegment]:
         if total_ms <= 0 or self._frame_idx == 0:
-            self._pending.clear()
-            self._tail = None
+            self._triggered = False
+            self._temp_end_ms = None
+            self._prev_raw = None
             return
         if self._triggered:
-            s_ms = max(0, int(round(self._start_frame * self._frame_ms)) - self._pad_ms)
-            self._pending.append((s_ms, total_ms))
+            raw_s = int(round(self._cur_start_ms))
+            raw_e = int(total_ms)
             self._triggered = False
+            self._temp_end_ms = None
+            if raw_e - raw_s > self._min_speech_ms:
+                yield from self._accept_raw(raw_s, raw_e)
 
-        while self._pending:
-            s_ms, raw_e_ms = self._pending.popleft()
-            e_ms = min(total_ms, raw_e_ms)
-            emitted = self._merge_one(s_ms, e_ms)
-            if emitted is not None:
-                yield emitted
-
-        if self._tail is not None:
-            emitted = self._tail
-            self._tail = None
-            yield emitted
+        if self._prev_raw is not None:
+            _, prev_e = self._prev_raw
+            end_ms = min(int(total_ms), prev_e + self._pad_ms)
+            start_ms = min(self._prev_start_ms, end_ms)
+            self._prev_raw = None
+            if end_ms > start_ms:
+                yield SpeechSegment(start_ms, end_ms)
 
 
 def segments_from_frame_probs(
     probs: np.ndarray,
     frame_ms: float,
     total_ms: int,
-    threshold: float = 0.5,
-    min_speech_ms: int = 250,
-    min_silence_ms: int = 300,
-    pad_ms: int = 60,
+    threshold: float = DEFAULT_VAD_THRESHOLD,
+    min_speech_ms: int = DEFAULT_VAD_MIN_SPEECH_MS,
+    min_silence_ms: int = DEFAULT_VAD_MIN_SILENCE_MS,
+    pad_ms: int = DEFAULT_VAD_PAD_MS,
 ) -> list[SpeechSegment]:
     """Convert per-frame speech probabilities into merged speech intervals."""
     if probs.size == 0 or total_ms <= 0:
@@ -202,7 +237,7 @@ class EnergyVAD:
 
 
 class SileroOnnxVAD:
-    """Single-threaded ONNX Runtime Silero VAD supporting v4 and v5 model signatures in O(1) memory."""
+    """CPU ONNX Runtime Silero VAD supporting v4 and v5 model signatures in O(1) memory."""
 
     def __init__(self, model_path: str | Path, threads: int = 1) -> None:
         import onnxruntime as ort  # type: ignore

@@ -1,8 +1,7 @@
 services:
   heard:
-    # Default pulls prebuilt multi-arch Alpine image from GHCR.
-    # For in-container cross-session voiceprint / Silero VAD, set:
-    #   HEARD_IMAGE=ghcr.io/tiaot33/heard-server:onnx
+    # Unified Debian glibc multi-arch image from GHCR (includes heard, ffmpeg,
+    # heard-onnx-helper, and SHA256-verified Silero VAD + WeSpeaker ONNX models under /models).
     # To build locally from source instead, run `docker compose up -d --build`.
     image: ${HEARD_IMAGE:-ghcr.io/tiaot33/heard-server:latest}
     build:
@@ -16,9 +15,8 @@ services:
       # Put config.yaml inside ./data/config.yaml (copy from config.example.yaml, chmod 600);
       # heard auto-discovers /data/config.yaml when --config / HEARD_CONFIG is not set.
       - ./data:/data
-      # Optional Anker lark-cli mount (the default alpine image does not bundle lark-cli;
-      # host binary must be musl/static-compatible, otherwise run heard directly on the host.
-      # Always store credentials OUTSIDE the Docker build context directory):
+      # Optional Anker lark-cli mount (this image does not bundle lark-cli;
+      # always store credentials OUTSIDE the Docker build context directory):
       # - /usr/local/bin/lark-cli:/usr/local/bin/lark-cli:ro
       # - /srv/heard-lark-home:/lark-home
     environment:
@@ -27,6 +25,8 @@ services:
       # Pass HEARD_AUTH_TOKEN from host env when using pure-Env mode; leave unset when
       # server.auth_token is configured in ./data/config.yaml (empty env does not override YAML).
       - HEARD_AUTH_TOKEN=${HEARD_AUTH_TOKEN:-}
+      # Optional CPU intra-op threads for local Silero VAD & WeSpeaker ONNX helper (default 1; e.g. 2 on multi-core hosts):
+      # - HEARD_ONNX_THREADS=2
       # Optional explicit timezone override:
       # - HEARD_TIMEZONE=Asia/Shanghai
       # Optional explicit config file path (defaults to <data-dir>/config.yaml if present):
