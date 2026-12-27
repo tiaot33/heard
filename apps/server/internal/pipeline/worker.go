@@ -532,7 +532,7 @@ func (w *Worker) executeJob(ctx context.Context, rt *workerRuntime, job db.Job) 
 	}
 
 	errMsg := truncateError(err.Error())
-	errClass, retryAfter := classifyJobError(err)
+	errClass, retryAfter := classifyJobErrorForBackend(err, rt.isBackendOnlineForJob(job.JobType))
 	if errClass == jobErrorComputeUnavailable {
 		now := w.now()
 		dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
@@ -1815,7 +1815,7 @@ func (w *Worker) planTrackWindows(ctx context.Context, rt *workerRuntime, trackP
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
-		errClass, _ := classifyJobError(err)
+		errClass, _ := classifyJobErrorForBackend(err, rt.isBackendOnlineForJob("slice"))
 		if errClass == jobErrorComputeUnavailable {
 			return nil, err
 		}
@@ -2237,7 +2237,50 @@ const (
 	jobErrorPermanent
 )
 
+func (rt *workerRuntime) isBackendOnlineForJob(jobType string) bool {
+	if rt == nil {
+		return true
+	}
+	switch jobType {
+	case "slice":
+		return rt.sliceReady == nil || rt.sliceReady()
+	case "voiceprint":
+		return rt.voiceprint.Ready == nil || rt.voiceprint.Ready()
+	case "rerun_summarize", "rerun_embed", "rerun_correct":
+		return true
+	default:
+		return rt.asrReady == nil || rt.asrReady()
+	}
+}
+
+func isDialOrDNSError(err error) bool {
+	for cur := err; cur != nil; {
+		if opErr, ok := cur.(*net.OpError); ok {
+			if opErr.Op == "dial" || opErr.Op == "proxyconnect" {
+				return true
+			}
+		}
+		if _, ok := cur.(*net.DNSError); ok {
+			return true
+		}
+		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
+			for _, sub := range multi.Unwrap() {
+				if isDialOrDNSError(sub) {
+					return true
+				}
+			}
+			return false
+		}
+		cur = errors.Unwrap(cur)
+	}
+	return false
+}
+
 func classifyJobError(err error) (jobErrorClass, time.Duration) {
+	return classifyJobErrorForBackend(err, true)
+}
+
+func classifyJobErrorForBackend(err error, backendOnline bool) (jobErrorClass, time.Duration) {
 	if err == nil {
 		return jobErrorRetryable, 0
 	}
@@ -2268,8 +2311,20 @@ func classifyJobError(err error) (jobErrorClass, time.Duration) {
 		}
 		return jobErrorRetryable, apiErr.RetryAfter
 	}
-	if errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, io.EOF) ||
+	// When the compute backend is online and the error is not a dial/DNS failure,
+	// treat context.DeadlineExceeded as a retryable per-job timeout that burns
+	// attempts up to max_attempts instead of looping forever via DeferJob.
+	// Deliberate assumption: relies on the readiness probe (e.g. LocalInferMonitor
+	// /healthz) reflecting node availability; if the node goes offline in the brief
+	// window before the next probe while a job also hits its client timeout, at most
+	// one attempt is consumed before readiness flips offline.
+	if errors.Is(err, context.DeadlineExceeded) {
+		if backendOnline && !isDialOrDNSError(err) {
+			return jobErrorRetryable, 0
+		}
+		return jobErrorComputeUnavailable, 0
+	}
+	if errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) {
 		return jobErrorComputeUnavailable, 0
 	}

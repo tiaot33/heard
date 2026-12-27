@@ -138,9 +138,14 @@ func TestLeaseFencingWithoutContenderABAAndSubMillisecondPrecision(t *testing.T)
 		t.Fatalf("CompletePipelineJob after expiry = %v, want ErrLeaseLost", err)
 	}
 
+	reclaimed1, ok, err := store.ClaimNextJob(ctx, expiredAt, time.Minute)
+	if err != nil || !ok || reclaimed1.ID != jobID {
+		t.Fatalf("reclaim expired job1 = (%+v, %v, %v), want %s", reclaimed1, ok, err, jobID)
+	}
+	if err := store.FailJob(ctx, jobID, reclaimed1.LeaseToken, "done", expiredAt); err != nil {
+		t.Fatalf("FailJob job1: %v", err)
+	}
 	sess2, _, job2ID := seedTestJob(t, store, 3)
-	_, _, _ = store.ClaimNextJob(ctx, expiredAt, time.Minute)
-	_ = store.FailJob(ctx, jobID, func() string { j, _ := store.GetJob(ctx, jobID); return j.LeaseToken }(), "done", expiredAt)
 
 	claim1, ok, err := store.ClaimNextJob(ctx, t0.Add(time.Second), 5*time.Minute)
 	if err != nil || !ok || claim1.ID != job2ID || claim1.Attempts != 1 {
