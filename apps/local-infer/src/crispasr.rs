@@ -243,12 +243,17 @@ pub fn run_command_cancellable(
 }
 
 // Conservative generation token cap for VibeVoice-ASR CLI (`-n`):
-// Fast Mandarin/English speech (~3–3.5 tokens/s) plus VibeVoice JSON turn/timestamp
-// framing (~1–1.5 tokens/s) fits comfortably within ~5 tokens/s while preventing
-// noisy segments from looping for thousands of tokens (upstream default ~8 * sec).
-pub const VIBEVOICE_MAX_TOKENS_PER_SEC: f64 = 5.0;
+// Measured against the VibeVoice-ASR / Qwen2.5 tokenizer, normal 10-12m dialogue
+// with per-turn JSON framing (`Start`/`End`/`Speaker`/`Content`) takes ~6.7 tokens/s
+// (~4,040 tokens for 600s, ~4,856 tokens for 720s). Scaling at 8.0 tokens/s with a
+// [256, 8192] primary budget gives ~19% headroom for normal-to-fast 10-12m windows
+// while still capping short noise loops tightly; hitting the cap triggers truncation
+// detection (one 1.5x retry up to 12,288 tokens for non-repetitive dense speech, or
+// an explicit error rather than silently persisting a truncated transcript).
+pub const VIBEVOICE_MAX_TOKENS_PER_SEC: f64 = 8.0;
 pub const VIBEVOICE_MIN_MAX_NEW_TOKENS: usize = 256;
-pub const VIBEVOICE_MAX_NEW_TOKENS_CEILING: usize = 4096;
+pub const VIBEVOICE_MAX_NEW_TOKENS_CEILING: usize = 8192;
+pub const VIBEVOICE_RETRY_MAX_NEW_TOKENS_CEILING: usize = 12_288;
 
 pub fn compute_vibevoice_max_new_tokens(duration_sec: f64) -> usize {
     if !duration_sec.is_finite() || duration_sec <= 0.0 {
@@ -259,6 +264,47 @@ pub fn compute_vibevoice_max_new_tokens(duration_sec: f64) -> usize {
         return VIBEVOICE_MIN_MAX_NEW_TOKENS;
     }
     (scaled as usize).clamp(VIBEVOICE_MIN_MAX_NEW_TOKENS, VIBEVOICE_MAX_NEW_TOKENS_CEILING)
+}
+
+/// Parses CrispASR's `vibevoice: generated <N> tokens` stderr line so we can detect
+/// when autoregressive decoding hit the `-n` (`--max-new-tokens`) ceiling instead of EOS.
+pub fn parse_vibevoice_generated_tokens(stderr: &[u8]) -> Option<usize> {
+    let text = String::from_utf8_lossy(stderr);
+    let mut last = None;
+    for line in text.lines() {
+        let Some((_, after)) = line.split_once("vibevoice: generated ") else {
+            continue;
+        };
+        let mut parts = after.split_whitespace();
+        let Some(num_str) = parts.next() else {
+            continue;
+        };
+        let Some(unit) = parts.next() else {
+            continue;
+        };
+        if !unit.starts_with("token") {
+            continue;
+        }
+        if let Ok(n) = num_str.parse::<usize>() {
+            last = Some(n);
+        }
+    }
+    last
+}
+
+fn looks_like_repetition_loop(segments: &[RawCrispAsrSegment]) -> bool {
+    if segments.is_empty() {
+        return true;
+    }
+    const TAIL_REPEAT_WINDOW: usize = 4;
+    if segments.len() >= TAIL_REPEAT_WINDOW {
+        let tail = &segments[segments.len() - TAIL_REPEAT_WINDOW..];
+        let first = tail[0].text.trim();
+        if !first.is_empty() && tail.iter().all(|s| s.text.trim() == first) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Writes a bounded sample slice `[start_sample, end_sample)` from a mono f32le PCM file
@@ -499,6 +545,10 @@ fn server_seg_to_raw(seg: ServerJsonSegment) -> RawCrispAsrSegment {
 
 /// Runs `crispasr` in CLI mode for `vibevoice` (24 kHz native WAV input, `--lid-backend off`,
 /// `--chunk-seconds 0`, `-n <max_new_tokens>`, `--context <hotwords>`, zero `-am`).
+///
+/// Detects when generation exhausts `-n` (`vibevoice: generated >= max_new_tokens` on stderr):
+/// retries once with a 1.5x budget (up to 12,288 tokens) for non-repetitive dense speech, and
+/// fails closed with an error rather than silently returning a truncated partial transcript.
 #[allow(clippy::too_many_arguments)]
 pub fn run_vibevoice_cli(
     crispasr_bin: &Path,
@@ -512,9 +562,82 @@ pub fn run_vibevoice_cli(
     cancel: &AtomicBool,
     shutdown: &AtomicBool,
 ) -> Result<Vec<RawCrispAsrSegment>, EngineError> {
+    let initial_budget = compute_vibevoice_max_new_tokens(duration_sec);
+    let (segments, generated) = invoke_vibevoice_cli_once(
+        crispasr_bin,
+        backend,
+        model_path,
+        wav_path,
+        work_dir,
+        hotwords,
+        threads,
+        initial_budget,
+        cancel,
+        shutdown,
+    )?;
+
+    let Some(gen_tokens) = generated else {
+        return Ok(segments);
+    };
+    if gen_tokens < initial_budget {
+        return Ok(segments);
+    }
+
+    let retry_budget = (initial_budget.saturating_mul(3) / 2).min(VIBEVOICE_RETRY_MAX_NEW_TOKENS_CEILING);
+    if !looks_like_repetition_loop(&segments) && retry_budget > initial_budget {
+        let last_end = segments.iter().map(|s| s.end).fold(0.0_f64, f64::max);
+        tracing::warn!(
+            backend,
+            initial_budget,
+            generated_tokens = gen_tokens,
+            retry_budget,
+            last_end_sec = format!("{last_end:.1}"),
+            duration_sec = format!("{duration_sec:.1}"),
+            "vibevoice hit -n max_new_tokens budget on dense transcript; retrying once with expanded budget"
+        );
+        let (retry_segments, retry_generated) = invoke_vibevoice_cli_once(
+            crispasr_bin,
+            backend,
+            model_path,
+            wav_path,
+            work_dir,
+            hotwords,
+            threads,
+            retry_budget,
+            cancel,
+            shutdown,
+        )?;
+        if retry_generated.is_none_or(|n| n < retry_budget) {
+            return Ok(retry_segments);
+        }
+        let retry_gen = retry_generated.unwrap_or(retry_budget);
+        let retry_last_end = retry_segments.iter().map(|s| s.end).fold(0.0_f64, f64::max);
+        return Err(EngineError::Internal(format!(
+            "crispasr CLI ({backend}) hit expanded -n max_new_tokens budget ({retry_budget}, generated {retry_gen} tokens; last segment ended at {retry_last_end:.1}s / {duration_sec:.1}s); refusing to return truncated transcript"
+        )));
+    }
+
+    let last_end = segments.iter().map(|s| s.end).fold(0.0_f64, f64::max);
+    Err(EngineError::Internal(format!(
+        "crispasr CLI ({backend}) hit -n max_new_tokens budget ({initial_budget}, generated {gen_tokens} tokens; last segment ended at {last_end:.1}s / {duration_sec:.1}s); refusing to return truncated transcript"
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_vibevoice_cli_once(
+    crispasr_bin: &Path,
+    backend: &str,
+    model_path: &Path,
+    wav_path: &Path,
+    work_dir: &Path,
+    hotwords: &[String],
+    threads: i32,
+    max_new_tokens: usize,
+    cancel: &AtomicBool,
+    shutdown: &AtomicBool,
+) -> Result<(Vec<RawCrispAsrSegment>, Option<usize>), EngineError> {
     let out_prefix = work_dir.join(format!("vv-{}", Uuid::new_v4().simple()));
     let out_json = PathBuf::from(format!("{}.json", out_prefix.display()));
-    let max_new_tokens = compute_vibevoice_max_new_tokens(duration_sec);
 
     let mut cmd = Command::new(crispasr_bin);
     cmd.arg("--backend")
@@ -561,7 +684,9 @@ pub fn run_vibevoice_cli(
     })?;
     let _ = fs::remove_file(&out_json);
 
-    parse_crispasr_cli_json(&raw_json)
+    let segments = parse_crispasr_cli_json(&raw_json)?;
+    let generated = parse_vibevoice_generated_tokens(&output.stderr);
+    Ok((segments, generated))
 }
 
 // =============================================================================
@@ -1814,16 +1939,25 @@ exit 0
         assert_eq!(compute_vibevoice_max_new_tokens(f64::NAN), VIBEVOICE_MIN_MAX_NEW_TOKENS);
         assert_eq!(compute_vibevoice_max_new_tokens(f64::INFINITY), VIBEVOICE_MIN_MAX_NEW_TOKENS);
         assert_eq!(compute_vibevoice_max_new_tokens(5.0), 256);
-        assert_eq!(compute_vibevoice_max_new_tokens(51.2), 256);
+        assert_eq!(compute_vibevoice_max_new_tokens(32.0), 256);
 
-        // Normal speech windows scale conservatively at 5 tokens/sec.
-        assert_eq!(compute_vibevoice_max_new_tokens(60.0), 300);
-        assert_eq!(compute_vibevoice_max_new_tokens(600.0), 3000);
-        assert_eq!(compute_vibevoice_max_new_tokens(720.0), 3600);
+        // Normal 10-12m meetings (~6.7 tokens/s with JSON framing) fit comfortably under 8.0 tokens/s.
+        assert_eq!(compute_vibevoice_max_new_tokens(60.0), 480);
+        assert_eq!(compute_vibevoice_max_new_tokens(600.0), 4800);
+        assert_eq!(compute_vibevoice_max_new_tokens(720.0), 5760);
 
-        // Long recordings clamp at hard ceiling (4096) to bound repetition loops.
-        assert_eq!(compute_vibevoice_max_new_tokens(900.0), VIBEVOICE_MAX_NEW_TOKENS_CEILING);
+        // Long recordings clamp at primary ceiling (8192) to bound runaway generation.
+        assert_eq!(compute_vibevoice_max_new_tokens(1200.0), VIBEVOICE_MAX_NEW_TOKENS_CEILING);
         assert_eq!(compute_vibevoice_max_new_tokens(3600.0), VIBEVOICE_MAX_NEW_TOKENS_CEILING);
+
+        // Stderr token count parser matches CrispASR v0.8.61 output.
+        assert_eq!(
+            parse_vibevoice_generated_tokens(
+                b"vibevoice: prefilling 4500 tokens...\nvibevoice: generated 4801 tokens\n"
+            ),
+            Some(4801)
+        );
+        assert_eq!(parse_vibevoice_generated_tokens(b"unrelated log line\n"), None);
     }
 
     #[cfg(unix)]
@@ -1850,6 +1984,7 @@ while [ $# -gt 0 ]; do
 done
 # Read 4-byte little-endian WAV sample rate at byte offset 24 via od
 od -An -j24 -N4 -tu4 "$WAV_FILE" | tr -d ' \n' > "{rate_log}"
+echo "vibevoice: generated 4040 tokens" >&2
 cat > "${{OUT_PREFIX}}.json" <<'EOF'
 {{"transcription":[{{"offsets":{{"from":0,"to":2000}},"speaker":"(Speaker 0)","text":"hello 24k"}}]}}
 EOF
@@ -1890,14 +2025,192 @@ exit 0
 
         let recorded_args = fs::read_to_string(&args_log).unwrap();
         assert!(
-            recorded_args.contains("-n 3000"),
-            "expected `-n 3000` for 600s audio, got: {recorded_args}"
+            recorded_args.contains("-n 4800"),
+            "expected `-n 4800` for 600s audio, got: {recorded_args}"
         );
         let recorded_rate = fs::read_to_string(&rate_log).unwrap();
         assert_eq!(
             recorded_rate.trim(),
             "24000",
             "expected 24000 Hz WAV header passed to run_vibevoice_cli, got {recorded_rate:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_vibevoice_cli_retries_once_on_dense_truncation_and_rejects_persistent_or_repetitive_cap_hit()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_model = dir.path().join("vibevoice-asr-q8_0.gguf");
+        fs::write(&fake_model, b"GGUF").unwrap();
+        let pcm24 = dir.path().join("pcm24.f32");
+        audio::write_pcm_f32_file(&pcm24, &vec![0.1_f32; 24_000]).unwrap();
+        let wav24 = dir.path().join("input.wav");
+        write_pcm_f32_range_as_wav(&pcm24, 0, 24_000, audio::VIBEVOICE_SAMPLE_RATE, &wav24)
+            .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let shutdown = AtomicBool::new(false);
+
+        // 1. Dense non-repetitive speech hits initial `-n 4800` -> retries once at `-n 7200` and succeeds.
+        let retry_ok_bin = dir.path().join("vv-retry-ok.sh");
+        let calls_log = dir.path().join("retry_ok_calls.log");
+        fs::write(
+            &retry_ok_bin,
+            format!(
+                r#"#!/bin/sh
+OUT_PREFIX=""
+N_VAL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -of) OUT_PREFIX="$2"; shift 2 ;;
+    -n) N_VAL="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+echo "$N_VAL" >> "{calls_log}"
+if [ "$N_VAL" -le 4800 ]; then
+  echo "vibevoice: generated 4801 tokens" >&2
+  cat > "${{OUT_PREFIX}}.json" <<'EOF'
+{{"transcription":[{{"offsets":{{"from":0,"to":450000}},"speaker":"(Speaker 0)","text":"first part"}},{{"offsets":{{"from":450000,"to":510000}},"speaker":"(Speaker 1)","text":"second part"}}]}}
+EOF
+else
+  echo "vibevoice: generated 5400 tokens" >&2
+  cat > "${{OUT_PREFIX}}.json" <<'EOF'
+{{"transcription":[{{"offsets":{{"from":0,"to":450000}},"speaker":"(Speaker 0)","text":"first part"}},{{"offsets":{{"from":450000,"to":598000}},"speaker":"(Speaker 1)","text":"complete ending"}}]}}
+EOF
+fi
+exit 0
+"#,
+                calls_log = calls_log.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&retry_ok_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let segs = run_vibevoice_cli(
+            &retry_ok_bin,
+            "vibevoice",
+            &fake_model,
+            &wav24,
+            600.0,
+            dir.path(),
+            &[],
+            0,
+            &cancel,
+            &shutdown,
+        )
+        .unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[1].text, "complete ending");
+        let calls: Vec<String> = fs::read_to_string(&calls_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(calls, vec!["4800", "7200"]);
+
+        // 2. Persistent cap exhaustion even after expanded retry MUST fail closed (never silently truncate).
+        let always_cap_bin = dir.path().join("vv-always-cap.sh");
+        fs::write(
+            &always_cap_bin,
+            r#"#!/bin/sh
+OUT_PREFIX=""
+N_VAL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -of) OUT_PREFIX="$2"; shift 2 ;;
+    -n) N_VAL="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+echo "vibevoice: generated $((N_VAL + 1)) tokens" >&2
+cat > "${OUT_PREFIX}.json" <<'EOF'
+{"transcription":[{"offsets":{"from":0,"to":445000},"speaker":"(Speaker 0)","text":"partial only"}]}
+EOF
+exit 0
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&always_cap_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = run_vibevoice_cli(
+            &always_cap_bin,
+            "vibevoice",
+            &fake_model,
+            &wav24,
+            600.0,
+            dir.path(),
+            &[],
+            0,
+            &cancel,
+            &shutdown,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("truncated") && err.to_string().contains("7200"),
+            "expected explicit truncation error after retry, got: {err}"
+        );
+
+        // 3. Obvious repetition loop at cap fails closed immediately WITHOUT wasting a retry.
+        let repeat_bin = dir.path().join("vv-repeat.sh");
+        let repeat_calls = dir.path().join("repeat_calls.log");
+        fs::write(
+            &repeat_bin,
+            format!(
+                r#"#!/bin/sh
+OUT_PREFIX=""
+N_VAL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -of) OUT_PREFIX="$2"; shift 2 ;;
+    -n) N_VAL="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+echo "$N_VAL" >> "{repeat_calls}"
+echo "vibevoice: generated $((N_VAL + 1)) tokens" >&2
+cat > "${{OUT_PREFIX}}.json" <<'EOF'
+{{"transcription":[
+  {{"offsets":{{"from":0,"to":1000}},"speaker":"(Speaker 0)","text":"Thank you."}},
+  {{"offsets":{{"from":1000,"to":2000}},"speaker":"(Speaker 0)","text":"Thank you."}},
+  {{"offsets":{{"from":2000,"to":3000}},"speaker":"(Speaker 0)","text":"Thank you."}},
+  {{"offsets":{{"from":3000,"to":4000}},"speaker":"(Speaker 0)","text":"Thank you."}}
+]}}
+EOF
+exit 0
+"#,
+                repeat_calls = repeat_calls.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&repeat_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rep_err = run_vibevoice_cli(
+            &repeat_bin,
+            "vibevoice",
+            &fake_model,
+            &wav24,
+            10.0,
+            dir.path(),
+            &[],
+            0,
+            &cancel,
+            &shutdown,
+        )
+        .unwrap_err();
+        assert!(rep_err.to_string().contains("truncated"), "err={rep_err}");
+        let rep_calls: Vec<String> = fs::read_to_string(&repeat_calls)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            rep_calls,
+            vec!["256"],
+            "repetition loop must fail closed without wasting an expanded retry"
         );
     }
 }

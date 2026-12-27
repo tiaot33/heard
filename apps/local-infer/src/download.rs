@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
 use tar::Archive;
@@ -826,9 +826,95 @@ fn build_http_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(cfg)
 }
 
-fn parse_retry_after_seconds(raw: &str, max_backoff: Duration) -> Option<Duration> {
-    let secs = raw.trim().parse::<u64>().ok()?;
-    Some(Duration::from_secs(secs).min(max_backoff))
+/// Parses RFC 9110 `Retry-After` values supporting both `delay-seconds` and
+/// standard IMF-fixdate HTTP-dates (e.g. `Sun, 06 Nov 1994 08:49:37 GMT`),
+/// clamped to `[0, max_backoff]`.
+fn parse_retry_after(raw: &str, now: SystemTime, max_backoff: Duration) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs).min(max_backoff));
+    }
+    let target = parse_http_date_imf_fixdate(trimmed)?;
+    let wait = target.duration_since(now).unwrap_or(Duration::ZERO);
+    Some(wait.min(max_backoff))
+}
+
+fn parse_http_date_imf_fixdate(raw: &str) -> Option<SystemTime> {
+    // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 6 || parts[5] != "GMT" {
+        return None;
+    }
+    let dow = parts[0].strip_suffix(',')?;
+    if !matches!(dow, "Sun" | "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat") {
+        return None;
+    }
+    let day: u32 = parts[1].parse().ok()?;
+    let month: u32 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    if !(1970..=9999).contains(&year) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let mut hms = parts[4].split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let unix_secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec.min(59))?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(unix_secs))
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01 UTC).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
 }
 
 fn compute_429_backoff(
@@ -836,9 +922,10 @@ fn compute_429_backoff(
     attempt: usize,
     base_backoff: Duration,
     max_backoff: Duration,
+    now: SystemTime,
 ) -> Duration {
     if let Some(raw) = retry_after_header
-        && let Some(parsed) = parse_retry_after_seconds(raw, max_backoff)
+        && let Some(parsed) = parse_retry_after(raw, now, max_backoff)
     {
         return parsed;
     }
@@ -994,7 +1081,13 @@ where
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok());
-            let delay = compute_429_backoff(retry_after, attempt, base_backoff, max_backoff);
+            let delay = compute_429_backoff(
+                retry_after,
+                attempt,
+                base_backoff,
+                max_backoff,
+                SystemTime::now(),
+            );
             tracing::warn!(
                 url,
                 attempt = attempt + 1,
@@ -1723,17 +1816,116 @@ mod tests {
         assert!(direct_msg.contains("429") && direct_msg.contains("HF_TOKEN"));
         assert!(!direct_msg.contains("HF_ENDPOINT"));
 
-        // Mirror detection + Retry-After clamping.
+        // Mirror detection + Retry-After clamping (delay-seconds and RFC 9110 HTTP-date).
         assert!(is_hf_mirror_url("https://hf-mirror.com/cstr/vibevoice-asr-GGUF/resolve/main/a.gguf"));
         assert!(!is_hf_mirror_url("https://huggingface.co/cstr/vibevoice-asr-GGUF/resolve/main/a.gguf"));
+        let fixed_now = UNIX_EPOCH + Duration::from_secs(1_735_344_000); // Sat, 28 Dec 2024 00:00:00 GMT
         assert_eq!(
-            compute_429_backoff(Some("999"), 0, Duration::from_secs(2), Duration::from_secs(30)),
+            compute_429_backoff(
+                Some("999"),
+                0,
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                fixed_now,
+            ),
             Duration::from_secs(30)
         );
         assert_eq!(
-            compute_429_backoff(None, 2, Duration::from_secs(2), Duration::from_secs(30)),
+            compute_429_backoff(
+                None,
+                2,
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                fixed_now,
+            ),
             Duration::from_secs(8)
         );
+        // HTTP-date 20s in the future -> honored directly (not dropped to 2s exponential fallback!).
+        assert_eq!(
+            compute_429_backoff(
+                Some("Sat, 28 Dec 2024 00:00:20 GMT"),
+                0,
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                fixed_now,
+            ),
+            Duration::from_secs(20)
+        );
+        // HTTP-date beyond max_backoff -> clamped to max_backoff.
+        assert_eq!(
+            compute_429_backoff(
+                Some("Sat, 28 Dec 2024 00:05:00 GMT"),
+                0,
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                fixed_now,
+            ),
+            Duration::from_secs(30)
+        );
+        // Past HTTP-date -> 0s immediate retry.
+        assert_eq!(
+            compute_429_backoff(
+                Some("Fri, 27 Dec 2024 23:59:50 GMT"),
+                0,
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                fixed_now,
+            ),
+            Duration::ZERO
+        );
+        // Leap year validation: 2024-02-29 valid, 2023-02-29 rejected (falls back to exponential).
+        assert!(parse_http_date_imf_fixdate("Thu, 29 Feb 2024 12:00:00 GMT").is_some());
+        assert!(parse_http_date_imf_fixdate("Wed, 29 Feb 2023 12:00:00 GMT").is_none());
+        assert_eq!(
+            compute_429_backoff(
+                Some("not-a-valid-date"),
+                1,
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                fixed_now,
+            ),
+            Duration::from_secs(4)
+        );
+
+        // End-to-end HTTP 429 with IMF-fixdate Retry-After header retries and succeeds.
+        let date_payload = fake_gguf_payload(80);
+        let date_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let date_addr = date_listener.local_addr().unwrap();
+        let date_payload_clone = date_payload.clone();
+        let date_srv = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = date_listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                if attempt == 0 {
+                    // Past RFC 9110 HTTP-date exercises full HTTP-date parse path without slowing the test.
+                    let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        date_payload_clone.len()
+                    );
+                    stream.write_all(hdr.as_bytes()).unwrap();
+                    stream.write_all(&date_payload_clone).unwrap();
+                }
+            }
+        });
+        let date_dest = dir.path().join("http_date_retry.gguf");
+        let date_written = download_file_plain_http_with_retry(
+            &format!("http://{date_addr}/org/model/resolve/main/http_date_retry.gguf"),
+            &date_dest,
+            "GGUF",
+            validate_gguf_file,
+            None,
+            2,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(date_written, date_payload.len() as u64);
+        assert_eq!(fs::read(&date_dest).unwrap(), date_payload);
+        date_srv.join().unwrap();
 
         // Cancellation during 429 backoff aborts promptly with DownloadError::Cancelled.
         let cancel_listener = TcpListener::bind("127.0.0.1:0").unwrap();
