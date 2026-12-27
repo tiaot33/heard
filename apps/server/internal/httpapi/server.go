@@ -78,17 +78,10 @@ type LocalInferRuntimeStatus struct {
 }
 
 type LocalInferPipelineStatus struct {
-	VADThreshold      float64 `json:"vad_threshold"`
-	VADMinSpeechMs    int     `json:"vad_min_speech_ms"`
-	VADMinSilenceMs   int     `json:"vad_min_silence_ms"`
-	VADSpeechPadMs    int     `json:"vad_speech_pad_ms"`
-	MaxChunkSec       float64 `json:"max_chunk_sec"`
-	MergeGapSec       float64 `json:"merge_gap_sec"`
-	OverlapSec        float64 `json:"overlap_sec"`
-	TurnMinOverlapSec float64 `json:"turn_min_overlap_sec"`
-	TurnMinSliceSec   float64 `json:"turn_min_slice_sec"`
-	MergePauseSec     float64 `json:"merge_pause_sec"`
-	MaxMergedSec      float64 `json:"max_merged_sec"`
+	VADThreshold    float64 `json:"vad_threshold"`
+	VADMinSpeechMs  int     `json:"vad_min_speech_ms"`
+	VADMinSilenceMs int     `json:"vad_min_silence_ms"`
+	VADSpeechPadMs  int     `json:"vad_speech_pad_ms"`
 }
 
 type LocalInferNodeStatus struct {
@@ -101,6 +94,7 @@ type LocalInferNodeStatus struct {
 	VADBackend        string                    `json:"vad_backend,omitempty"`
 	ASRBackend        string                    `json:"asr_backend,omitempty"`
 	DiarizerBackend   string                    `json:"diarizer_backend,omitempty"`
+	AlignerBackend    string                    `json:"aligner_backend,omitempty"`
 	ModelsLoaded      bool                      `json:"models_loaded"`
 	ActiveJobs        int                       `json:"active_jobs"`
 	QueuedJobs        int                       `json:"queued_jobs"`

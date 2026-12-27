@@ -412,6 +412,7 @@
           <div class="toolbar">
             <h2>转写与校准方案</h2>
             <span id="settings-active-badge" class="badge badge-muted">加载中...</span>
+            <span id="src-asr-mode-legacy" class="badge badge-muted source-badge hidden"></span>
           </div>
           <div class="toolbar">
             <span id="settings-updated-at" class="muted"></span>
@@ -427,7 +428,10 @@
                   <input id="tier-radio-seed" type="radio" name="asr_mode" value="seed_asr">
                   <span class="tier-title">档位 1 · 省心纯云端（Seed-ASR 2.0）</span>
                 </label>
-                <span id="tier-seed-badge" class="badge badge-muted">未选用</span>
+                <div class="toolbar">
+                  <span id="src-asr-mode-seed" class="badge badge-muted source-badge hidden"></span>
+                  <span id="tier-seed-badge" class="badge badge-muted">未选用</span>
+                </div>
               </div>
               <p class="muted tier-desc">火山引擎大模型录音文件识别 2.0：国内直连免代理，原生支持中英混说、说话人分离与词级时间戳，直接上传音频无需公网 URL。估算成本约 15–21 元/月（按日均 1–2 小时会议）。</p>
               <div class="tier-fields">
@@ -471,7 +475,10 @@
                   <input id="tier-radio-local" type="radio" name="asr_mode" value="local_infer">
                   <span class="tier-title">档位 2 · 隐私纯本地（local-infer + CrispASR）</span>
                 </label>
-                <span id="tier-local-badge" class="badge badge-muted">未选用</span>
+                <div class="toolbar">
+                  <span id="src-asr-mode-local" class="badge badge-muted source-badge hidden"></span>
+                  <span id="tier-local-badge" class="badge badge-muted">未选用</span>
+                </div>
               </div>
               <p class="muted tier-desc">在自有 Mac / GPU 上运行 heard-local-infer（默认 VibeVoice-ASR + ForcedAligner），音频完全不出私网、零云端转写费用。</p>
               <div id="tier-local-node-status" class="node-inline-status"></div>
@@ -507,7 +514,7 @@
               </div>
               <span id="tier-audio-badge" class="badge badge-muted">未开启</span>
             </div>
-            <p class="muted tier-desc">锁定前置 ASR 时间戳与说话人归属，仅将 4 分钟 16kHz MP3 原声窗与逐字稿一起发给多模态模型做稀疏错词校准，显著提升专有名词与远场含糊句准确率。</p>
+            <p class="muted tier-desc">锁定前置 ASR 时间戳与说话人归属，仅将 4 分钟 16kHz Ogg Opus 原声窗与逐字稿一起发给多模态模型做稀疏错词校准，显著提升专有名词与远场含糊句准确率。</p>
             <div class="overlay-controls">
               <label class="fold-toggle-label">
                 <input id="cfg-corr-audio-grounded" type="checkbox">
@@ -638,7 +645,7 @@
               <label class="tier-select-label tier-disabled-option">
                 <input id="tier-radio-disabled" type="radio" name="asr_mode" value="disabled">
                 <span>暂不启用转写（仅归档排队）</span>
-                <span id="src-asr-mode" class="badge badge-muted source-badge hidden"></span>
+                <span id="src-asr-mode-disabled" class="badge badge-muted source-badge hidden"></span>
               </label>
               <div id="settings-legacy-asr-note" class="muted hidden"></div>
               <span class="muted">保存后进程内原子热切换，无需重启服务端；运行中任务安全完成，新任务立即生效。</span>

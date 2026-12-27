@@ -66,7 +66,7 @@
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
 | `asr.provider` | `HEARD_ASR_PROVIDER` | `--asr-provider` | `string` | `""`（自动推断） | 可选显式覆盖：`local_infer`、`seed_asr`、`openai_compat`、`deepgram`、`disabled`。留空时按优先级自动推断：`local_infer` 激活 → `local_infer`；填了 `asr.seed_api_key` 或 `asr.seed_base_url` → `seed_asr`；填了通用云端 `asr.*` 且 `base_url` 含 `deepgram` → `deepgram`，否则 `openai_compat`；均未配则安全探测本机 `127.0.0.1:8090` 并在 Web 顶部提示 |
-| `asr.seed_api_key` | `HEARD_ASR_SEED_API_KEY` | `--asr-seed-api-key` | `string` | `""` | 火山引擎 Seed-ASR 2.0（`volc.seedasr.auc`）鉴权密钥（`X-Api-Key`）；使用 `seed_asr` 时必填（未填时可回退复用 `asr.api_key`）；走单路径 `/submit` + `/query` 直传 Base64 音频（原生支持 Ogg Opus / MP3 / M4A，无需公网音频 URL），仅在未压缩 WAV 或超体积时自动用 `ffmpeg` 转单声道 48 kbps MP3 |
+| `asr.seed_api_key` | `HEARD_ASR_SEED_API_KEY` | `--asr-seed-api-key` | `string` | `""` | 火山引擎 Seed-ASR 2.0（`volc.seedasr.auc`）鉴权密钥（`X-Api-Key`）；使用 `seed_asr` 时必填（未填时可回退复用 `asr.api_key`）；走单路径 `/submit` + `/query` 直传 Base64 音频（原生支持 Ogg Opus / MP3 / M4A，无需公网音频 URL），仅在未压缩 WAV 或超体积时自动用 `ffmpeg`（`libopus`）转为 16 kHz 单声道 Ogg Opus |
 | `asr.seed_resource_id` | `HEARD_ASR_SEED_RESOURCE_ID` | `--asr-seed-resource-id` | `string` | `"volc.seedasr.auc"` | 可选覆盖火山引擎 `X-Api-Resource-Id`（如切换其他兼容异步录音文件资源 ID） |
 | `asr.seed_base_url` | `HEARD_ASR_SEED_BASE_URL` | `--asr-seed-base-url` | `string` | `"https://openspeech.bytedance.com/api/v3/auc/bigmodel"` | 可选合法 `http(s)` 根地址覆盖（自动拼接 `/submit` 与 `/query`） |
 | `asr.seed_timeout` | `HEARD_ASR_SEED_TIMEOUT` | `--asr-seed-timeout` | `duration` | `"0s"`（回退 `asr.timeout`，默认 `10m`） | 须 `>= 0`；单次 Seed-ASR 提交与轮询总超时上限；超过 230 分钟或 60 MiB 体积上限时自动复用静音切窗（单轨/双轨一致） |
@@ -116,7 +116,7 @@
 | `correction.seed` | `HEARD_LLM_CORRECT_SEED` | `--llm-correct-seed` | `int \| "omit"` | 留空继承 `llm.seed` | 取值同 `llm.seed`；填 `"omit"` 可清除继承值 |
 | `correction.timeout` | `HEARD_LLM_CORRECT_TIMEOUT` | `--llm-correct-timeout` | `duration` | 留空继承 `llm.timeout` | 须 `>= 0`；显式设为 `"0s"` 表示回退默认 `3m` |
 | `correction.max_window_tokens` | `HEARD_CORRECTION_MAX_WINDOW_TOKENS` | `--correction-max-window-tokens` | `int` | `32000` | 须 `> 0`；单次校对窗口估算 Prompt Token 上限 |
-| `correction.audio_grounded` | `HEARD_CORRECTION_AUDIO_GROUNDED` | `--correction-audio-grounded` | `bool` | `false` | 开启后按固定 4 分钟连续窗口将原声编码为 16kHz 单声道 32kbps MP3 并通过 OpenAI 兼容 `input_audio` 块送入校对模型（模型/密钥/推理参数直接沿用 `correction.*` / `llm.*`）；锁定时间轴与说话人 ID，仅写 `corrected_text`，请求失败时无损保留上游 ASR 逐字稿 |
+| `correction.audio_grounded` | `HEARD_CORRECTION_AUDIO_GROUNDED` | `--correction-audio-grounded` | `bool` | `false` | 开启后按固定 4 分钟连续窗口将原声编码为 16 kHz 单声道 Ogg Opus（`libopus`，`format: "ogg"`）并通过 OpenAI 兼容 `input_audio` 块送入校对模型（模型/密钥/推理参数直接沿用 `correction.*` / `llm.*`）；锁定时间轴与说话人 ID，仅写 `corrected_text`，请求失败时无损保留上游 ASR 逐字稿 |
 | `correction.audio_mode` | `HEARD_CORRECTION_AUDIO_MODE` | `--correction-audio-mode` | `string` | `"auto"` | 可选 `auto` \| `manual`；仅在 `correction.audio_grounded: true` 时生效：`auto` 对所有会话自动附带音频校准，`manual` 在自动流水线中保持纯文本校对，仅在 Web 管理台点击「重跑校对」时按需附带音频触发 |
 
 ### 2.9 `pipeline`（后台流水线调度）

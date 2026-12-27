@@ -205,8 +205,8 @@ local_infer:
 | **桌面端测试连接报 `401 / 403`** | 核对桌面端「访问 Token」是否与 `apps/server` 实际生效的 `server.auth_token` / `HEARD_AUTH_TOKEN` 完全一致；修改 `server_url` 时需同时输入新 Token 或先点「清除 Token」。 |
 | **桌面端上传报 `404` 或「目标不是 Heard 服务端」** | 检查桌面端「服务端地址」是否误填了 `/api/v1/ingest/upload` 或 `/mcp` 后缀——此处必须填 `apps/server` 根地址（如 `https://heard.example.com`）。 |
 | **长录音上传失败或报 `413`** | 同时检查三处上限：反向代理请求体上限（Nginx `client_max_body_size`）、`apps/server` 的 `server.max_upload_bytes`（默认 512 MiB），以及若启用了 `local-infer`，其 `server.max_upload_bytes`（默认 512 MiB）和 6 小时解码上限。 |
-| **录音成功入库但长期没有逐字稿** | 打开 Web 管理台「任务与同步」查看任务状态与 `last_error`：若 `asr.provider` 仍为 `disabled`，需配置云端 ASR 或 `apps/local-infer`；若对接 `local-infer` 提示连接拒绝，确认 `apps/server/config.yaml` 的 `asr.base_url` 指向 `local-infer` 的实际监听地址与端口。 |
-| **接 `local-infer` 时没有区分说话人或热词不生效** | 检查 `apps/server/config.yaml` 的 `asr.model`：必须包含 `"diarize"`（触发 `diarized_json`）且**不能**以 `"gpt-4o-transcribe-diarize"` 开头（保留热词透传），推荐使用 `"local-asr-diarize"`。 |
+| **录音成功入库但长期没有逐字稿** | 打开 Web 管理台「任务与同步」查看任务状态与 `last_error`：若未配置 ASR（`disabled`），请在 Web「方案配置」选择档位 1（Seed-ASR 2.0）或档位 2（`local-infer`）；若对接 `local-infer` 提示连接拒绝或鉴权失败，核对 `apps/server` 的 `local_infer.url` / `local_infer.api_key`（或 Web 档位 2 配置）与推理节点 `heard-local-infer` 的 `server.listen_addr` / `auth.api_key` 成对一致。 |
+| **接 `local-infer` 时没有区分说话人或热词不生效** | 确认已通过顶层 `local_infer.url` / `local_infer.api_key`（或 Web「方案配置」档位 2，同机零配置自动探测）接入——该路径自动启用 `diarized_json` 说话人分离与热词透传，无需手写 `asr.model`。仅在手动走旧版 `asr.provider: openai_compat` 兼容接入时，才需确保 `asr.model` 包含 `"diarize"` 且不以 `"gpt-4o-transcribe-diarize"` 开头。 |
 | **接 `local-infer` 时纯 CPU 节点偶发转写超时** | `apps/server` 单次 ASR HTTP 超时默认 5 分钟；纯 CPU 推理慢于 45 分钟切片预算，请将 `apps/server/config.yaml` 中的 `vad.max_episode_duration` 调小至 `15m` 或 `20m`。 |
 | **录音里只有自己声音、对方是静音** | macOS 检查「隐私与安全性 → 录屏与系统录音」是否勾选 Heard（ad-hoc 版本覆盖升级后需重授）；Windows 若出现极端冲突告警，切网页版会议客户端或改用有线/USB 耳机。 |
 | **同一场会录音豆和电脑端（或多个录音豆）都录了，界面只看到一条** | 这是正常的转写后跨设备文本去重无损折叠（双轨优先，无双轨时多个外部源按完整度自动择优为主会话）：在 Web 管理台勾选「显示重复副本」或进入主会话详情即可查看关联副本，必要时可一键点击「取消折叠」。 |

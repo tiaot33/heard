@@ -13,7 +13,7 @@
 
 | 工具 | 版本要求 | 使用组件 | 说明 |
 | --- | --- | --- | --- |
-| **Rust（`rustup`）** | `1.97+`（满足全仓；`apps/local-infer` 最低 `1.89+`，`apps/desktop` 需 `edition = "2024"`） | `apps/recorder`、`apps/desktop`、`apps/local-infer` | 需安装 `clippy`；在 macOS/Linux 做 Windows 交叉检查需 `rustup target add x86_64-pc-windows-gnu` |
+| **Rust（`rustup`）** | `1.97+`（满足全仓；`apps/local-infer` 最低 `1.92+`，`apps/desktop` 需 `edition = "2024"`） | `apps/recorder`、`apps/desktop`、`apps/local-infer` | 需安装 `clippy`；在 macOS/Linux 做 Windows 交叉检查需 `rustup target add x86_64-pc-windows-gnu` |
 | **Go** | `1.27.3+` | `apps/server` | 代码依赖 Go 1.27 标准库特性（`encoding/json/v2`、`uuid`、`errors.AsType`、`os.OpenRoot` 等）；默认 `CGO_ENABLED=0` |
 | **`ffmpeg` / `ffprobe`** | 任意现行稳定版 | `apps/server`、`apps/local-infer`、`tools/onnx-helper` | 用于双轨拆声道、压缩音频解码、容器时间探测与静音回退 |
 | **Python 3 + `uv`** | Python `3.11+` | `apps/desktop/scripts/check-licenses.py`、`apps/server/tools/onnx-helper` | 许可证红线审计、ONNX Helper 单测与阶段 0 声纹标定脚本 |

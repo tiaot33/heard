@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"io"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +21,7 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/config"
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
+	"github.com/tiaot33/heard/apps/server/internal/provider"
 )
 
 func setupPipelineSettingsHTTPTest(
@@ -307,16 +311,26 @@ func TestPipelineSettingsEnvLockPrecedence(t *testing.T) {
 }
 
 func TestPipelineSettingsConnectivityDiagnostics(t *testing.T) {
-	// Fake local-infer node.
+	// Fake local-infer nodes: one with aligner_backend enabled, one without.
 	liSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/healthz" {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","device":"Metal","asr_backend":"VibeVoice-ASR + ForcedAligner","models_loaded":true,"voiceprint_model_id":"wespeaker-cnceleb-resnet34-lm-v1","voiceprint_dim":256}`))
+		_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","device":"Metal","asr_backend":"crispasr/vibevoice/vibevoice-asr-q4_k.gguf","aligner_backend":"crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf","models_loaded":true,"voiceprint_model_id":"wespeaker-cnceleb-resnet34-lm-v1","voiceprint_dim":256}`))
 	}))
 	t.Cleanup(liSrv.Close)
+
+	liNoAlignerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","device":"CPU","asr_backend":"crispasr/vibevoice/vibevoice-asr-q4_k.gguf","models_loaded":false}`))
+	}))
+	t.Cleanup(liNoAlignerSrv.Close)
 
 	// Fake Seed-ASR server verifying ONLY /query is called (never /submit!).
 	var seedSubmitHits atomic.Int32
@@ -348,7 +362,12 @@ func TestPipelineSettingsConnectivityDiagnostics(t *testing.T) {
 	}))
 	t.Cleanup(seedSrv.Close)
 
-	// Fake OpenAI-compatible multimodal LLM server.
+	// Fake OpenAI-compatible multimodal LLM server verifying Ogg Opus input_audio payloads.
+	var (
+		probeAudioMu     sync.Mutex
+		lastProbeFormat  string
+		lastProbeDecoded []byte
+	)
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		if r.Header.Get("Authorization") != "Bearer good-llm-key-5678" {
@@ -356,6 +375,40 @@ func TestPipelineSettingsConnectivityDiagnostics(t *testing.T) {
 			return
 		}
 		hasAudio := bytes.Contains(body, []byte(`"input_audio"`))
+		if hasAudio {
+			var reqPayload struct {
+				Messages []struct {
+					Content jsontext.Value `json:"content"`
+				} `json:"messages"`
+			}
+			if err := json.Unmarshal(body, &reqPayload); err == nil {
+				for _, m := range reqPayload.Messages {
+					var parts []struct {
+						Type       string `json:"type"`
+						InputAudio *struct {
+							Data   string `json:"data"`
+							Format string `json:"format"`
+						} `json:"input_audio"`
+					}
+					if err := json.Unmarshal(m.Content, &parts); err != nil {
+						continue
+					}
+					for _, part := range parts {
+						if part.Type == "input_audio" && part.InputAudio != nil {
+							decoded, decErr := base64.StdEncoding.DecodeString(part.InputAudio.Data)
+							probeAudioMu.Lock()
+							lastProbeFormat = part.InputAudio.Format
+							if decErr == nil {
+								lastProbeDecoded = decoded
+							} else {
+								lastProbeDecoded = nil
+							}
+							probeAudioMu.Unlock()
+						}
+					}
+				}
+			}
+		}
 		if bytes.Contains(body, []byte(`"text-only-model"`)) && hasAudio {
 			http.Error(w, `{"error":{"message":"model does not support input_audio"}}`, http.StatusBadRequest)
 			return
@@ -392,10 +445,21 @@ func TestPipelineSettingsConnectivityDiagnostics(t *testing.T) {
 		return out
 	}
 
-	// 1. local_infer online test
+	// 1. local_infer online test (with & without aligner_backend)
 	liRes := postTest(`{"target":"local_infer","local_infer":{"url":"` + liSrv.URL + `"}}`)
-	if !liRes.OK || !strings.Contains(liRes.Message, "VibeVoice-ASR") {
+	if !liRes.OK || !strings.Contains(liRes.Message, "vibevoice-asr-q4_k.gguf") || !strings.Contains(liRes.Message, "qwen3-forced-aligner") {
 		t.Fatalf("local_infer test = %+v", liRes)
+	}
+	if liRes.Details["aligner_backend"] != "crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf" {
+		t.Fatalf("expected aligner_backend in test details, got %+v", liRes.Details)
+	}
+
+	liNoAlignerRes := postTest(`{"target":"local_infer","local_infer":{"url":"` + liNoAlignerSrv.URL + `"}}`)
+	if !liNoAlignerRes.OK || strings.Contains(liNoAlignerRes.Message, "ForcedAligner") || strings.Contains(liNoAlignerRes.Message, "词级对齐") {
+		t.Fatalf("local_infer without aligner test = %+v", liNoAlignerRes)
+	}
+	if _, exists := liNoAlignerRes.Details["aligner_backend"]; exists {
+		t.Fatalf("expected absent aligner_backend to be omitted from test details, got %+v", liNoAlignerRes.Details)
 	}
 
 	// 2. seed_asr auth valid (zero /submit calls!)
@@ -431,6 +495,16 @@ func TestPipelineSettingsConnectivityDiagnostics(t *testing.T) {
 	corrOK := postTest(`{"target":"correction"}`)
 	if !corrOK.OK || !strings.Contains(corrOK.Message, "input_audio") {
 		t.Fatalf("multimodal correction test = %+v", corrOK)
+	}
+	probeAudioMu.Lock()
+	gotProbeFmt := lastProbeFormat
+	gotProbeBytes := bytes.Clone(lastProbeDecoded)
+	probeAudioMu.Unlock()
+	if gotProbeFmt != "ogg" {
+		t.Fatalf("audio-grounded probe format = %q, want %q", gotProbeFmt, "ogg")
+	}
+	if !bytes.HasPrefix(gotProbeBytes, []byte("OggS")) {
+		t.Fatalf("audio-grounded probe payload missing OggS header: len=%d prefix=%x", len(gotProbeBytes), gotProbeBytes[:min(4, len(gotProbeBytes))])
 	}
 
 	// 6. Text-only model override with audio_grounded=true should diagnose unsupported input_audio.
@@ -793,5 +867,224 @@ llm:
 	}
 	if appliedProvider != "openai_compat" {
 		t.Fatalf("applied EffectiveASRProvider = %q, want openai_compat", appliedProvider)
+	}
+}
+
+func TestPipelineSettingsUntouchedDefaultsNotMarkedDBAndAlignerPropagated(t *testing.T) {
+	t.Parallel()
+
+	liSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"service":"heard-local-infer",
+			"status":"ok",
+			"device":"metal",
+			"asr_backend":"crispasr/vibevoice/vibevoice-asr-q4_k.gguf",
+			"diarizer_backend":"crispasr/native",
+			"vad_backend":"onnx/silero_vad.onnx",
+			"aligner_backend":"crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf",
+			"models_loaded":true,
+			"pipeline":{"vad_threshold":0.5,"vad_min_speech_ms":150,"vad_min_silence_ms":800,"vad_speech_pad_ms":200}
+		}`))
+	}))
+	t.Cleanup(liSrv.Close)
+
+	baseCfg, err := config.LoadLookup(nil, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("LoadLookup: %v", err)
+	}
+	ts, store, mgr, token := setupPipelineSettingsHTTPTest(t, baseCfg, nil)
+	mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
+		URL:          liSrv.URL,
+		Configured:   true,
+		ProbeTimeout: time.Second,
+	})
+	mon.ProbeOnce(t.Context())
+	mgr.SetLocalInferMonitor(mon)
+
+	client := &http.Client{Transport: bearerRoundTripper{token: token}}
+
+	// Full-form PUT saving ONLY Tier 1 (Seed-ASR) while submitting empty/default LLM and Tier 3 values.
+	putReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/v1/settings/pipeline", strings.NewReader(`{
+		"asr_mode": "seed_asr",
+		"seed_asr": {"api_key": "volc-key-12345678", "resource_id": "volc.seedasr.auc", "base_url": "https://openspeech.bytedance.com/api/v3/auc/bigmodel"},
+		"llm": {"base_url": "", "api_key": "", "model": "", "reasoning_effort": ""},
+		"correction": {"enabled": false, "audio_grounded": false, "audio_mode": "auto", "base_url": "", "api_key": "", "model": "", "reasoning_effort": ""}
+	}`))
+	putReq.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT Tier 1 full form: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT status=%d body=%s", resp.StatusCode, raw)
+	}
+
+	var view PipelineSettingsResponse
+	if err := json.Unmarshal(raw, &view); err != nil {
+		t.Fatalf("unmarshal view: %v", err)
+	}
+	if view.ASRMode != "seed_asr" || view.ASRModeSource != "db" || view.SeedASR.APIKeySource != "db" {
+		t.Fatalf("expected asr_mode and seed_asr.api_key to be db, got %+v", view)
+	}
+	for name, src := range map[string]string{
+		"seed_asr.resource_id":        view.SeedASR.ResourceIDSource,
+		"seed_asr.base_url":           view.SeedASR.BaseURLSource,
+		"llm.base_url":                view.LLM.BaseURLSource,
+		"llm.api_key":                 view.LLM.APIKeySource,
+		"llm.model":                   view.LLM.ModelSource,
+		"llm.reasoning_effort":        view.LLM.ReasoningEffortSource,
+		"correction.enabled":          view.Correction.EnabledSource,
+		"correction.audio_grounded":   view.Correction.AudioGroundedSource,
+		"correction.audio_mode":       view.Correction.AudioModeSource,
+		"correction.base_url":         view.Correction.BaseURLSource,
+		"correction.api_key":          view.Correction.APIKeySource,
+		"correction.model":            view.Correction.ModelSource,
+		"correction.reasoning_effort": view.Correction.ReasoningEffortSource,
+	} {
+		if src != "default" {
+			t.Fatalf("untouched default field %s got source %q, want default", name, src)
+		}
+	}
+
+	// Verify aligner_backend is propagated into LocalInfer.Node and dead pipeline keys are absent.
+	if view.LocalInfer.Node == nil || view.LocalInfer.Node.AlignerBackend != "crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf" {
+		t.Fatalf("expected aligner_backend in LocalInfer.Node, got %+v", view.LocalInfer.Node)
+	}
+	if strings.Contains(string(raw), `"max_chunk_sec"`) {
+		t.Fatalf("unexpected legacy max_chunk_sec in settings JSON: %s", raw)
+	}
+
+	// Verify legacy polluted SQLite explicit_set entries with empty defaults are also healed to "default".
+	if _, err := store.SaveRuntimePipelineSettings(t.Context(), db.RuntimePipelineSettings{
+		ASRMode: "seed_asr",
+		SeedASR: db.RuntimeSeedASRSettings{APIKey: "volc-key-12345678"},
+		Correction: db.RuntimeCorrectionSettings{
+			Enabled:       new(false),
+			AudioGrounded: new(false),
+			AudioMode:     "auto",
+		},
+		ExplicitSet: map[string]bool{
+			"asr_mode":                  true,
+			"seed_asr.api_key":          true,
+			"llm.base_url":              true,
+			"llm.model":                 true,
+			"llm.reasoning_effort":      true,
+			"correction.enabled":        true,
+			"correction.audio_grounded": true,
+			"correction.audio_mode":     true,
+		},
+	}, time.Now().UTC()); err != nil {
+		t.Fatalf("seed polluted db row: %v", err)
+	}
+	if _, err := mgr.LoadInitial(t.Context()); err != nil {
+		t.Fatalf("LoadInitial polluted: %v", err)
+	}
+	healed := mgr.Snapshot()
+	if healed.LLM.BaseURLSource != "default" || healed.LLM.ModelSource != "default" ||
+		healed.LLM.ReasoningEffortSource != "default" || healed.Correction.EnabledSource != "default" ||
+		healed.Correction.AudioGroundedSource != "default" || healed.Correction.AudioModeSource != "default" {
+		t.Fatalf("expected polluted empty/default DB entries to resolve as default, got llm=%+v corr=%+v", healed.LLM, healed.Correction)
+	}
+}
+
+func TestPipelineSettingsExplicitDisabledSurvivesUnrelatedSave(t *testing.T) {
+	t.Parallel()
+
+	liSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","device":"metal","asr_backend":"crispasr/vibevoice/vibevoice-asr-q4_k.gguf"}`))
+	}))
+	t.Cleanup(liSrv.Close)
+
+	baseCfg, err := config.LoadLookup(nil, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("LoadLookup: %v", err)
+	}
+	if !baseCfg.ShouldAutoDiscoverLocalInfer() {
+		t.Fatal("expected clean base config to allow local-infer auto-discovery")
+	}
+
+	mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
+		URL:          liSrv.URL,
+		Configured:   false,
+		ProbeTimeout: time.Second,
+	})
+	if st := mon.ProbeOnce(t.Context()); !st.Active || !st.Online {
+		t.Fatalf("expected auto-discovered local-infer active+online, got %+v", st)
+	}
+
+	var lastApplied config.Config
+	ts, store, mgr, token := setupPipelineSettingsHTTPTest(t, baseCfg, func(nextCfg config.Config) (func(), error) {
+		return func() {
+			lastApplied = nextCfg
+			if nextCfg.EffectiveASRProvider() == "disabled" {
+				mon.Reconfigure("", false)
+			} else if nextCfg.ShouldAutoDiscoverLocalInfer() {
+				mon.Reconfigure(liSrv.URL, false)
+			}
+		}, nil
+	})
+	mgr.SetLocalInferMonitor(mon)
+
+	client := &http.Client{Transport: bearerRoundTripper{token: token}}
+	put := func(body string) PipelineSettingsResponse {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/v1/settings/pipeline", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("PUT settings: %v", err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT status=%d body=%s", resp.StatusCode, raw)
+		}
+		var view PipelineSettingsResponse
+		if err := json.Unmarshal(raw, &view); err != nil {
+			t.Fatalf("unmarshal view: %v", err)
+		}
+		return view
+	}
+
+	// 1. User explicitly chooses "disabled" to pause auto-discovered local-infer.
+	v1 := put(`{"asr_mode":"disabled"}`)
+	if v1.ASRMode != "disabled" || v1.ASRModeSource != "db" {
+		t.Fatalf("step 1 view = %+v, want disabled/db", v1)
+	}
+	if lastApplied.EffectiveASRProvider() != "disabled" || lastApplied.ShouldAutoDiscoverLocalInfer() {
+		t.Fatalf("step 1 applied config = provider:%q autoDiscover:%v", lastApplied.EffectiveASRProvider(), lastApplied.ShouldAutoDiscoverLocalInfer())
+	}
+	if mon.IsActive() {
+		t.Fatal("expected monitor to be paused after explicit disabled")
+	}
+
+	// 2. Subsequent save of an unrelated field (resubmitting db-sourced asr_mode: disabled as the UI does)
+	// MUST preserve explicit disabled and NEVER re-enable auto-discovery.
+	v2 := put(`{"asr_mode":"disabled","llm":{"reasoning_effort":"low"}}`)
+	if v2.ASRMode != "disabled" || v2.ASRModeSource != "db" {
+		t.Fatalf("step 2 view = %+v, want disabled/db", v2)
+	}
+	if lastApplied.EffectiveASRProvider() != "disabled" || lastApplied.ShouldAutoDiscoverLocalInfer() {
+		t.Fatalf("step 2 unexpectedly dropped explicit disabled: provider=%q autoDiscover=%v", lastApplied.EffectiveASRProvider(), lastApplied.ShouldAutoDiscoverLocalInfer())
+	}
+
+	// 3. Cold reload from SQLite also preserves explicit disabled.
+	mgr2, err := NewPipelineSettingsManager(PipelineSettingsManagerConfig{
+		Store:      store,
+		BaseConfig: baseCfg,
+	})
+	if err != nil {
+		t.Fatalf("NewPipelineSettingsManager reload: %v", err)
+	}
+	reloaded, err := mgr2.LoadInitial(t.Context())
+	if err != nil {
+		t.Fatalf("LoadInitial reload: %v", err)
+	}
+	if reloaded.EffectiveASRProvider() != "disabled" || reloaded.ShouldAutoDiscoverLocalInfer() {
+		t.Fatalf("reloaded config dropped explicit disabled: provider=%q autoDiscover=%v", reloaded.EffectiveASRProvider(), reloaded.ShouldAutoDiscoverLocalInfer())
 	}
 }

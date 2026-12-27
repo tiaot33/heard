@@ -11,7 +11,12 @@
 #   chmod 600 ./data/config.yaml
 #
 # 优先级（高 -> 低）：
-#   CLI 参数 (--listen 等) > 环境变量 (HEARD_*) > config.yaml > 容器默认 (HEARD_DEFAULT_* / TZ) > 内置默认值
+#   常规静态字段：CLI 参数 (--listen 等) > 环境变量 (HEARD_*) > config.yaml > 容器默认 (HEARD_DEFAULT_* / TZ) > 内置默认值
+#   Web 方案配置托管字段（asr_mode、seed_asr.*、local_infer.*、llm.{base_url,api_key,model,reasoning_effort}、
+#   correction.{enabled,audio_grounded,audio_mode,base_url,api_key,model,reasoning_effort}）：
+#     env_locked (CLI / 环境变量) > db (SQLite runtime_settings / Web 方案配置) > yaml (config.yaml) > default
+#   提示：在 Web 管理台「方案配置」保存后，托管字段持久化在 SQLite runtime_settings；
+#         此后单独编辑 config.yaml 不会覆盖已保存的 db 档位，需在 Web 端修改或用环境变量锁定。
 #
 # 注意：
 #   - 启用严格解析（KnownFields），任何未知或拼写错误的键都会导致启动失败。

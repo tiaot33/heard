@@ -274,25 +274,25 @@ CREATE INDEX IF NOT EXISTS idx_speaker_embeddings_unmatched
 ```mermaid
 flowchart LR
     Req["POST /v1/audio/transcriptions\n(Bearer Token + multipart 音频 + language + prompt)"] --> Guard["1. 鉴权与前置总准入\n校验大小/格式；满载 (1+1) 收流前即返 503\n交由 server 退避重试"]
-    Guard --> Norm["2. 音频标准化\n16kHz PCM16 WAV 直读 / 可取消 ffmpeg\n解码后立即删除请求级临时目录"]
-    Norm --> VAD["3. Silero VAD v6.2 + 初遍 Qwen3-ASR\n有界切块 (<=28s, 1.5s 滑窗去重)\n注入 <=50 热词输出带标点初稿"]
-    VAD --> Mode{"4. 按 response_format 分流"}
+    Guard --> Norm["2. 音频标准化与前置 Silero VAD\n解码 24kHz (VibeVoice) / 16kHz WAV\n可选双门限近场过滤；结束后即删请求级临时目录"]
+    Norm --> ASR["3. 托管 CrispASR v0.8.61 子进程转写\n默认 VibeVoice-ASR GGUF CLI (24kHz 原生分离)\n备选 16kHz 后端走 crispasr --server (+ foxnose/sortformer)"]
+    ASR --> Align["4. 可选词级时间戳对齐\n仅对洁净非占位段调 Qwen3-ForcedAligner (--align-only)\n遇 RC=10/超时自动无损降级为段级时间戳"]
+    Align --> Mode{"5. 按 response_format 输出"}
 
-    Mode -->|"verbose_json\n(如电脑双轨左轨 [我]，无需分离)"| OutPlain["直接输出 segments\n(省略 speaker 字段)"]
+    Mode -->|"verbose_json\n(如电脑双轨左轨 [我]，无需分离)"| OutPlain["输出 segments + words\n(省略 speaker 字段)"]
 
-    Mode -->|"diarized_json\n(如单轨录音豆 / 电脑双轨右轨)"| Diar["5. Nemotron 3 场内分离 (10ms 帧网格)\n+ 跨说话人分段直切 PCM 重跑 Qwen3-ASR\n(跳过二次 VAD，按首次出场输出 spk_0 / spk_1)"]
-    Diar --> OutDiar["输出 segments\n(start / end / speaker / text / confidence)"]
+    Mode -->|"diarized_json\n(如单轨录音豆 / 电脑双轨右轨)"| OutDiar["按首次出场归一化为 spk_0 / spk_1\n输出 segments (start / end / speaker / text / words)"]
 ```
 
 **关键设计点**：
-* **利用 `response_format` 自动省算力**：对照 [openai_asr.go](../apps/server/internal/provider/openai_asr.go#L231-L238)，`apps/server` 处理电脑双轨左轨（`[我]`，`Diarize: false`）时会发 `response_format=verbose_json`，处理单轨或双轨右轨（`Diarize: true`）且模型名含 `diarize` 时才会发 `response_format=diarized_json`。`apps/local-infer` 据此按需跳过 Diarizer，避免无意义的重复计算。
-* **Nemotron 10ms 轮次对齐重转写（免外挂词级对齐器）**：单人分段直接赋予对应说话人；仅当某条初遍 ASR 分段内出现 `>= 2` 位不同说话人时，按 Nemotron 10ms 切换中点直接切分 16 kHz PCM 重跑 `Qwen3-ASR`（跳过二次 Silero VAD 以保留 `0.4s` 级短插话，若任一子片失败则保守回退整段初稿不丢字）。
-* **严格有界并发与空闲零负担**：固定单槽 GPU 串行 + 默认 `max_queue_size = 1`（前置总准入 `1 + max_queue_size`，吸收双轨左右声道并发，第 3 路请求在上传落盘前直接返回 `503 Service Unavailable` + `Retry-After: 5`）；推理运行在按需拉起的同二进制 `--internal-worker` 子进程中，闲置满 3 分钟自动退出子进程，使待机内存回落至 `~8 MB` RSS。
+* **利用 `response_format` 自动省算力**：对照 [openai_asr.go](../apps/server/internal/provider/openai_asr.go#L231-L238)，`apps/server` 处理电脑双轨左轨（`[我]`，`Diarize: false`）时会发 `response_format=verbose_json`，处理单轨或双轨右轨（`Diarize: true`）时会发 `response_format=diarized_json`。在 `verbose_json` 模式下按需跳过额外分离并省略 `speaker` 字段。
+* **默认单遍原生分离 + 可选无损降级词级对齐**：默认 `VibeVoice-ASR`（MIT）以 24 kHz CLI 子进程单遍完成转写与场内说话人分离；随后仅对非占位洁净段按 `<= 110 s` 窗口调用 `Qwen3-ForcedAligner-0.6B`（`--align-only`）补齐词级时间戳，遇占位符、`RC=10` 坍缩或超时无损保留段级时间戳不丢字。
+* **严格有界并发与空闲零负担**：固定单槽推理串行 + 默认 `max_queue_size = 1`（前置总准入 `1 + max_queue_size`，吸收双轨左右声道并发，第 3 路请求在上传落盘前直接返回 `503 Service Unavailable` + `Retry-After: 5`）；默认 `vibevoice` CLI 子进程每次请求结束即退出归还全部模型内存，16 kHz 备选栈托管 `crispasr --server` 并在闲置满 `idle_unload_sec`（默认 180 秒）后直接 `kill` 回收（同时释放缓存的 ONNX 会话），使待机内存回落至 `~8 MB` RSS。
 * **零留存隐私边界**：上传音频仅落在带实例文件锁的隔离临时目录，解码完成后或异常中断后立即清理，推理节点本地不持久化任何原始音频与逐字稿。
 
 ### 4.2 与 `apps/server` 的接口契约（顶层 `local_infer:` 一键接入）
 
-`apps/local-infer` 直接实现 [openai_asr.go](../apps/server/internal/provider/openai_asr.go) 消费的 OpenAI 兼容协议；同机部署时 `apps/server` 自动安全探测 `http://127.0.0.1:8090/healthz` 接入，跨机部署只需配置顶层 `local_infer:` 块：
+`apps/local-infer` 直接实现 [openai_asr.go](../apps/server/internal/provider/openai_asr.go) 消费的 OpenAI 兼容协议；同机部署时 `apps/server` 自动安全探测 `http://127.0.0.1:8090/healthz` 接入，跨机部署只需配置顶层 `local_infer:` 块（或在 Web 管理台「方案配置 → 档位 2」填写）：
 
 ```yaml
 # apps/server/config.yaml 跨机接入示例
@@ -302,33 +302,35 @@ local_infer:
 ```
 
 #### 1) 健康探测：`GET /healthz`
-* 无需触发推理，返回 `200 OK` 及节点运行摘要（含固定服务身份标识 `"service": "heard-local-infer"`，便于 `apps/server` 安全探测与运维监控）：
+* 无需触发推理，返回 `200 OK` 及节点运行摘要（含固定服务身份标识 `"service": "heard-local-infer"`，便于 `apps/server` 安全探测与运维监控；关闭词级对齐时省略 `aligner_backend`）：
   ```json
   {
     "service": "heard-local-infer",
     "status": "ok",
     "device": "metal",
-    "asr_backend": "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf",
-    "diarizer_backend": "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf",
-    "vad_backend": "transcribe.cpp/silero-vad-v6.2-F32.gguf",
+    "asr_backend": "crispasr/vibevoice/vibevoice-asr-q4_k.gguf",
+    "diarizer_backend": "crispasr/native",
+    "vad_backend": "onnx/silero_vad.onnx",
+    "aligner_backend": "crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf",
     "models_loaded": false,
     "active_jobs": 0,
     "queued_jobs": 0,
     "max_queue_size": 1,
-    "voiceprint_model_id": "wespeaker-cnceleb-resnet34-lm-v1"
+    "voiceprint_model_id": "wespeaker-cnceleb-resnet34-lm-v1",
+    "voiceprint_dim": 256
   }
   ```
 
 #### 2) 转写与场内分离：`POST /v1/audio/transcriptions`
-* **鉴权**：`Authorization: Bearer <API_KEY>`（密钥不匹配返回 `401 Unauthorized`）。
+* **鉴权**：`Authorization: Bearer <API_KEY>`（回环免密模式跳过；非回环地址强制校验，密钥不匹配返回 `401 Unauthorized`）。
 * **请求格式**：`multipart/form-data`（与 `apps/server` 实际发送字段严格一致）：
   | 字段 | 必填 | 说明 |
   |---|---|---|
-  | `file` | 是 | 单轨音频流（WAV / Ogg Opus / M4A / MP3 / FLAC；长录音已由 `server` 切分在 `vad.max_episode_duration` 默认 45 分钟内并裁剪内部长静音） |
-  | `model` | 是 | 模型标识，如 `local-asr-diarize`（`local-infer` 本节点仅校验非空并固定执行三模型流水线；`model` 命名规则由 `apps/server` 侧消费以决定是否开启 `diarized_json` 与热词透传） |
+  | `file` | 是 | 单轨音频流（WAV / Ogg Opus / WebM / M4A / MP3 / FLAC；长录音已由 `server` 切分在 `vad.max_episode_duration` 默认 45 分钟内并裁剪内部长静音） |
+  | `model` | 是 | 模型标识，如 `heard-local-infer`（`local-infer` 本节点仅校验非空并始终使用已配置的 CrispASR 后端） |
   | `response_format` | 否 | 仅支持 `verbose_json`（默认，仅转写）与 `diarized_json`（开启场内说话人分离）；传其他值返回 `400` |
-  | `language` | 否 | 语言代码（默认 `zh`，支持自动检测中英混说） |
-  | `prompt` | 否 | `apps/server` 透传的个人热词表（经 `parse_hotwords` 清洗去重，上限 50 词、800 字符），优先注入 `Qwen3-ASR` 词表（`vocabulary`）提升专有名词准确率 |
+  | `language` | 否 | 语言代码（如 `zh`、`en`，留空或 `auto` 表示自动检测中英混说） |
+  | `prompt` | 否 | `apps/server` 透传的个人热词表（经清洗去重，上限 256 词 / 4096 字符），`vibevoice` 后端通过 `--context` 注入，16 kHz 后端经 `--server` 透传 |
 * **成功响应（`200 OK`，`application/json`）**：
   ```json
   {
@@ -365,7 +367,7 @@ local_infer:
   * `500`：解码或推理内部异常（可重试，返回 OpenAI 兼容 `{"error": {"message": "...", "type": "..."}}`）。
 * **超时与性能约束**：
   * `apps/server` 当前默认单次 ASR HTTP 超时为 **5 分钟**（`defaultASRTimeout`），而单条长录音切片上限默认 **45 分钟**（`vad.max_episode_duration`）。
-  * 因此本地推理目标吞吐为综合 **RTF ≤ 0.10x**（45 分钟音频 ≤ 4.5 分钟完成，包含 ASR + Diarization）。Apple M1 Max（Metal）实测运行 `Silero VAD v6.2` + `Qwen3-ASR 1.7B Q8_0` + `Nemotron 3 Diarization BF16` 处理 24 分钟真实会议长录音的综合吞吐达 **RTF ≈ 0.026x**（约 38.6× 实时倍速），远优于 5 分钟超时门槛；若在较慢纯 CPU 设备上运行，应将 `apps/server` 的 `vad.max_episode_duration` 调小（如 `15m~20m`）以留足超时余量。
+  * 因此本地推理目标吞吐为综合 **RTF ≤ 0.10x**（45 分钟音频 ≤ 4.5 分钟完成，包含 ASR + Diarization）。Apple M1 Max（Metal）实测（历史 `transcribe.cpp` 栈基线参考）处理 24 分钟真实会议长录音综合吞吐达 **RTF ≈ 0.026x**（约 38.6× 实时倍速），远优于 5 分钟超时门槛；若在较慢纯 CPU 设备上运行，应将 `apps/server` 的 `vad.max_episode_duration` 调小（如 `15m~20m`）以留足超时余量。
 
 ### 4.3 落地推理栈与历史演进对照（默认全宽松商用友好许可证）
 
