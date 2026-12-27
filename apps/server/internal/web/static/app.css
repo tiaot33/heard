@@ -1953,6 +1953,133 @@ body {
   gap: 4px;
 }
 
+.usage-kpi-grid {
+  margin-bottom: 14px;
+}
+
+.usage-trend-card {
+  margin-bottom: 14px;
+}
+
+.usage-chart-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin-top: 8px;
+}
+
+.usage-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.usage-grid {
+  margin-bottom: 14px;
+}
+
+.usage-config-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.usage-config-note {
+  margin: 0;
+  font-size: 13px;
+}
+
+.usage-budget-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.usage-budget-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.usage-budget-meter-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.usage-budget-track {
+  height: 8px;
+  background: var(--surface-subtle);
+  border-radius: 999px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.usage-budget-fill {
+  height: 100%;
+  background: var(--primary);
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+
+.usage-budget-fill.warn {
+  background: #d29922;
+}
+
+.usage-budget-fill.danger {
+  background: var(--danger);
+}
+
+.usage-pricing-table-wrap {
+  max-height: 290px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.usage-pricing-table th,
+.usage-pricing-table td {
+  padding: 5px 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.usage-pricing-table .input {
+  min-height: 28px;
+  padding: 3px 6px;
+  font-size: 12px;
+  width: 100%;
+}
+
+.usage-pricing-input-prov {
+  min-width: 112px;
+}
+
+.usage-pricing-input-model {
+  min-width: 128px;
+}
+
+.usage-pricing-input-num {
+  min-width: 68px;
+  max-width: 84px;
+}
+
+#usage-recent-failures,
+#usage-slowest-calls {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.usage-form-actions {
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.usage-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}
+
 @media (max-width: 900px) {
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

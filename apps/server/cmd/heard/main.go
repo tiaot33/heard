@@ -449,7 +449,7 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		return fmt.Errorf("init app service: %w", err)
 	}
 
-	pipelineWorker, err := buildManagedPipelineWorker(effCfg, store, emb, vpResolved, vpThresholds, resolvedONNX, localInferMonitor, logger)
+	pipelineWorker, err := buildManagedPipelineWorker(effCfg, store, emb, vpResolved, vpThresholds, resolvedONNX, localInferMonitor, appSvc, logger)
 	if err != nil {
 		return fmt.Errorf("init pipeline worker: %w", err)
 	}
@@ -568,6 +568,9 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 	})
 	wg.Go(func() {
 		watcher.Run(ctx)
+	})
+	wg.Go(func() {
+		appSvc.RunUsageRetention(ctx, db.DefaultUsageRetentionDays, 24*time.Hour, logger)
 	})
 	if pipelineWorker != nil {
 		curCfg := settingsMgr.EffectiveConfig()
@@ -878,6 +881,7 @@ func buildRuntimeProviders(
 	case effASR == "local_infer" || autoDiscoverLocalInfer:
 		rootURL := cmp.Or(monURL, defaultLocalInferDiscoveryURL)
 		asr, err := provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
+			ProviderName:     "local_infer",
 			BaseURL:          rootURL + "/v1",
 			APIKey:           cfg.LocalInferAPIKey,
 			AllowEmptyAPIKey: true,
@@ -970,6 +974,7 @@ func buildManagedPipelineWorker(
 	vpThresholds voiceprint.MatchThresholds,
 	resolvedONNX config.ResolvedONNX,
 	localInferMonitor *provider.LocalInferMonitor,
+	appSvc *service.Service,
 	logger *slog.Logger,
 ) (*pipeline.Worker, error) {
 	vpCfg := buildWorkerVoiceprintConfig(cfg, vpResolved, vpThresholds)
@@ -977,6 +982,14 @@ func buildManagedPipelineWorker(
 	rp, _, _, err := buildRuntimeProviders(cfg, resolvedONNX, localInferMonitor)
 	if err != nil {
 		return nil, err
+	}
+	var (
+		usageRec pipeline.UsageRecorder
+		budget   pipeline.BudgetGuard
+	)
+	if appSvc != nil {
+		usageRec = appSvc
+		budget = appSvc
 	}
 	return pipeline.NewWorker(pipeline.WorkerConfig{
 		Store:                     store,
@@ -1005,6 +1018,8 @@ func buildManagedPipelineWorker(
 		Workers:                   cfg.PipelineWorkers,
 		LeaseTTL:                  cfg.PipelineLeaseTTL,
 		PollInterval:              cfg.PipelinePollInterval,
+		UsageRecorder:             usageRec,
+		BudgetGuard:               budget,
 		Logger:                    logger,
 	})
 }
@@ -1103,6 +1118,7 @@ func buildPipelineWorkerWithDeps(
 			rootURL = localInferMonitor.Status().URL
 		}
 		asr, err = provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
+			ProviderName:     "local_infer",
 			BaseURL:          rootURL + "/v1",
 			APIKey:           cfg.LocalInferAPIKey,
 			AllowEmptyAPIKey: true,

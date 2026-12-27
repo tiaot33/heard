@@ -301,12 +301,22 @@ func (m *openAIChatMessage) UnmarshalJSON(data []byte) error {
 }
 
 type openAIChatResponse struct {
-	Error   jsontext.Value `json:"error"`
+	Error   jsontext.Value  `json:"error"`
+	Model   string          `json:"model"`
+	Usage   *openAIUsageRaw `json:"usage"`
 	Choices []struct {
 		Message struct {
 			Content string `json:"content"`
 		} `json:"message"`
 	} `json:"choices"`
+}
+
+func (c *OpenAICompatLLM) ProviderName() string {
+	return "openai_compat"
+}
+
+func (c *OpenAICompatLLM) ModelName() string {
+	return c.model
 }
 
 func (c *OpenAICompatLLM) Summarize(ctx context.Context, req SummarizeRequest) (SummarizeResult, error) {
@@ -318,7 +328,7 @@ func (c *OpenAICompatLLM) Summarize(ctx context.Context, req SummarizeRequest) (
 		Role:    "user",
 		Content: buildSummarizeUserPrompt(req),
 	}
-	rawJSON, err := c.chatCompletionJSON(ctx, summarizeSystemPrompt, userMsg, 0.2)
+	rawJSON, usage, err := c.chatCompletionJSON(ctx, summarizeSystemPrompt, userMsg, 0.2)
 	if err != nil {
 		return SummarizeResult{}, err
 	}
@@ -331,6 +341,7 @@ func (c *OpenAICompatLLM) Summarize(ctx context.Context, req SummarizeRequest) (
 	if sanitized.Summary == "" {
 		return SummarizeResult{}, errors.New("LLM response missing non-empty summary")
 	}
+	sanitized.Usage = usage
 	return sanitized, nil
 }
 
@@ -366,7 +377,7 @@ func (c *OpenAICompatLLM) CorrectTranscript(ctx context.Context, req CorrectTran
 		}
 	}
 
-	rawJSON, err := c.chatCompletionJSON(ctx, sysPrompt, userMsg, 0)
+	rawJSON, usage, err := c.chatCompletionJSON(ctx, sysPrompt, userMsg, 0)
 	if err != nil {
 		return CorrectTranscriptResult{}, err
 	}
@@ -408,7 +419,7 @@ func (c *OpenAICompatLLM) CorrectTranscript(ctx context.Context, req CorrectTran
 			To:   *parsed.To,
 		})
 	}
-	return CorrectTranscriptResult{Edits: edits}, nil
+	return CorrectTranscriptResult{Edits: edits, Usage: usage}, nil
 }
 
 // Probe sends a minimal JSON completion request to verify connectivity, credentials,
@@ -442,7 +453,7 @@ func (c *OpenAICompatLLM) Probe(ctx context.Context, audioData []byte, audioForm
 			},
 		}
 	}
-	_, err := c.chatCompletionJSON(probeCtx, sysPrompt, userMsg, 0)
+	_, _, err := c.chatCompletionJSON(probeCtx, sysPrompt, userMsg, 0)
 	if err != nil {
 		if apiErr, ok := errors.AsType[*APIError](err); ok && c.apiKey != "" {
 			apiErr.Body = strings.ReplaceAll(apiErr.Body, c.apiKey, "[REDACTED]")
@@ -504,30 +515,33 @@ func isUnsupportedTemperatureError(body string) bool {
 		strings.Contains(lower, "only the default"))
 }
 
-func (c *OpenAICompatLLM) chatCompletionJSON(ctx context.Context, systemPrompt string, userMsg openAIChatMessage, defaultTemp float64) (string, error) {
+func (c *OpenAICompatLLM) chatCompletionJSON(ctx context.Context, systemPrompt string, userMsg openAIChatMessage, defaultTemp float64) (string, UsageMetadata, error) {
+	start := time.Now()
 	temp, autoTemp := c.resolveTemperature(defaultTemp)
-	rawJSON, apiErr, err := c.doChatCompletionJSON(ctx, systemPrompt, userMsg, temp)
+	rawJSON, usage, apiErr, err := c.doChatCompletionJSON(ctx, systemPrompt, userMsg, temp)
 	if err != nil {
-		return "", err
+		return "", UsageMetadata{}, err
 	}
 	if apiErr != nil {
 		if autoTemp && apiErr.StatusCode == http.StatusBadRequest && isUnsupportedTemperatureError(apiErr.Body) {
 			c.omitAutoTemp.Store(true)
-			retryJSON, retryAPIErr, retryErr := c.doChatCompletionJSON(ctx, systemPrompt, userMsg, nil)
+			retryJSON, retryUsage, retryAPIErr, retryErr := c.doChatCompletionJSON(ctx, systemPrompt, userMsg, nil)
 			if retryErr != nil {
-				return "", retryErr
+				return "", UsageMetadata{}, retryErr
 			}
 			if retryAPIErr != nil {
-				return "", retryAPIErr
+				return "", UsageMetadata{}, retryAPIErr
 			}
-			return retryJSON, nil
+			retryUsage.LatencyMs = time.Since(start).Milliseconds()
+			return retryJSON, retryUsage, nil
 		}
-		return "", apiErr
+		return "", UsageMetadata{}, apiErr
 	}
-	return rawJSON, nil
+	usage.LatencyMs = time.Since(start).Milliseconds()
+	return rawJSON, usage, nil
 }
 
-func (c *OpenAICompatLLM) doChatCompletionJSON(ctx context.Context, systemPrompt string, userMsg openAIChatMessage, temperature *float64) (string, *APIError, error) {
+func (c *OpenAICompatLLM) doChatCompletionJSON(ctx context.Context, systemPrompt string, userMsg openAIChatMessage, temperature *float64) (string, UsageMetadata, *APIError, error) {
 	payload, err := json.Marshal(openAIChatRequest{
 		Model:               c.model,
 		ReasoningEffort:     c.reasoningEffort,
@@ -545,24 +559,24 @@ func (c *OpenAICompatLLM) doChatCompletionJSON(ctx context.Context, systemPrompt
 		},
 	})
 	if err != nil {
-		return "", nil, fmt.Errorf("marshal LLM request: %w", err)
+		return "", UsageMetadata{}, nil, fmt.Errorf("marshal LLM request: %w", err)
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return "", nil, fmt.Errorf("build LLM request: %w", err)
+		return "", UsageMetadata{}, nil, fmt.Errorf("build LLM request: %w", err)
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	httpReq.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
-		return "", nil, fmt.Errorf("openai_compat LLM request failed: %w", err)
+		return "", UsageMetadata{}, nil, fmt.Errorf("openai_compat LLM request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", &APIError{
+		return "", UsageMetadata{}, &APIError{
 			Provider:   "openai_compat_llm",
 			StatusCode: resp.StatusCode,
 			Body:       readErrorBody(resp.Body),
@@ -572,32 +586,35 @@ func (c *OpenAICompatLLM) doChatCompletionJSON(ctx context.Context, systemPrompt
 
 	body, err := readBoundedBody(resp.Body)
 	if err != nil {
-		return "", nil, fmt.Errorf("read LLM response: %w", err)
+		return "", UsageMetadata{}, nil, fmt.Errorf("read LLM response: %w", err)
 	}
 
 	if !isJSONObject(body) {
-		return "", nil, errors.New("decode LLM response: expected JSON object")
+		return "", UsageMetadata{}, nil, errors.New("decode LLM response: expected JSON object")
 	}
 
 	var parsed openAIChatResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", nil, fmt.Errorf("decode LLM response: %w", err)
+		return "", UsageMetadata{}, nil, fmt.Errorf("decode LLM response: %w", err)
 	}
 	if hasNonNullJSONValue(parsed.Error) {
-		return "", nil, fmt.Errorf("openai_compat LLM response error: %s", string(bytes.TrimSpace(parsed.Error)))
+		return "", UsageMetadata{}, nil, fmt.Errorf("openai_compat LLM response error: %s", string(bytes.TrimSpace(parsed.Error)))
 	}
 	if len(parsed.Choices) == 0 {
-		return "", nil, errors.New("LLM response contained no choices")
+		return "", UsageMetadata{}, nil, errors.New("LLM response contained no choices")
 	}
 
 	rawJSON := stripCodeFences(parsed.Choices[0].Message.Content)
 	if rawJSON == "" {
-		return "", nil, errors.New("LLM response content is empty")
+		return "", UsageMetadata{}, nil, errors.New("LLM response content is empty")
 	}
 	if !isJSONObject([]byte(rawJSON)) {
-		return "", nil, errors.New("LLM response content must be a JSON object")
+		return "", UsageMetadata{}, nil, errors.New("LLM response content must be a JSON object")
 	}
-	return rawJSON, nil, nil
+	usage := extractOpenAIUsage(parsed.Usage)
+	usage.Provider = "openai_compat"
+	usage.Model = cmp.Or(strings.TrimSpace(parsed.Model), c.model)
+	return rawJSON, usage, nil, nil
 }
 
 func FormatCorrectionLine(line CorrectionLine) string {

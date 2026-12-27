@@ -110,15 +110,17 @@ type Capabilities struct {
 	CorrectionEnabled       bool                  `json:"correction_enabled"`
 	CorrectionAudioGrounded bool                  `json:"correction_audio_grounded,omitzero"`
 	CorrectionAudioMode     string                `json:"correction_audio_mode,omitempty"`
-	EmbeddingConfigured     bool                  `json:"embedding_configured"`
-	VoiceprintEnabled       bool                  `json:"voiceprint_enabled"`
+	EmbeddingConfigured     bool                       `json:"embedding_configured"`
+	VoiceprintEnabled       bool                       `json:"voiceprint_enabled"`
+	Budget                  *service.UsageBudgetStatus `json:"budget,omitempty"`
 }
 
 type OpsStatus struct {
-	ASRConfigured     bool                  `json:"asr_configured"`
-	ASRBackend        string                `json:"asr_backend"`
-	VoiceprintEnabled bool                  `json:"voiceprint_enabled"`
-	LocalInfer        *LocalInferNodeStatus `json:"local_infer,omitempty"`
+	ASRConfigured     bool                       `json:"asr_configured"`
+	ASRBackend        string                     `json:"asr_backend"`
+	VoiceprintEnabled bool                       `json:"voiceprint_enabled"`
+	LocalInfer        *LocalInferNodeStatus      `json:"local_infer,omitempty"`
+	Budget            *service.UsageBudgetStatus `json:"budget,omitempty"`
 }
 
 func WithCapabilities(fn func() Capabilities) HandlerOption {
@@ -255,6 +257,12 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("POST /api/v1/ops/storage/prune", h.requireAuth(h.handlePruneStorage))
 		h.mux.HandleFunc("GET /api/v1/ops/backups", h.requireAuth(h.handleListBackups))
 		h.mux.HandleFunc("POST /api/v1/ops/backup", h.requireAuth(h.handleCreateBackup))
+		h.mux.HandleFunc("GET /api/v1/ops/usage", h.requireAuth(h.handleGetOpsUsage))
+		h.mux.HandleFunc("GET /api/v1/ops/usage/pricing", h.requireAuth(h.handleGetUsagePricing))
+		h.mux.HandleFunc("PUT /api/v1/ops/usage/pricing", h.requireAuth(h.handlePutUsagePricing))
+		h.mux.HandleFunc("GET /api/v1/ops/usage/budget", h.requireAuth(h.handleGetUsageBudget))
+		h.mux.HandleFunc("PUT /api/v1/ops/usage/budget", h.requireAuth(h.handlePutUsageBudget))
+		h.mux.HandleFunc("POST /api/v1/ops/usage/budget/resume", h.requireAuth(h.handleResumeUsageBudget))
 	}
 	if h.pullSync != nil {
 		h.mux.HandleFunc("GET /api/v1/pullsync/status", h.requireAuth(h.handlePullSyncStatus))
@@ -352,8 +360,14 @@ func (h *Handler) currentCapabilities() Capabilities {
 	return caps
 }
 
-func (h *Handler) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, h.currentCapabilities())
+func (h *Handler) handleCapabilities(w http.ResponseWriter, r *http.Request) {
+	caps := h.currentCapabilities()
+	if caps.Budget == nil && h.appSvc != nil {
+		if st, err := h.appSvc.GetUsageBudgetStatus(r.Context()); err == nil {
+			caps.Budget = &st
+		}
+	}
+	writeJSON(w, http.StatusOK, caps)
 }
 
 func (h *Handler) handleOpsStatus(w http.ResponseWriter, r *http.Request) {
@@ -368,11 +382,18 @@ func (h *Handler) handleOpsStatus(w http.ResponseWriter, r *http.Request) {
 			Online: caps.LocalInferOnline,
 		}
 	}
+	var budget *service.UsageBudgetStatus
+	if h.appSvc != nil {
+		if st, err := h.appSvc.GetUsageBudgetStatus(r.Context()); err == nil {
+			budget = &st
+		}
+	}
 	writeJSON(w, http.StatusOK, OpsStatus{
 		ASRConfigured:     caps.ASRConfigured,
 		ASRBackend:        caps.ASRBackend,
 		VoiceprintEnabled: caps.VoiceprintEnabled,
 		LocalInfer:        node,
+		Budget:            budget,
 	})
 }
 

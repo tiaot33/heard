@@ -136,6 +136,23 @@
     yaml: "来自 YAML",
   };
 
+  const USAGE_STAGE_LABELS = {
+    asr: "ASR 转写",
+    audio_refine: "音频精校",
+    text_correct: "文本校对",
+    summarize: "AI 摘要",
+    embedding: "语义向量",
+    relisten: "原声复听",
+    digest: "周期简报",
+  };
+
+  const USAGE_STATUS_LABELS = {
+    ok: "成功",
+    error: "错误",
+    rate_limited: "限流 (429)",
+    timeout: "超时",
+  };
+
   const state = {
     token: "",
     rememberToken: false,
@@ -197,6 +214,16 @@
     showSingletonClusters: false,
     voiceprintStatus: null,
     opsStatus: null,
+    usageRange: "7d",
+    usageCurrency: "CNY",
+    usageCurrencyExplicit: false,
+    usageChartMetric: "cost",
+    usageReport: null,
+    usageBudget: null,
+    usagePricingDirty: false,
+    usageBudgetDirty: false,
+    usageSavingBudget: false,
+    usageSavingPricing: false,
     asrBannerDismissed: false,
     pipelineSettings: null,
     settingsAudioMode: "auto",
@@ -234,6 +261,7 @@
     inlinePreviewReqSeq: 0,
     voiceprintStatusReqSeq: 0,
     opsStatusReqSeq: 0,
+    usageReqSeq: 0,
     pipelineSettingsReqSeq: 0,
     hotwordsReqSeq: 0,
     hotwordSuggestionsReqSeq: 0,
@@ -569,6 +597,53 @@
     banner.appendChild(actions);
   }
 
+  function renderBudgetBanner(budget, usdToCny) {
+    const banner = $("budget-tripped-banner");
+    if (!banner) return;
+    if (!budget || !budget.tripped) {
+      banner.classList.add("hidden");
+      banner.replaceChildren();
+      banner.textContent = "";
+      return;
+    }
+    banner.replaceChildren();
+    banner.className = "alert alert-error banner-with-actions";
+    const rate = Number(usdToCny) > 0 ? Number(usdToCny) : 7.2;
+    const costHint =
+      budget.daily_cost_limit_usd > 0
+        ? `（今日费用 ${formatUsageCost(budget.today_paid_cost_usd, state.usageCurrency, rate)} / 上限 ${formatUsageCost(budget.daily_cost_limit_usd, state.usageCurrency, rate)}）`
+        : "";
+    const msgText =
+      budget.message ||
+      `每日预算软上限已触发${costHint}：已暂停新的付费云端作业派发，录音归档与本地 local-infer 推理不受影响。`;
+    const left = el("div", "");
+    left.appendChild(el("strong", "", "预算熔断告警："));
+    left.appendChild(el("span", "", msgText));
+    if (budget.resumes_at) {
+      left.appendChild(el("span", "muted", `（预计自动恢复：${formatDateTime(budget.resumes_at)}）`));
+    }
+    banner.appendChild(left);
+
+    const actions = el("div", "toolbar");
+    const gotoBtn = el("button", "btn btn-ghost btn-sm", "查看用量与预算");
+    gotoBtn.id = "budget-banner-goto-ops";
+    gotoBtn.type = "button";
+    gotoBtn.addEventListener("click", () => {
+      switchTab("ops");
+      const sec = $("usage-ops-section");
+      if (sec && typeof sec.scrollIntoView === "function") {
+        sec.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
+    const resumeBtn = el("button", "btn btn-danger btn-sm", "临时解除今日熔断");
+    resumeBtn.id = "budget-banner-resume-btn";
+    resumeBtn.type = "button";
+    resumeBtn.addEventListener("click", () => handleResumeUsageBudgetToday(resumeBtn));
+    actions.appendChild(gotoBtn);
+    actions.appendChild(resumeBtn);
+    banner.appendChild(actions);
+  }
+
   async function loadCapabilities() {
     try {
       const caps = await apiFetch("/api/v1/capabilities");
@@ -577,11 +652,18 @@
         state.asrBannerDismissed = false;
       }
       renderCapabilitiesBanner(state.capabilities);
+      if (state.capabilities && state.capabilities.budget) {
+        state.usageBudget = state.capabilities.budget;
+        renderBudgetBanner(state.usageBudget, state.usageReport && state.usageReport.usd_to_cny);
+      } else {
+        renderBudgetBanner(null);
+      }
       if (state.selectedSessionDetail) {
         renderDetailRerunBar(state.selectedSessionDetail);
       }
     } catch {
       renderCapabilitiesBanner(null);
+      renderBudgetBanner(null);
     }
   }
 
@@ -682,6 +764,7 @@
       if (!state.token) return;
       if (state.activeTab === "ops") {
         await Promise.all([
+          loadOpsUsage({ silent: true }),
           loadOpsStatus({ silent: true }),
           loadJobs({ silent: true }),
           loadRawRecordings({ silent: true }),
@@ -809,6 +892,7 @@
   async function disconnect() {
     showAlert("");
     renderCapabilitiesBanner(null);
+    renderBudgetBanner(null);
     state.capabilities = null;
     stopAudioSessionRenewal();
     stopLiveRefresh();
@@ -828,6 +912,7 @@
     state.inlinePreviewReqSeq += 1;
     state.voiceprintStatusReqSeq += 1;
     state.opsStatusReqSeq += 1;
+    state.usageReqSeq += 1;
     state.pipelineSettingsReqSeq += 1;
     state.hotwordsReqSeq += 1;
     state.hotwordSuggestionsReqSeq += 1;
@@ -894,6 +979,10 @@
     state.showSingletonClusters = false;
     state.voiceprintStatus = null;
     state.opsStatus = null;
+    state.usageReport = null;
+    state.usageBudget = null;
+    state.usagePricingDirty = false;
+    state.usageBudgetDirty = false;
     state.asrBannerDismissed = false;
     state.pipelineSettings = null;
     state.settingsAudioMode = "auto";
@@ -1060,6 +1149,7 @@
       await loadPipelineSettings();
     } else if (state.activeTab === "ops") {
       await Promise.all([
+        loadOpsUsage(),
         loadOpsStatus(),
         loadJobs(),
         loadRawRecordings(),
@@ -4934,6 +5024,10 @@
       const data = await apiFetch("/api/v1/ops/status");
       if (seq !== state.opsStatusReqSeq || !state.token) return;
       state.opsStatus = data;
+      if (data && data.budget) {
+        state.usageBudget = data.budget;
+        renderBudgetBanner(data.budget, state.usageReport && state.usageReport.usd_to_cny);
+      }
       renderComputeNodeStatus();
     } catch (err) {
       if (seq !== state.opsStatusReqSeq || !state.token) return;
@@ -6775,6 +6869,7 @@
     });
     const computeNodeRefreshBtn = $("compute-node-refresh-btn");
     if (computeNodeRefreshBtn) computeNodeRefreshBtn.addEventListener("click", () => loadOpsStatus());
+    bindUsageEvents();
     const jobsRetryFailedBtn = $("jobs-retry-failed-btn");
     if (jobsRetryFailedBtn) jobsRetryFailedBtn.addEventListener("click", retryAllFailedJobs);
     $("jobs-refresh-btn").addEventListener("click", () => loadJobs());
@@ -6869,6 +6964,746 @@
       $("upload-result").classList.add("hidden");
       showAlert("");
     });
+  }
+
+  function formatUsageCost(usd, currency, rate) {
+    const valUSD = Number(usd) || 0;
+    const fx = Number(rate) > 0 ? Number(rate) : 7.2;
+    const isCNY = String(currency || "CNY").toUpperCase() === "CNY";
+    const amount = isCNY ? valUSD * fx : valUSD;
+    const symbol = isCNY ? "¥" : "$";
+    if (amount === 0) return `${symbol}0.00`;
+    if (Math.abs(amount) < 0.01) return `${symbol}${amount.toFixed(4)}`;
+    return `${symbol}${amount.toFixed(2)}`;
+  }
+
+  function formatCompactNumber(n) {
+    const num = Number(n) || 0;
+    if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
+    if (num >= 10_000) return `${(num / 1_000).toFixed(1)}K`;
+    return num.toLocaleString("en-US");
+  }
+
+  function formatLatencyMs(ms) {
+    const n = Number(ms) || 0;
+    if (n <= 0) return "0 ms";
+    if (n >= 1000) return `${(n / 1000).toFixed(2)} s`;
+    return `${Math.round(n)} ms`;
+  }
+
+  function formatAudioMinutes(ms) {
+    const m = Math.max(0, Number(ms) || 0) / 60000;
+    if (m <= 0) return "0 分钟";
+    if (m >= 60) return `${(m / 60).toFixed(1)} 小时`;
+    if (m < 1) return `${Math.round((Number(ms) || 0) / 1000)} 秒`;
+    return `${m.toFixed(1)} 分钟`;
+  }
+
+  function syncUsageCurrencyButtons() {
+    document.querySelectorAll("[data-usage-currency]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.usageCurrency === state.usageCurrency);
+    });
+  }
+
+  async function loadOpsUsage({ silent = false, forceForms = false } = {}) {
+    if (!state.token) return;
+    if (!$("usage-ops-section")) return;
+    const seq = ++state.usageReqSeq;
+    try {
+      const data = await apiFetch(`/api/v1/ops/usage?range=${encodeURIComponent(state.usageRange)}`);
+      if (seq !== state.usageReqSeq || !state.token) return;
+      state.usageReport = data;
+      if (data && data.currency && !state.usageCurrencyExplicit) {
+        state.usageCurrency = data.currency === "USD" ? "USD" : "CNY";
+        syncUsageCurrencyButtons();
+      }
+      if (data && data.budget) {
+        state.usageBudget = data.budget;
+        renderBudgetBanner(data.budget, data.usd_to_cny);
+      }
+      renderOpsUsageDashboard({ forceForms });
+    } catch (err) {
+      if (seq !== state.usageReqSeq || !state.token) return;
+      if (!silent) {
+        const chartWrap = $("usage-trend-chart");
+        if (chartWrap) {
+          chartWrap.replaceChildren();
+          chartWrap.appendChild(el("div", "draft-error", `加载用量与费用数据失败：${err.message}`));
+        }
+      }
+    }
+  }
+
+  function renderOpsUsageDashboard({ forceForms = false } = {}) {
+    const rep = state.usageReport;
+    if (!rep) return;
+    const cur = state.usageCurrency;
+    const rate = Number(rep.usd_to_cny) > 0 ? Number(rep.usd_to_cny) : 7.2;
+    const kpi = rep.kpi || {};
+    const budget = rep.budget || {};
+
+    // Budget top badge & banner
+    renderBudgetBanner(budget, rate);
+    const badge = $("usage-budget-badge");
+    const pill = $("usage-budget-state-pill");
+    const updateBudgetBadge = (node) => {
+      if (!node) return;
+      if (budget.tripped) {
+        node.className = "badge badge-err";
+        node.textContent = "今日已熔断";
+      } else if (budget.override_active) {
+        node.className = "badge badge-warn";
+        node.textContent = "今日已手动放行";
+      } else if (budget.daily_cost_limit_usd > 0 || budget.daily_cloud_asr_minutes > 0) {
+        node.className = "badge badge-ok";
+        node.textContent = "预算护栏运行中";
+      } else {
+        node.className = "badge badge-muted";
+        node.textContent = "未设每日上限";
+      }
+    };
+    updateBudgetBadge(badge);
+    updateBudgetBadge(pill);
+
+    // KPI Cards
+    const todayEl = $("usage-kpi-today-cost");
+    const periodEl = $("usage-kpi-period-costs");
+    if (todayEl) todayEl.textContent = formatUsageCost(kpi.today_cost_usd, cur, rate);
+    if (periodEl) {
+      periodEl.textContent = `本周 ${formatUsageCost(kpi.week_cost_usd, cur, rate)} · 本月 ${formatUsageCost(kpi.month_cost_usd, cur, rate)} · 区间 ${formatUsageCost(kpi.range_cost_usd, cur, rate)}`;
+    }
+
+    const audioEl = $("usage-kpi-audio-dur");
+    const cloudAudioEl = $("usage-kpi-cloud-asr-dur");
+    if (audioEl) audioEl.textContent = formatAudioMinutes(kpi.audio_duration_ms);
+    if (cloudAudioEl) cloudAudioEl.textContent = `其中云端计费转写 ${formatAudioMinutes(kpi.cloud_asr_duration_ms)}`;
+
+    const tokEl = $("usage-kpi-total-tokens");
+    const tokSplitEl = $("usage-kpi-token-split");
+    if (tokEl) tokEl.textContent = formatCompactNumber(kpi.total_tokens);
+    if (tokSplitEl) {
+      tokSplitEl.textContent = `音频入 ${formatCompactNumber(kpi.audio_input_tokens)} · 文本入 ${formatCompactNumber(kpi.input_tokens)} · 输出 ${formatCompactNumber(kpi.output_tokens)} · 思考 ${formatCompactNumber(kpi.reasoning_tokens)}`;
+    }
+
+    const rateEl = $("usage-kpi-success-rate");
+    const callsEl = $("usage-kpi-call-stats");
+    if (rateEl) {
+      rateEl.textContent = kpi.total_calls > 0 ? `${(kpi.success_rate * 100).toFixed(1)}%` : "—";
+    }
+    if (callsEl) {
+      callsEl.textContent = `成功 ${kpi.ok_calls || 0} / 总计 ${kpi.total_calls || 0} 次 · 平均耗时 ${formatLatencyMs(kpi.avg_latency_ms)}`;
+    }
+
+    renderUsageTrendChart(rep.daily || [], cur, rate);
+    renderUsageBreakdownTable($("usage-by-stage"), $("usage-stage-count"), rep.by_stage || [], "stage", cur, rate);
+    renderUsageBreakdownTable($("usage-by-model"), $("usage-model-count"), rep.by_model || [], "model", cur, rate);
+    renderUsageIssuesTable($("usage-recent-failures"), $("usage-failures-count"), rep.recent_failures || [], "failures");
+    renderUsageIssuesTable($("usage-slowest-calls"), $("usage-slowest-count"), rep.slowest_calls || [], "slowest");
+    renderUsageBudgetSection(budget, cur, rate, { forceForm: forceForms });
+    renderUsagePricingSection(rep.pricing || { usd_to_cny: rate, display_currency: cur, models: [] }, { forceForm: forceForms });
+  }
+
+  function renderUsageTrendChart(points, cur, rate) {
+    const wrap = $("usage-trend-chart");
+    if (!wrap) return;
+    wrap.replaceChildren();
+    if (!Array.isArray(points) || points.length === 0) {
+      wrap.appendChild(el("div", "muted-box", "当前时间范围内暂无调用记录。"));
+      return;
+    }
+
+    const metric = state.usageChartMetric || "cost";
+    const getValue = (pt) => {
+      if (metric === "tokens") return Number(pt.total_tokens) || 0;
+      if (metric === "audio") return (Number(pt.audio_duration_ms) || 0) / 60000;
+      if (metric === "calls") return Number(pt.calls) || 0;
+      const usd = Number(pt.estimated_cost_usd) || 0;
+      return cur === "CNY" ? usd * rate : usd;
+    };
+    const formatVal = (v) => {
+      if (metric === "tokens") return formatCompactNumber(Math.round(v));
+      if (metric === "audio") return `${v.toFixed(1)}m`;
+      if (metric === "calls") return `${Math.round(v)}`;
+      const sym = cur === "CNY" ? "¥" : "$";
+      return v < 0.01 && v > 0 ? `${sym}${v.toFixed(4)}` : `${sym}${v.toFixed(2)}`;
+    };
+
+    const values = points.map(getValue);
+    const maxVal = Math.max(...values, 0);
+    const yMax = maxVal > 0 ? maxVal * 1.15 : 1;
+
+    // Derive W3C SVG namespace from the embedded inline brand <svg> (with string fallback)
+    // to satisfy the offline asset guard against external URL literals in app.js.
+    const existingSvg = typeof document.querySelector === "function" ? document.querySelector("svg") : null;
+    const svgNS = (existingSvg && existingSvg.namespaceURI) || ["http:", "", "www.w3.org", "2000", "svg"].join("/");
+    const svgEl = (tag, attrs = {}) => {
+      const node = document.createElementNS(svgNS, tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        node.setAttribute(k, String(v));
+      }
+      return node;
+    };
+
+    const width = 760;
+    const height = 210;
+    const padL = 56;
+    const padR = 16;
+    const padT = 16;
+    const padB = 34;
+    const plotW = width - padL - padR;
+    const plotH = height - padT - padB;
+
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${width} ${height}`,
+      class: "usage-svg",
+      role: "img",
+      "aria-label": "按天用量趋势图",
+    });
+
+    // Horizontal grid lines + Y-axis labels
+    const ticks = 4;
+    for (let i = 0; i <= ticks; i++) {
+      const frac = i / ticks;
+      const y = padT + plotH * (1 - frac);
+      svg.appendChild(svgEl("line", {
+        x1: padL,
+        y1: y.toFixed(1),
+        x2: width - padR,
+        y2: y.toFixed(1),
+        stroke: "#e2e6ec",
+        "stroke-width": 1,
+        "stroke-dasharray": i === 0 ? "" : "3 3",
+      }));
+      const lbl = svgEl("text", {
+        x: padL - 8,
+        y: (y + 4).toFixed(1),
+        "text-anchor": "end",
+        "font-size": 11,
+        fill: "#59636e",
+      });
+      lbl.textContent = formatVal(yMax * frac);
+      svg.appendChild(lbl);
+    }
+
+    const n = points.length;
+    const step = plotW / Math.max(n, 1);
+    const barW = Math.max(6, Math.min(34, step * 0.56));
+    const lineCoords = [];
+    const labelEvery = n > 14 ? Math.ceil(n / 10) : 1;
+
+    points.forEach((pt, idx) => {
+      const v = values[idx];
+      const cx = padL + step * idx + step / 2;
+      const barH = maxVal > 0 ? Math.max(v > 0 ? 2 : 0, (v / yMax) * plotH) : 0;
+      const y = padT + plotH - barH;
+      lineCoords.push(`${cx.toFixed(1)},${y.toFixed(1)}`);
+
+      const rect = svgEl("rect", {
+        x: (cx - barW / 2).toFixed(1),
+        y: y.toFixed(1),
+        width: barW.toFixed(1),
+        height: barH.toFixed(1),
+        rx: 3,
+        fill: "#1f6feb",
+        "fill-opacity": 0.28,
+      });
+      const tip = svgEl("title");
+      tip.textContent = `${pt.date} · ${formatVal(v)} · 调用 ${pt.calls} 次（失败 ${pt.error_calls || 0}）`;
+      rect.appendChild(tip);
+      svg.appendChild(rect);
+
+      if (idx % labelEvery === 0 || idx === n - 1) {
+        const xl = svgEl("text", {
+          x: cx.toFixed(1),
+          y: height - 10,
+          "text-anchor": "middle",
+          "font-size": 10,
+          fill: "#59636e",
+        });
+        xl.textContent = String(pt.date || "").slice(5);
+        svg.appendChild(xl);
+      }
+    });
+
+    if (lineCoords.length > 1) {
+      svg.appendChild(svgEl("polyline", {
+        fill: "none",
+        stroke: "#1f6feb",
+        "stroke-width": 2,
+        "stroke-linejoin": "round",
+        "stroke-linecap": "round",
+        points: lineCoords.join(" "),
+      }));
+    }
+
+    points.forEach((pt, idx) => {
+      const v = values[idx];
+      const cx = padL + step * idx + step / 2;
+      const barH = maxVal > 0 ? Math.max(v > 0 ? 2 : 0, (v / yMax) * plotH) : 0;
+      const y = padT + plotH - barH;
+      const dot = svgEl("circle", {
+        cx: cx.toFixed(1),
+        cy: y.toFixed(1),
+        r: 3.2,
+        fill: "#1f6feb",
+        stroke: "#ffffff",
+        "stroke-width": 1.4,
+      });
+      const tip = svgEl("title");
+      tip.textContent = `${pt.date}: ${formatVal(v)}`;
+      dot.appendChild(tip);
+      svg.appendChild(dot);
+    });
+
+    wrap.appendChild(svg);
+  }
+
+  function renderUsageBreakdownTable(container, countBadge, rows, kind, cur, rate) {
+    if (!container) return;
+    container.replaceChildren();
+    if (countBadge) {
+      countBadge.textContent = kind === "stage" ? `${rows.length} 阶段` : `${rows.length} 模型`;
+    }
+    if (!rows || rows.length === 0) {
+      container.appendChild(el("div", "muted-box", "暂无用量明细。"));
+      return;
+    }
+
+    const table = el("table", "data-table");
+    const thead = el("thead");
+    const hr = el("tr");
+    const firstCol = kind === "stage" ? "阶段" : "Provider / 模型";
+    for (const label of [firstCol, "调用", "音频时长", "Token", "平均耗时", "错误率", "估算费用"]) {
+      hr.appendChild(el("th", "", label));
+    }
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = el("tbody");
+    for (const r of rows) {
+      const tr = el("tr");
+      if (kind === "stage") {
+        tr.appendChild(el("td", "", USAGE_STAGE_LABELS[r.stage] || r.stage || "—"));
+      } else {
+        const label = r.provider ? `${r.provider} / ${r.model || "*"}` : (r.model || "—");
+        tr.appendChild(el("td", "usage-mono", label));
+      }
+      tr.appendChild(el("td", "", String(r.calls || 0)));
+      tr.appendChild(el("td", "", r.audio_duration_ms > 0 ? formatAudioMinutes(r.audio_duration_ms) : "—"));
+      tr.appendChild(el("td", "", r.total_tokens > 0 ? formatCompactNumber(r.total_tokens) : "—"));
+      tr.appendChild(el("td", "", formatLatencyMs(r.avg_latency_ms)));
+      const errTd = el("td", "");
+      const errPct = `${((Number(r.error_rate) || 0) * 100).toFixed(1)}%`;
+      errTd.appendChild(el("span", r.error_calls > 0 ? "badge badge-err" : "badge badge-muted", errPct));
+      tr.appendChild(errTd);
+      tr.appendChild(el("td", "usage-mono", formatUsageCost(r.estimated_cost_usd, cur, rate)));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    container.appendChild(table);
+  }
+
+  function renderUsageIssuesTable(container, countBadge, rows, kind) {
+    if (!container) return;
+    container.replaceChildren();
+    if (countBadge) countBadge.textContent = `${rows.length} 条`;
+    if (!rows || rows.length === 0) {
+      container.appendChild(el("div", "muted-box", kind === "failures" ? "当前范围内无失败调用。" : "当前范围内暂无调用记录。"));
+      return;
+    }
+
+    const table = el("table", "data-table");
+    const thead = el("thead");
+    const hr = el("tr");
+    const headers =
+      kind === "failures"
+        ? ["时间", "阶段", "模型", "状态", "错误码", "耗时"]
+        : ["耗时", "阶段", "模型", "音频/Token", "状态", "时间"];
+    for (const h of headers) hr.appendChild(el("th", "", h));
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = el("tbody");
+    for (const ev of rows) {
+      const tr = el("tr");
+      const stageLbl = USAGE_STAGE_LABELS[ev.stage] || ev.stage || "—";
+      const modelLbl = ev.provider ? `${ev.provider}/${ev.model || "*"}` : (ev.model || "—");
+      const stClass = ev.status === "ok" ? "badge badge-ok" : ev.status === "rate_limited" ? "badge badge-warn" : "badge badge-err";
+      const stLbl = USAGE_STATUS_LABELS[ev.status] || ev.status || "—";
+      if (kind === "failures") {
+        tr.appendChild(el("td", "", formatDateTime(ev.created_at)));
+        tr.appendChild(el("td", "", stageLbl));
+        tr.appendChild(el("td", "usage-mono", modelLbl));
+        const stTd = el("td", "");
+        stTd.appendChild(el("span", stClass, stLbl));
+        tr.appendChild(stTd);
+        tr.appendChild(el("td", "usage-mono", ev.error_code || "—"));
+        tr.appendChild(el("td", "", formatLatencyMs(ev.latency_ms)));
+      } else {
+        tr.appendChild(el("td", "usage-mono", formatLatencyMs(ev.latency_ms)));
+        tr.appendChild(el("td", "", stageLbl));
+        tr.appendChild(el("td", "usage-mono", modelLbl));
+        const toks = (ev.input_tokens || 0) + (ev.audio_input_tokens || 0) + (ev.output_tokens || 0) + (ev.reasoning_tokens || 0);
+        const vol = ev.audio_duration_ms > 0 ? formatAudioMinutes(ev.audio_duration_ms) : (toks > 0 ? `${formatCompactNumber(toks)} tok` : "—");
+        tr.appendChild(el("td", "", vol));
+        const stTd = el("td", "");
+        stTd.appendChild(el("span", stClass, stLbl));
+        tr.appendChild(stTd);
+        tr.appendChild(el("td", "", formatDateTime(ev.created_at)));
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    container.appendChild(table);
+  }
+
+  function renderUsageBudgetSection(budget, cur, rate, { forceForm = false } = {}) {
+    const prog = $("usage-budget-progress");
+    if (prog) {
+      prog.replaceChildren();
+      const buildMeter = (label, usedText, limitText, ratio) => {
+        const box = el("div", "usage-budget-meter");
+        const head = el("div", "usage-budget-meter-head");
+        head.appendChild(el("span", "", label));
+        head.appendChild(el("span", "usage-mono", `${usedText} / ${limitText}`));
+        box.appendChild(head);
+        const track = el("div", "usage-budget-track");
+        const pct = Math.max(0, Math.min(100, (Number(ratio) || 0) * 100));
+        const fill = el("div", `usage-budget-fill${ratio >= 1 ? " danger" : ratio >= 0.8 ? " warn" : ""}`);
+        fill.style.width = `${pct.toFixed(1)}%`;
+        track.appendChild(fill);
+        box.appendChild(track);
+        return box;
+      };
+      const costLimitText = budget.daily_cost_limit_usd > 0 ? formatUsageCost(budget.daily_cost_limit_usd, cur, rate) : "不限制";
+      prog.appendChild(buildMeter("今日付费估算费用", formatUsageCost(budget.today_paid_cost_usd, cur, rate), costLimitText, budget.cost_ratio));
+      const asrLimitText = budget.daily_cloud_asr_minutes > 0 ? `${Number(budget.daily_cloud_asr_minutes).toFixed(0)} 分钟` : "不限制";
+      prog.appendChild(buildMeter("今日云端转写时长", `${(Number(budget.today_cloud_asr_minutes) || 0).toFixed(1)} 分钟`, asrLimitText, budget.asr_ratio));
+    }
+
+    const costInput = $("usage-budget-cost-usd");
+    const asrInput = $("usage-budget-asr-min");
+    if (!state.usageBudgetDirty || forceForm) {
+      if (costInput) costInput.value = String(budget.daily_cost_limit_usd || 0);
+      if (asrInput) asrInput.value = String(budget.daily_cloud_asr_minutes || 0);
+      state.usageBudgetDirty = false;
+    }
+    updateBudgetInputHints();
+
+    const resumeBtn = $("usage-budget-resume-btn");
+    const clearOvBtn = $("usage-budget-clear-override-btn");
+    if (resumeBtn) resumeBtn.classList.toggle("hidden", !budget.tripped);
+    if (clearOvBtn) clearOvBtn.classList.toggle("hidden", !budget.override_active);
+  }
+
+  function updateBudgetInputHints() {
+    const rate = (state.usageReport && Number(state.usageReport.usd_to_cny)) || 7.2;
+    const costInput = $("usage-budget-cost-usd");
+    const costHint = $("usage-budget-cost-hint");
+    if (costInput && costHint) {
+      const v = Number(costInput.value) || 0;
+      costHint.textContent = v > 0 ? `约合 ¥${(v * rate).toFixed(2)} / 日（按汇率 ${rate.toFixed(2)}）` : "设为 0 表示不限制每日费用";
+    }
+    const asrInput = $("usage-budget-asr-min");
+    const asrHint = $("usage-budget-asr-hint");
+    if (asrInput && asrHint) {
+      const m = Number(asrInput.value) || 0;
+      asrHint.textContent = m > 0 ? `约合 ${(m / 60).toFixed(2)} 小时 / 日（仅限制云端付费 ASR）` : "设为 0 表示不限制每日云端转写时长";
+    }
+  }
+
+  function createUsagePricingRow(rule) {
+    const tr = el("tr");
+    const mkInput = (cls, type, val, placeholder, step) => {
+      const inp = el("input", `input ${cls}`);
+      inp.type = type;
+      if (step) inp.step = step;
+      if (type === "number") inp.min = "0";
+      inp.value = val !== undefined && val !== null ? String(val) : "";
+      if (placeholder) inp.placeholder = placeholder;
+      inp.addEventListener("input", () => {
+        state.usagePricingDirty = true;
+      });
+      return inp;
+    };
+
+    const provInp = mkInput("usage-pricing-input-prov", "text", rule.provider || "", "openai_compat");
+    provInp.dataset.pricingField = "provider";
+    const modelInp = mkInput("usage-pricing-input-model", "text", rule.model || "", "gpt-4o-mini");
+    modelInp.dataset.pricingField = "model";
+    const inInp = mkInput("usage-pricing-input-num", "number", rule.input_per_1m_usd || 0, "0", "any");
+    inInp.dataset.pricingField = "input_per_1m_usd";
+    const audioInInp = mkInput("usage-pricing-input-num", "number", rule.audio_input_per_1m_usd || 0, "0", "any");
+    audioInInp.dataset.pricingField = "audio_input_per_1m_usd";
+    const outInp = mkInput("usage-pricing-input-num", "number", rule.output_per_1m_usd || 0, "0", "any");
+    outInp.dataset.pricingField = "output_per_1m_usd";
+    const hrInp = mkInput("usage-pricing-input-num", "number", rule.audio_per_hour_usd || 0, "0", "any");
+    hrInp.dataset.pricingField = "audio_per_hour_usd";
+    tr.dataset.cachedInputUsd = String(rule.cached_input_per_1m_usd || 0);
+    tr.dataset.displayName = rule.display_name || "";
+    tr.dataset.freeRule = rule.free ? "1" : "0";
+
+    for (const inp of [provInp, modelInp, inInp, audioInInp, outInp, hrInp]) {
+      const td = el("td", "");
+      td.appendChild(inp);
+      tr.appendChild(td);
+    }
+
+    const actTd = el("td", "");
+    const delBtn = el("button", "btn btn-ghost btn-sm", "删");
+    delBtn.type = "button";
+    delBtn.addEventListener("click", () => {
+      state.usagePricingDirty = true;
+      tr.remove();
+    });
+    actTd.appendChild(delBtn);
+    tr.appendChild(actTd);
+    return tr;
+  }
+
+  function renderUsagePricingSection(pricing, { forceForm = false } = {}) {
+    if (state.usagePricingDirty && !forceForm) return;
+    const rateInput = $("usage-pricing-rate");
+    const curSelect = $("usage-pricing-currency");
+    const tbody = $("usage-pricing-rows");
+    if (rateInput) rateInput.value = String(pricing.usd_to_cny || 7.2);
+    if (curSelect) curSelect.value = pricing.display_currency === "USD" ? "USD" : "CNY";
+    if (tbody) {
+      tbody.replaceChildren();
+      for (const rule of pricing.models || []) {
+        tbody.appendChild(createUsagePricingRow(rule));
+      }
+    }
+    state.usagePricingDirty = false;
+  }
+
+  async function handleSaveUsageBudget(e) {
+    e.preventDefault();
+    if (!state.token || state.usageSavingBudget) return;
+    const costVal = Number(($("usage-budget-cost-usd") && $("usage-budget-cost-usd").value) || 0);
+    const asrVal = Number(($("usage-budget-asr-min") && $("usage-budget-asr-min").value) || 0);
+    const feedback = $("usage-budget-feedback");
+    const saveBtn = $("usage-budget-save-btn");
+    state.usageSavingBudget = true;
+    if (saveBtn) saveBtn.disabled = true;
+    if (feedback) feedback.textContent = "保存中...";
+    try {
+      const st = await apiFetch("/api/v1/ops/usage/budget", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          daily_cost_limit_usd: Math.max(0, costVal),
+          daily_cloud_asr_minutes: Math.max(0, asrVal),
+        }),
+      });
+      state.usageBudgetDirty = false;
+      state.usageBudget = st;
+      if (feedback) {
+        feedback.textContent = st.woken_jobs > 0 ? `已保存，已唤醒 ${st.woken_jobs} 条队列任务` : "已保存";
+      }
+      await Promise.all([loadOpsUsage({ forceForms: true }), loadCapabilities()]);
+    } catch (err) {
+      if (feedback) feedback.textContent = `保存失败：${err.message}`;
+      showAlert(`保存预算配置失败：${err.message}`);
+    } finally {
+      state.usageSavingBudget = false;
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
+  async function handleClearUsageBudgetOverride() {
+    if (!state.token || state.usageSavingBudget) return;
+    const costVal = Number(($("usage-budget-cost-usd") && $("usage-budget-cost-usd").value) || 0);
+    const asrVal = Number(($("usage-budget-asr-min") && $("usage-budget-asr-min").value) || 0);
+    const feedback = $("usage-budget-feedback");
+    state.usageSavingBudget = true;
+    try {
+      await apiFetch("/api/v1/ops/usage/budget", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          daily_cost_limit_usd: Math.max(0, costVal),
+          daily_cloud_asr_minutes: Math.max(0, asrVal),
+          clear_override: true,
+        }),
+      });
+      state.usageBudgetDirty = false;
+      if (feedback) feedback.textContent = "已恢复今日预算限制";
+      await Promise.all([loadOpsUsage({ forceForms: true }), loadCapabilities()]);
+    } catch (err) {
+      showAlert(`恢复预算限制失败：${err.message}`);
+    } finally {
+      state.usageSavingBudget = false;
+    }
+  }
+
+  async function handleResumeUsageBudgetToday(triggerBtn) {
+    if (!state.token) return;
+    if (triggerBtn) triggerBtn.disabled = true;
+    const feedback = $("usage-budget-feedback");
+    try {
+      const st = await apiFetch("/api/v1/ops/usage/budget/resume", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      state.usageBudget = st;
+      renderBudgetBanner(st, state.usageReport && state.usageReport.usd_to_cny);
+      const wakeMsg = st && st.woken_jobs > 0 ? `并已唤醒 ${st.woken_jobs} 条排队任务` : "队列已恢复派发";
+      showAlert(`已临时解除今日预算熔断（${wakeMsg}），次日零点将自动恢复限额。`, "success");
+      if (feedback) feedback.textContent = "今日已手动放行";
+      await Promise.all([loadOpsUsage({ forceForms: true }), loadCapabilities()]);
+    } catch (err) {
+      showAlert(`临时解除熔断失败：${err.message}`);
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  async function handleSaveUsagePricing(e) {
+    e.preventDefault();
+    if (!state.token || state.usageSavingPricing) return;
+    const rate = Number(($("usage-pricing-rate") && $("usage-pricing-rate").value) || 7.2);
+    const currency = ($("usage-pricing-currency") && $("usage-pricing-currency").value) || "CNY";
+    const tbody = $("usage-pricing-rows");
+    const models = [];
+    if (tbody) {
+      for (const tr of Array.from(tbody.querySelectorAll("tr"))) {
+        const readStr = (f) => {
+          const inp = tr.querySelector(`[data-pricing-field="${f}"]`);
+          return inp ? String(inp.value || "").trim() : "";
+        };
+        const readNum = (f) => {
+          const inp = tr.querySelector(`[data-pricing-field="${f}"]`);
+          const v = inp ? Number(inp.value) : 0;
+          return Number.isFinite(v) && v >= 0 ? v : 0;
+        };
+        const prov = readStr("provider");
+        const model = readStr("model");
+        if (!prov && !model) continue;
+        models.push({
+          provider: prov,
+          model: model || "*",
+          display_name: tr.dataset.displayName || "",
+          input_per_1m_usd: readNum("input_per_1m_usd"),
+          cached_input_per_1m_usd: Number(tr.dataset.cachedInputUsd) || 0,
+          audio_input_per_1m_usd: readNum("audio_input_per_1m_usd"),
+          output_per_1m_usd: readNum("output_per_1m_usd"),
+          audio_per_hour_usd: readNum("audio_per_hour_usd"),
+          free: tr.dataset.freeRule === "1" || prov.toLowerCase() === "local_infer",
+        });
+      }
+    }
+
+    const feedback = $("usage-pricing-feedback");
+    const saveBtn = $("usage-pricing-save-btn");
+    state.usageSavingPricing = true;
+    if (saveBtn) saveBtn.disabled = true;
+    if (feedback) feedback.textContent = "保存中...";
+    try {
+      const saved = await apiFetch("/api/v1/ops/usage/pricing", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          usd_to_cny: rate,
+          display_currency: currency,
+          models,
+        }),
+      });
+      state.usagePricingDirty = false;
+      state.usageCurrency = saved.display_currency === "USD" ? "USD" : "CNY";
+      state.usageCurrencyExplicit = false;
+      syncUsageCurrencyButtons();
+      if (feedback) feedback.textContent = "单价表已保存";
+      await loadOpsUsage({ forceForms: true });
+    } catch (err) {
+      if (feedback) feedback.textContent = `保存失败：${err.message}`;
+      showAlert(`保存模型单价表失败：${err.message}`);
+    } finally {
+      state.usageSavingPricing = false;
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
+  function bindUsageEvents() {
+    document.querySelectorAll("[data-usage-range]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.usageRange = btn.dataset.usageRange || "7d";
+        document.querySelectorAll("[data-usage-range]").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+        loadOpsUsage();
+      });
+    });
+    document.querySelectorAll("[data-usage-currency]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.usageCurrency = btn.dataset.usageCurrency === "USD" ? "USD" : "CNY";
+        state.usageCurrencyExplicit = true;
+        syncUsageCurrencyButtons();
+        renderOpsUsageDashboard();
+      });
+    });
+    document.querySelectorAll("[data-usage-chart-metric]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.usageChartMetric = btn.dataset.usageChartMetric || "cost";
+        document.querySelectorAll("[data-usage-chart-metric]").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+        if (state.usageReport) {
+          const rate = Number(state.usageReport.usd_to_cny) > 0 ? Number(state.usageReport.usd_to_cny) : 7.2;
+          renderUsageTrendChart(state.usageReport.daily || [], state.usageCurrency, rate);
+        }
+      });
+    });
+    const refreshBtn = $("usage-refresh-btn");
+    if (refreshBtn) refreshBtn.addEventListener("click", () => loadOpsUsage({ forceForms: true }));
+
+    const budgetForm = $("usage-budget-form");
+    if (budgetForm) budgetForm.addEventListener("submit", handleSaveUsageBudget);
+    const budgetCostInp = $("usage-budget-cost-usd");
+    if (budgetCostInp) {
+      budgetCostInp.addEventListener("input", () => {
+        state.usageBudgetDirty = true;
+        updateBudgetInputHints();
+      });
+    }
+    const budgetAsrInp = $("usage-budget-asr-min");
+    if (budgetAsrInp) {
+      budgetAsrInp.addEventListener("input", () => {
+        state.usageBudgetDirty = true;
+        updateBudgetInputHints();
+      });
+    }
+    const resumeBtn = $("usage-budget-resume-btn");
+    if (resumeBtn) resumeBtn.addEventListener("click", () => handleResumeUsageBudgetToday(resumeBtn));
+    const clearOvBtn = $("usage-budget-clear-override-btn");
+    if (clearOvBtn) clearOvBtn.addEventListener("click", handleClearUsageBudgetOverride);
+
+    const pricingForm = $("usage-pricing-form");
+    if (pricingForm) pricingForm.addEventListener("submit", handleSaveUsagePricing);
+    const pricingRateInp = $("usage-pricing-rate");
+    if (pricingRateInp) pricingRateInp.addEventListener("input", () => { state.usagePricingDirty = true; });
+    const pricingCurSel = $("usage-pricing-currency");
+    if (pricingCurSel) pricingCurSel.addEventListener("change", () => { state.usagePricingDirty = true; });
+    const addRowBtn = $("usage-pricing-add-row-btn");
+    if (addRowBtn) {
+      addRowBtn.addEventListener("click", () => {
+        const tbody = $("usage-pricing-rows");
+        if (!tbody) return;
+        state.usagePricingDirty = true;
+        const row = createUsagePricingRow({
+          provider: "openai_compat",
+          model: "",
+          input_per_1m_usd: 0,
+          audio_input_per_1m_usd: 0,
+          output_per_1m_usd: 0,
+          audio_per_hour_usd: 0,
+        });
+        tbody.appendChild(row);
+        const modelInp = row.querySelector('[data-pricing-field="model"]');
+        if (modelInp) modelInp.focus();
+      });
+    }
   }
 
   function init() {

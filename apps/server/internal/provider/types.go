@@ -2,12 +2,14 @@ package provider
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -50,14 +52,183 @@ type ASRSegment struct {
 	Words      []ASRWord `json:"words,omitempty"`
 }
 
+type UsageMetadata struct {
+	Provider         string `json:"provider,omitempty"`
+	Model            string `json:"model,omitempty"`
+	AudioDurationMs  int64  `json:"audio_duration_ms,omitzero"`
+	InputTokens      int64  `json:"input_tokens,omitzero"`
+	AudioInputTokens int64  `json:"audio_input_tokens,omitzero"`
+	OutputTokens     int64  `json:"output_tokens,omitzero"`
+	ReasoningTokens  int64  `json:"reasoning_tokens,omitzero"`
+	CachedTokens     int64  `json:"cached_tokens,omitzero"`
+	LatencyMs        int64  `json:"latency_ms,omitzero"`
+}
+
+type ProviderIdentity interface {
+	ProviderName() string
+	ModelName() string
+}
+
+type ASRResult struct {
+	Segments []ASRSegment
+	Usage    UsageMetadata
+}
+
 type ASRProvider interface {
 	Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegment, error)
+}
+
+type ASRProviderWithUsage interface {
+	TranscribeWithUsage(ctx context.Context, req ASRRequest) (ASRResult, error)
+}
+
+// TranscribeWithUsage invokes TranscribeWithUsage when supported by p, or falls
+// back to Transcribe while still measuring wall-clock latency for legacy mocks.
+func TranscribeWithUsage(ctx context.Context, p ASRProvider, req ASRRequest) (ASRResult, error) {
+	if p == nil {
+		return ASRResult{}, errors.New("ASR provider is nil")
+	}
+	if withUsage, ok := p.(ASRProviderWithUsage); ok {
+		return withUsage.TranscribeWithUsage(ctx, req)
+	}
+	start := time.Now()
+	segs, err := p.Transcribe(ctx, req)
+	usage := UsageMetadata{LatencyMs: time.Since(start).Milliseconds()}
+	if id, ok := p.(ProviderIdentity); ok {
+		usage.Provider = id.ProviderName()
+		usage.Model = id.ModelName()
+	}
+	if err != nil {
+		return ASRResult{Usage: usage}, err
+	}
+	return ASRResult{Segments: segs, Usage: usage}, nil
+}
+
+// ClassifyUsageError maps a provider error to a normalized usage ledger status
+// ("ok" | "error" | "rate_limited" | "timeout") and compact error_code.
+func ClassifyUsageError(err error) (status, errorCode string) {
+	if err == nil {
+		return "ok", ""
+	}
+	if apiErr, ok := errors.AsType[*APIError](err); ok {
+		code := fmt.Sprintf("http_%d", apiErr.StatusCode)
+		switch apiErr.StatusCode {
+		case http.StatusTooManyRequests:
+			return "rate_limited", code
+		case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+			return "timeout", code
+		default:
+			return "error", code
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout", "deadline_exceeded"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout", "network_timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "error", "canceled"
+	}
+	return "error", "provider_error"
+}
+
+type openAIUsageRaw struct {
+	Type                string  `json:"type"`
+	Seconds             float64 `json:"seconds"`
+	PromptTokens        int64   `json:"prompt_tokens"`
+	InputTokens         int64   `json:"input_tokens"`
+	CompletionTokens    int64   `json:"completion_tokens"`
+	OutputTokens        int64   `json:"output_tokens"`
+	TotalTokens         int64   `json:"total_tokens"`
+	PromptTokensDetails *struct {
+		CachedTokens int64 `json:"cached_tokens"`
+		AudioTokens  int64 `json:"audio_tokens"`
+		TextTokens   int64 `json:"text_tokens"`
+	} `json:"prompt_tokens_details"`
+	InputTokenDetails *struct {
+		CachedTokens int64 `json:"cached_tokens"`
+		AudioTokens  int64 `json:"audio_tokens"`
+		TextTokens   int64 `json:"text_tokens"`
+	} `json:"input_token_details"`
+	InputTokensDetails *struct {
+		CachedTokens int64 `json:"cached_tokens"`
+		AudioTokens  int64 `json:"audio_tokens"`
+		TextTokens   int64 `json:"text_tokens"`
+	} `json:"input_tokens_details"`
+	CompletionTokensDetails *struct {
+		ReasoningTokens int64 `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
+	OutputTokensDetails *struct {
+		ReasoningTokens int64 `json:"reasoning_tokens"`
+	} `json:"output_tokens_details"`
+}
+
+func extractOpenAIUsage(raw *openAIUsageRaw) UsageMetadata {
+	if raw == nil {
+		return UsageMetadata{}
+	}
+	prompt := max(int64(0), cmp.Or(raw.PromptTokens, raw.InputTokens))
+	completion := max(int64(0), cmp.Or(raw.CompletionTokens, raw.OutputTokens))
+
+	var audioIn, cached, explicitText, reasoning int64
+	if d := raw.PromptTokensDetails; d != nil {
+		audioIn = max(audioIn, d.AudioTokens)
+		cached = max(cached, d.CachedTokens)
+		explicitText = max(explicitText, d.TextTokens)
+	}
+	if d := raw.InputTokenDetails; d != nil {
+		audioIn = max(audioIn, d.AudioTokens)
+		cached = max(cached, d.CachedTokens)
+		explicitText = max(explicitText, d.TextTokens)
+	}
+	if d := raw.InputTokensDetails; d != nil {
+		audioIn = max(audioIn, d.AudioTokens)
+		cached = max(cached, d.CachedTokens)
+		explicitText = max(explicitText, d.TextTokens)
+	}
+	if d := raw.CompletionTokensDetails; d != nil {
+		reasoning = max(reasoning, d.ReasoningTokens)
+	}
+	if d := raw.OutputTokensDetails; d != nil {
+		reasoning = max(reasoning, d.ReasoningTokens)
+	}
+
+	textIn := explicitText
+	if textIn == 0 {
+		if prompt > 0 {
+			textIn = max(int64(0), prompt-audioIn)
+		} else if completion == 0 && raw.TotalTokens > 0 {
+			textIn = max(int64(0), raw.TotalTokens-audioIn)
+		}
+	}
+
+	output := completion
+	if reasoning > 0 && completion >= reasoning {
+		output = completion - reasoning
+	}
+
+	var audioDurMs int64
+	if raw.Seconds > 0 {
+		audioDurMs = secondsToMs(raw.Seconds)
+	}
+
+	return UsageMetadata{
+		AudioDurationMs:  audioDurMs,
+		InputTokens:      textIn,
+		AudioInputTokens: audioIn,
+		OutputTokens:     output,
+		ReasoningTokens:  reasoning,
+		CachedTokens:     cached,
+	}
 }
 
 type EmbeddingResult struct {
 	Model   string
 	Dim     int
 	Vectors [][]float32
+	Usage   UsageMetadata
 }
 
 type EmbeddingProvider interface {
@@ -96,6 +267,7 @@ type SummarizeResult struct {
 	KeyConclusions  []string      `json:"key_conclusions"`
 	Tags            []string      `json:"tags"`
 	SpeakerHints    []SpeakerHint `json:"speaker_hints"`
+	Usage           UsageMetadata `json:"-"`
 }
 
 type LLMProvider interface {
@@ -136,6 +308,7 @@ type CorrectionEdit struct {
 
 type CorrectTranscriptResult struct {
 	Edits []CorrectionEdit `json:"edits"`
+	Usage UsageMetadata    `json:"-"`
 }
 
 type TranscriptCorrector interface {
