@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"io"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -359,7 +362,12 @@ func TestPipelineSettingsConnectivityDiagnostics(t *testing.T) {
 	}))
 	t.Cleanup(seedSrv.Close)
 
-	// Fake OpenAI-compatible multimodal LLM server.
+	// Fake OpenAI-compatible multimodal LLM server verifying Ogg Opus input_audio payloads.
+	var (
+		probeAudioMu     sync.Mutex
+		lastProbeFormat  string
+		lastProbeDecoded []byte
+	)
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		if r.Header.Get("Authorization") != "Bearer good-llm-key-5678" {
@@ -367,6 +375,40 @@ func TestPipelineSettingsConnectivityDiagnostics(t *testing.T) {
 			return
 		}
 		hasAudio := bytes.Contains(body, []byte(`"input_audio"`))
+		if hasAudio {
+			var reqPayload struct {
+				Messages []struct {
+					Content jsontext.Value `json:"content"`
+				} `json:"messages"`
+			}
+			if err := json.Unmarshal(body, &reqPayload); err == nil {
+				for _, m := range reqPayload.Messages {
+					var parts []struct {
+						Type       string `json:"type"`
+						InputAudio *struct {
+							Data   string `json:"data"`
+							Format string `json:"format"`
+						} `json:"input_audio"`
+					}
+					if err := json.Unmarshal(m.Content, &parts); err != nil {
+						continue
+					}
+					for _, part := range parts {
+						if part.Type == "input_audio" && part.InputAudio != nil {
+							decoded, decErr := base64.StdEncoding.DecodeString(part.InputAudio.Data)
+							probeAudioMu.Lock()
+							lastProbeFormat = part.InputAudio.Format
+							if decErr == nil {
+								lastProbeDecoded = decoded
+							} else {
+								lastProbeDecoded = nil
+							}
+							probeAudioMu.Unlock()
+						}
+					}
+				}
+			}
+		}
 		if bytes.Contains(body, []byte(`"text-only-model"`)) && hasAudio {
 			http.Error(w, `{"error":{"message":"model does not support input_audio"}}`, http.StatusBadRequest)
 			return
@@ -453,6 +495,16 @@ func TestPipelineSettingsConnectivityDiagnostics(t *testing.T) {
 	corrOK := postTest(`{"target":"correction"}`)
 	if !corrOK.OK || !strings.Contains(corrOK.Message, "input_audio") {
 		t.Fatalf("multimodal correction test = %+v", corrOK)
+	}
+	probeAudioMu.Lock()
+	gotProbeFmt := lastProbeFormat
+	gotProbeBytes := bytes.Clone(lastProbeDecoded)
+	probeAudioMu.Unlock()
+	if gotProbeFmt != "ogg" {
+		t.Fatalf("audio-grounded probe format = %q, want %q", gotProbeFmt, "ogg")
+	}
+	if !bytes.HasPrefix(gotProbeBytes, []byte("OggS")) {
+		t.Fatalf("audio-grounded probe payload missing OggS header: len=%d prefix=%x", len(gotProbeBytes), gotProbeBytes[:min(4, len(gotProbeBytes))])
 	}
 
 	// 6. Text-only model override with audio_grounded=true should diagnose unsupported input_audio.
@@ -935,5 +987,104 @@ func TestPipelineSettingsUntouchedDefaultsNotMarkedDBAndAlignerPropagated(t *tes
 		healed.LLM.ReasoningEffortSource != "default" || healed.Correction.EnabledSource != "default" ||
 		healed.Correction.AudioGroundedSource != "default" || healed.Correction.AudioModeSource != "default" {
 		t.Fatalf("expected polluted empty/default DB entries to resolve as default, got llm=%+v corr=%+v", healed.LLM, healed.Correction)
+	}
+}
+
+func TestPipelineSettingsExplicitDisabledSurvivesUnrelatedSave(t *testing.T) {
+	t.Parallel()
+
+	liSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","device":"metal","asr_backend":"crispasr/vibevoice/vibevoice-asr-q4_k.gguf"}`))
+	}))
+	t.Cleanup(liSrv.Close)
+
+	baseCfg, err := config.LoadLookup(nil, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("LoadLookup: %v", err)
+	}
+	if !baseCfg.ShouldAutoDiscoverLocalInfer() {
+		t.Fatal("expected clean base config to allow local-infer auto-discovery")
+	}
+
+	mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
+		URL:          liSrv.URL,
+		Configured:   false,
+		ProbeTimeout: time.Second,
+	})
+	if st := mon.ProbeOnce(t.Context()); !st.Active || !st.Online {
+		t.Fatalf("expected auto-discovered local-infer active+online, got %+v", st)
+	}
+
+	var lastApplied config.Config
+	ts, store, mgr, token := setupPipelineSettingsHTTPTest(t, baseCfg, func(nextCfg config.Config) (func(), error) {
+		return func() {
+			lastApplied = nextCfg
+			if nextCfg.EffectiveASRProvider() == "disabled" {
+				mon.Reconfigure("", false)
+			} else if nextCfg.ShouldAutoDiscoverLocalInfer() {
+				mon.Reconfigure(liSrv.URL, false)
+			}
+		}, nil
+	})
+	mgr.SetLocalInferMonitor(mon)
+
+	client := &http.Client{Transport: bearerRoundTripper{token: token}}
+	put := func(body string) PipelineSettingsResponse {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/v1/settings/pipeline", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("PUT settings: %v", err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT status=%d body=%s", resp.StatusCode, raw)
+		}
+		var view PipelineSettingsResponse
+		if err := json.Unmarshal(raw, &view); err != nil {
+			t.Fatalf("unmarshal view: %v", err)
+		}
+		return view
+	}
+
+	// 1. User explicitly chooses "disabled" to pause auto-discovered local-infer.
+	v1 := put(`{"asr_mode":"disabled"}`)
+	if v1.ASRMode != "disabled" || v1.ASRModeSource != "db" {
+		t.Fatalf("step 1 view = %+v, want disabled/db", v1)
+	}
+	if lastApplied.EffectiveASRProvider() != "disabled" || lastApplied.ShouldAutoDiscoverLocalInfer() {
+		t.Fatalf("step 1 applied config = provider:%q autoDiscover:%v", lastApplied.EffectiveASRProvider(), lastApplied.ShouldAutoDiscoverLocalInfer())
+	}
+	if mon.IsActive() {
+		t.Fatal("expected monitor to be paused after explicit disabled")
+	}
+
+	// 2. Subsequent save of an unrelated field (resubmitting db-sourced asr_mode: disabled as the UI does)
+	// MUST preserve explicit disabled and NEVER re-enable auto-discovery.
+	v2 := put(`{"asr_mode":"disabled","llm":{"reasoning_effort":"low"}}`)
+	if v2.ASRMode != "disabled" || v2.ASRModeSource != "db" {
+		t.Fatalf("step 2 view = %+v, want disabled/db", v2)
+	}
+	if lastApplied.EffectiveASRProvider() != "disabled" || lastApplied.ShouldAutoDiscoverLocalInfer() {
+		t.Fatalf("step 2 unexpectedly dropped explicit disabled: provider=%q autoDiscover=%v", lastApplied.EffectiveASRProvider(), lastApplied.ShouldAutoDiscoverLocalInfer())
+	}
+
+	// 3. Cold reload from SQLite also preserves explicit disabled.
+	mgr2, err := NewPipelineSettingsManager(PipelineSettingsManagerConfig{
+		Store:      store,
+		BaseConfig: baseCfg,
+	})
+	if err != nil {
+		t.Fatalf("NewPipelineSettingsManager reload: %v", err)
+	}
+	reloaded, err := mgr2.LoadInitial(t.Context())
+	if err != nil {
+		t.Fatalf("LoadInitial reload: %v", err)
+	}
+	if reloaded.EffectiveASRProvider() != "disabled" || reloaded.ShouldAutoDiscoverLocalInfer() {
+		t.Fatalf("reloaded config dropped explicit disabled: provider=%q autoDiscover=%v", reloaded.EffectiveASRProvider(), reloaded.ShouldAutoDiscoverLocalInfer())
 	}
 }

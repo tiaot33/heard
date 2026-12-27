@@ -248,7 +248,7 @@ cargo build --manifest-path apps/local-infer/Cargo.toml --release
 
 ### 分支 3.3：档位 3 · 顶配音频精校（叠加在档位 1 或 2 之上）
 
-档位 3 是**叠加层**，要求先有基础转写方案（档位 1 或 2）以及支持 OpenAI 兼容 `input_audio` 的多模态模型（例如 `gemini-2.5-flash`、`gpt-4o-audio-preview` 等）。
+档位 3 是**叠加层**，要求先有基础转写方案（档位 1 或 2）以及支持 OpenAI 兼容 `input_audio`（Ogg Opus）的多模态模型（例如通过 Gemini / OpenRouter 使用 `gemini-2.5-flash`、`gemini-2.5-pro` 等）。
 
 - **自动全量（`auto`）**：所有新入库会话自动附带 4 分钟 16 kHz 单声道 Ogg Opus 音频窗进行稀疏精校；
 - **仅手动按需（`manual`）**：日常自动流水线保持纯文本校对，仅当你在会话详情页点击 **「音频精校」** 按钮（复用 `POST /api/v1/sessions/:id/rerun`，`{"stage":"correct"}`）时才附带原声窗精校，大幅节省音频 Token 费用。
@@ -380,6 +380,6 @@ echo "UPLOAD_RESP: ${UPLOAD_RESP}"
 | `local-infer` 提示 `connection refused` 或离线 | 推理服务未启动、监听地址不对或防火墙拦截 | 先在推理机执行 `curl -fsS http://127.0.0.1:8090/healthz`；跨机部署确认 Tailscale 在线且 `listen_addr` 绑定了 `100.x.y.z:8090` |
 | `heard-local-infer` 启动直接退出码 `2` | 未知 YAML 键，或非回环监听地址未配 `auth.api_key` | 查看 stderr 具体字段名；绑定 `0.0.0.0` / Tailscale IP 时必须设置 `auth.api_key` |
 | `local-infer` 下载 GGUF / CrispASR 超时 | HuggingFace 或 GitHub 直连慢 | 设置 `HF_ENDPOINT=https://hf-mirror.com`；离线环境将 `models.auto_download: false` 并手动预置 `crispasr` 与 GGUF 权重 |
-| 档位 3 测试提示**不支持 `input_audio`** | 所填模型为纯文本模型（如 `deepseek-chat`、`gpt-4o-mini`） | 展开档位 3「单独覆盖精校模型」，改填支持音频输入的多模态模型（如 `gemini-2.5-flash` / `gpt-4o-audio-preview`） |
+| 档位 3 测试提示**不支持 `input_audio`** | 所填模型为纯文本模型（如 `deepseek-chat`、`gpt-4o-mini`）或不支持 Ogg Opus | 展开档位 3「单独覆盖精校模型」，改填支持 Ogg Opus 音频输入的多模态模型（如通过 Gemini / OpenRouter 使用 `gemini-2.5-flash` / `gemini-2.5-pro`） |
 | Web 端某些字段显示 **「环境变量锁定」** 且置灰 | 启动时通过 `HEARD_*` 环境变量或 `--flag` 强锁定 | 如需改由 Web 管理台动态切换，从 `docker-compose.yml` / 启动脚本中移除对应 `HEARD_*` 变量后重启一次即可解锁 |
 | `apps/server` 提示 `auth_token` 权限错误 | `auth_token` 文件权限过宽或为符号链接 | 确保 `<data-dir>/auth_token` 为普通文件且执行 `chmod 600 <data-dir>/auth_token` |
