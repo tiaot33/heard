@@ -53,17 +53,10 @@ type LocalInferRuntime struct {
 }
 
 type LocalInferPipeline struct {
-	VADThreshold      float64 `json:"vad_threshold"`
-	VADMinSpeechMs    int     `json:"vad_min_speech_ms"`
-	VADMinSilenceMs   int     `json:"vad_min_silence_ms"`
-	VADSpeechPadMs    int     `json:"vad_speech_pad_ms"`
-	MaxChunkSec       float64 `json:"max_chunk_sec"`
-	MergeGapSec       float64 `json:"merge_gap_sec"`
-	OverlapSec        float64 `json:"overlap_sec"`
-	TurnMinOverlapSec float64 `json:"turn_min_overlap_sec"`
-	TurnMinSliceSec   float64 `json:"turn_min_slice_sec"`
-	MergePauseSec     float64 `json:"merge_pause_sec"`
-	MaxMergedSec      float64 `json:"max_merged_sec"`
+	VADThreshold    float64 `json:"vad_threshold"`
+	VADMinSpeechMs  int     `json:"vad_min_speech_ms"`
+	VADMinSilenceMs int     `json:"vad_min_silence_ms"`
+	VADSpeechPadMs  int     `json:"vad_speech_pad_ms"`
 }
 
 func cloneLocalInferRuntime(in *LocalInferRuntime) *LocalInferRuntime {
@@ -89,6 +82,7 @@ type LocalInferHealth struct {
 	VADBackend        string              `json:"vad_backend,omitempty"`
 	ASRBackend        string              `json:"asr_backend,omitempty"`
 	DiarizerBackend   string              `json:"diarizer_backend,omitempty"`
+	AlignerBackend    string              `json:"aligner_backend,omitempty"`
 	ModelsLoaded      bool                `json:"models_loaded"`
 	ActiveJobs        int                 `json:"active_jobs"`
 	QueuedJobs        int                 `json:"queued_jobs"`
@@ -109,6 +103,7 @@ type LocalInferStatus struct {
 	VADBackend        string
 	ASRBackend        string
 	DiarizerBackend   string
+	AlignerBackend    string
 	ModelsLoaded      bool
 	ActiveJobs        int
 	QueuedJobs        int
@@ -174,6 +169,7 @@ func ProbeLocalInferHealthDetail(ctx context.Context, rootURL string, client *ht
 	health.VADBackend = strings.TrimSpace(health.VADBackend)
 	health.ASRBackend = strings.TrimSpace(health.ASRBackend)
 	health.DiarizerBackend = strings.TrimSpace(health.DiarizerBackend)
+	health.AlignerBackend = strings.TrimSpace(health.AlignerBackend)
 	health.VoiceprintModelID = strings.TrimSpace(health.VoiceprintModelID)
 	if health.Runtime != nil {
 		health.Runtime.Backend = strings.TrimSpace(health.Runtime.Backend)
@@ -210,6 +206,7 @@ type LocalInferMonitor struct {
 	vadBackend        string
 	asrBackend        string
 	diarizerBackend   string
+	alignerBackend    string
 	modelsLoaded      bool
 	activeJobs        int
 	queuedJobs        int
@@ -302,6 +299,7 @@ func (m *LocalInferMonitor) Reconfigure(rawURL string, configured bool) {
 	m.vadBackend = ""
 	m.asrBackend = ""
 	m.diarizerBackend = ""
+	m.alignerBackend = ""
 	m.modelsLoaded = false
 	m.activeJobs = 0
 	m.queuedJobs = 0
@@ -440,6 +438,7 @@ func (m *LocalInferMonitor) ProbeOnce(ctx context.Context) LocalInferStatus {
 			m.vadBackend = health.VADBackend
 			m.asrBackend = health.ASRBackend
 			m.diarizerBackend = health.DiarizerBackend
+			m.alignerBackend = health.AlignerBackend
 			m.modelsLoaded = health.ModelsLoaded
 			m.activeJobs = health.ActiveJobs
 			m.queuedJobs = health.QueuedJobs
@@ -538,6 +537,7 @@ func (m *LocalInferMonitor) statusLocked() LocalInferStatus {
 		VADBackend:        m.vadBackend,
 		ASRBackend:        m.asrBackend,
 		DiarizerBackend:   m.diarizerBackend,
+		AlignerBackend:    m.alignerBackend,
 		ModelsLoaded:      m.modelsLoaded,
 		ActiveJobs:        m.activeJobs,
 		QueuedJobs:        m.queuedJobs,

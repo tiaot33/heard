@@ -368,69 +368,13 @@ func buildServiceVoiceprintConfig(cfg config.Config, vpResolved resolvedVoicepri
 	return svcCfg
 }
 
-func toLocalInferNodeStatus(monitor *provider.LocalInferMonitor) *httpapi.LocalInferNodeStatus {
-	if monitor == nil {
-		return nil
-	}
-	li := monitor.Status()
-	var checkedAt string
-	if !li.LastCheckedAt.IsZero() {
-		checkedAt = li.LastCheckedAt.UTC().Format(time.RFC3339)
-	}
-	var rt *httpapi.LocalInferRuntimeStatus
-	if li.Runtime != nil {
-		rt = &httpapi.LocalInferRuntimeStatus{
-			Backend:          li.Runtime.Backend,
-			Threads:          li.Runtime.Threads,
-			Preload:          li.Runtime.Preload,
-			IdleUnloadSec:    li.Runtime.IdleUnloadSec,
-			MaxUploadBytes:   li.Runtime.MaxUploadBytes,
-			UploadTimeoutSec: li.Runtime.UploadTimeoutSec,
-			AutoDownload:     li.Runtime.AutoDownload,
-		}
-	}
-	var pl *httpapi.LocalInferPipelineStatus
-	if li.Pipeline != nil {
-		pl = &httpapi.LocalInferPipelineStatus{
-			VADThreshold:      li.Pipeline.VADThreshold,
-			VADMinSpeechMs:    li.Pipeline.VADMinSpeechMs,
-			VADMinSilenceMs:   li.Pipeline.VADMinSilenceMs,
-			VADSpeechPadMs:    li.Pipeline.VADSpeechPadMs,
-			MaxChunkSec:       li.Pipeline.MaxChunkSec,
-			MergeGapSec:       li.Pipeline.MergeGapSec,
-			OverlapSec:        li.Pipeline.OverlapSec,
-			TurnMinOverlapSec: li.Pipeline.TurnMinOverlapSec,
-			TurnMinSliceSec:   li.Pipeline.TurnMinSliceSec,
-			MergePauseSec:     li.Pipeline.MergePauseSec,
-			MaxMergedSec:      li.Pipeline.MaxMergedSec,
-		}
-	}
-	return &httpapi.LocalInferNodeStatus{
-		Configured:        li.Configured,
-		Discovered:        li.Discovered,
-		Active:            li.Active,
-		Online:            li.Online,
-		URL:               li.URL,
-		Device:            li.Device,
-		VADBackend:        li.VADBackend,
-		ASRBackend:        li.ASRBackend,
-		DiarizerBackend:   li.DiarizerBackend,
-		ModelsLoaded:      li.ModelsLoaded,
-		ActiveJobs:        li.ActiveJobs,
-		QueuedJobs:        li.QueuedJobs,
-		MaxQueueSize:      li.MaxQueueSize,
-		QueueDepth:        li.QueueDepth,
-		VoiceprintModelID: li.VoiceprintModelID,
-		VoiceprintDim:     li.VoiceprintDim,
-		Runtime:           rt,
-		Pipeline:          pl,
-		LastCheckedAt:     checkedAt,
-		LastError:         li.LastError,
-	}
-}
-
 func buildCapabilitiesSnapshot(cfg config.Config, monitor *provider.LocalInferMonitor, vpResolved resolvedVoiceprint) httpapi.Capabilities {
-	li := monitor.Status()
+	var li provider.LocalInferStatus
+	var nodeStatus *httpapi.LocalInferNodeStatus
+	if monitor != nil {
+		li = monitor.Status()
+		nodeStatus = httpapi.LocalInferNodeStatusFromStatus(li)
+	}
 	effASR := cfg.EffectiveASRProvider()
 	if effASR == "" && li.Active {
 		effASR = "local_infer"
@@ -444,7 +388,7 @@ func buildCapabilitiesSnapshot(cfg config.Config, monitor *provider.LocalInferMo
 		ASRBackend:              effASR,
 		LocalInferActive:        li.Active,
 		LocalInferOnline:        li.Online,
-		LocalInfer:              toLocalInferNodeStatus(monitor),
+		LocalInfer:              nodeStatus,
 		LLMConfigured:           cfg.LLMEnabled(),
 		CorrectionEnabled:       cfg.CorrectionActive(),
 		CorrectionAudioGrounded: cfg.CorrectionActive() && cfg.CorrectionAudioGrounded,

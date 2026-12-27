@@ -4183,7 +4183,7 @@
       } else if (state.settingsAudioMode === "manual") {
         modeHint.textContent = "仅手动按需：日常自动流水线保持纯文本校对，在会话详情页点击「音频精校」按钮时才附带原声窗精校。";
       } else {
-        modeHint.textContent = "自动全量：所有新入库会话自动附带 4 分钟 16kHz MP3 音频窗进行多模态稀疏校准。";
+        modeHint.textContent = "自动全量：所有新入库会话自动附带 4 分钟 16kHz Ogg Opus 音频窗进行多模态稀疏校准。";
       }
     }
 
@@ -4204,14 +4204,20 @@
     box.replaceChildren();
     if (!node || (!node.online && !node.url && !node.last_error)) {
       box.appendChild(el("span", "badge badge-muted", "待检测"));
-      box.appendChild(el("span", "muted", "默认后端：VibeVoice-ASR + ForcedAligner（点击「测试连接」探测节点）"));
+      box.appendChild(el("span", "muted", "点击「测试连接」探测本机或远端节点状态与后端配置"));
       return;
     }
     box.appendChild(el("span", node.online ? "badge badge-ok" : "badge badge-err", node.online ? "节点在线" : "节点离线"));
-    const backendLabel = node.asr_backend || "VibeVoice-ASR + ForcedAligner";
     if (node.online) {
+      const backendLabel = (node.asr_backend || "").trim() || "CrispASR";
       const deviceText = node.device ? `设备：${node.device} · ` : "";
       box.appendChild(el("span", "", `${deviceText}后端：${backendLabel}`));
+      const alignerLabel = (node.aligner_backend || "").trim();
+      if (alignerLabel) {
+        box.appendChild(el("span", "badge badge-ok", `词级对齐：${alignerLabel}`));
+      } else {
+        box.appendChild(el("span", "badge badge-muted", "词级对齐：未启用"));
+      }
       if (node.voiceprint_model_id) {
         box.appendChild(el("span", "badge badge-vp", `声纹：${node.voiceprint_model_id}`));
       }
@@ -4269,7 +4275,10 @@
         legacyNote.classList.add("hidden");
       }
     }
-    renderSourceBadge("src-asr-mode", data.asr_mode_source);
+    renderSourceBadge("src-asr-mode-seed", mode === "seed_asr" ? data.asr_mode_source : "");
+    renderSourceBadge("src-asr-mode-local", mode === "local_infer" ? data.asr_mode_source : "");
+    renderSourceBadge("src-asr-mode-disabled", (mode === "disabled" || mode === "") ? data.asr_mode_source : "");
+    renderSourceBadge("src-asr-mode-legacy", isLegacyASR ? data.asr_mode_source : "");
 
     // Tier 1: Seed-ASR 2.0
     const seed = data.seed_asr || {};
@@ -4436,11 +4445,13 @@
   function buildPipelineSettingsPayload({ forTest = false } = {}) {
     const ps = state.pipelineSettings || {};
     const isLocked = (src) => !forTest && src === "env_locked";
+    const shouldSend = (src, curVal, initVal) => forTest || (src && src !== "default") || curVal !== initVal;
 
     const payload = {};
     const selectedMode = getSelectedASRModeFromForm();
-    if (!forTest && !isLocked(ps.asr_mode_source)) {
-      if (selectedMode) {
+    const initMode = ps.asr_mode || "disabled";
+    if (!forTest && !isLocked(ps.asr_mode_source) && selectedMode) {
+      if ((ps.asr_mode_source && ps.asr_mode_source !== "default") || selectedMode !== initMode) {
         payload.asr_mode = selectedMode;
       }
     }
@@ -4450,10 +4461,18 @@
     const seedKey = ($("cfg-seed-api-key") && $("cfg-seed-api-key").value.trim()) || "";
     if (seedKey && !isLocked(seed.api_key_source)) seedOut.api_key = seedKey;
     if (!isLocked(seed.resource_id_source) && $("cfg-seed-resource-id")) {
-      seedOut.resource_id = $("cfg-seed-resource-id").value.trim();
+      const val = $("cfg-seed-resource-id").value.trim();
+      const initVal = (seed.resource_id || "volc.seedasr.auc").trim();
+      if (shouldSend(seed.resource_id_source, val, initVal)) {
+        seedOut.resource_id = val;
+      }
     }
     if (!isLocked(seed.base_url_source) && $("cfg-seed-base-url")) {
-      seedOut.base_url = $("cfg-seed-base-url").value.trim();
+      const val = $("cfg-seed-base-url").value.trim();
+      const initVal = (seed.base_url || "").trim();
+      if (shouldSend(seed.base_url_source, val, initVal)) {
+        seedOut.base_url = val;
+      }
     }
     if (Object.keys(seedOut).length > 0) payload.seed_asr = seedOut;
 
@@ -4462,7 +4481,7 @@
     if (!isLocked(li.url_source) && $("cfg-local-url")) {
       const liVal = $("cfg-local-url").value.trim();
       const liInitial = (li.url || "").trim();
-      const includeLocalURL = forTest || selectedMode === "local_infer" || li.url_source !== "default" || liVal !== liInitial;
+      const includeLocalURL = forTest || selectedMode === "local_infer" || (li.url_source && li.url_source !== "default") || liVal !== liInitial;
       if (includeLocalURL) {
         liOut.url = liVal;
       }
@@ -4474,39 +4493,67 @@
     const llm = ps.llm || {};
     const llmOut = {};
     if (!isLocked(llm.base_url_source) && $("cfg-llm-base-url")) {
-      llmOut.base_url = $("cfg-llm-base-url").value.trim();
+      const val = $("cfg-llm-base-url").value.trim();
+      if (shouldSend(llm.base_url_source, val, (llm.base_url || "").trim())) {
+        llmOut.base_url = val;
+      }
     }
     const llmKey = ($("cfg-llm-api-key") && $("cfg-llm-api-key").value.trim()) || "";
     if (llmKey && !isLocked(llm.api_key_source)) llmOut.api_key = llmKey;
     if (!isLocked(llm.model_source) && $("cfg-llm-model")) {
-      llmOut.model = $("cfg-llm-model").value.trim();
+      const val = $("cfg-llm-model").value.trim();
+      if (shouldSend(llm.model_source, val, (llm.model || "").trim())) {
+        llmOut.model = val;
+      }
     }
     if (!isLocked(llm.reasoning_effort_source) && $("cfg-llm-reasoning-effort")) {
-      llmOut.reasoning_effort = $("cfg-llm-reasoning-effort").value.trim();
+      const val = $("cfg-llm-reasoning-effort").value.trim();
+      if (shouldSend(llm.reasoning_effort_source, val, (llm.reasoning_effort || "").trim())) {
+        llmOut.reasoning_effort = val;
+      }
     }
     if (Object.keys(llmOut).length > 0) payload.llm = llmOut;
 
     const corr = ps.correction || {};
     const corrOut = {};
     if (!isLocked(corr.enabled_source) && $("cfg-corr-enabled")) {
-      corrOut.enabled = Boolean($("cfg-corr-enabled").checked);
+      const val = Boolean($("cfg-corr-enabled").checked);
+      if (shouldSend(corr.enabled_source, val, Boolean(corr.enabled))) {
+        corrOut.enabled = val;
+      }
     }
     if (!isLocked(corr.audio_grounded_source) && $("cfg-corr-audio-grounded")) {
-      corrOut.audio_grounded = Boolean($("cfg-corr-audio-grounded").checked);
+      const val = Boolean($("cfg-corr-audio-grounded").checked);
+      if (shouldSend(corr.audio_grounded_source, val, Boolean(corr.audio_grounded))) {
+        corrOut.audio_grounded = val;
+      }
     }
     if (!isLocked(corr.audio_mode_source)) {
-      corrOut.audio_mode = state.settingsAudioMode === "manual" ? "manual" : "auto";
+      const val = state.settingsAudioMode === "manual" ? "manual" : "auto";
+      const initVal = corr.audio_mode === "manual" ? "manual" : "auto";
+      if (shouldSend(corr.audio_mode_source, val, initVal)) {
+        corrOut.audio_mode = val;
+      }
     }
     if (!isLocked(corr.base_url_source) && $("cfg-corr-base-url")) {
-      corrOut.base_url = $("cfg-corr-base-url").value.trim();
+      const val = $("cfg-corr-base-url").value.trim();
+      if (shouldSend(corr.base_url_source, val, (corr.base_url || "").trim())) {
+        corrOut.base_url = val;
+      }
     }
     const corrKey = ($("cfg-corr-api-key") && $("cfg-corr-api-key").value.trim()) || "";
     if (corrKey && !isLocked(corr.api_key_source)) corrOut.api_key = corrKey;
     if (!isLocked(corr.model_source) && $("cfg-corr-model")) {
-      corrOut.model = $("cfg-corr-model").value.trim();
+      const val = $("cfg-corr-model").value.trim();
+      if (shouldSend(corr.model_source, val, (corr.model || "").trim())) {
+        corrOut.model = val;
+      }
     }
     if (!isLocked(corr.reasoning_effort_source) && $("cfg-corr-reasoning-effort")) {
-      corrOut.reasoning_effort = $("cfg-corr-reasoning-effort").value.trim();
+      const val = $("cfg-corr-reasoning-effort").value.trim();
+      if (shouldSend(corr.reasoning_effort_source, val, (corr.reasoning_effort || "").trim())) {
+        corrOut.reasoning_effort = val;
+      }
     }
     if (Object.keys(corrOut).length > 0) payload.correction = corrOut;
 
@@ -4587,6 +4634,7 @@
           online: true,
           device: res.details.device,
           asr_backend: res.details.asr_backend,
+          aligner_backend: res.details.aligner_backend || "",
           voiceprint_model_id: res.details.voiceprint_model_id,
         });
       }
@@ -4650,6 +4698,13 @@
     badges.appendChild(el("span", li.online ? "badge badge-ok" : "badge badge-err", li.online ? "在线" : "离线（等待自动唤醒）"));
     badges.appendChild(el("span", "badge badge-muted", li.configured ? "显式配置" : "本机自动发现"));
     badges.appendChild(el("span", li.models_loaded ? "badge badge-ok" : "badge badge-muted", li.models_loaded ? "模型已常驻" : "模型待按需加载"));
+    if (li.online) {
+      if (li.aligner_backend) {
+        badges.appendChild(el("span", "badge badge-ok", `词级对齐: ${li.aligner_backend}`));
+      } else {
+        badges.appendChild(el("span", "badge badge-muted", "词级对齐: 未启用"));
+      }
+    }
     if (li.voiceprint_model_id) {
       const dimLabel = li.voiceprint_dim ? ` (${li.voiceprint_dim}d)` : "";
       badges.appendChild(el("span", "badge badge-vp", `声纹: ${li.voiceprint_model_id}${dimLabel}`));

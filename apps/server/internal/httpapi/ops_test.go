@@ -553,11 +553,12 @@ func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
 				LastCheckedAt:     tsTime,
 			}
 			if !legacyNodeMode {
-				node.VADBackend = "transcribe.cpp/silero-vad-v6.2-F32.gguf"
-				node.ASRBackend = "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf"
-				node.DiarizerBackend = "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf"
+				node.VADBackend = "onnx/silero_vad.onnx"
+				node.ASRBackend = "crispasr/vibevoice/vibevoice-asr-q4_k.gguf"
+				node.DiarizerBackend = "crispasr/native"
+				node.AlignerBackend = "crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf"
 				node.Runtime = &LocalInferRuntimeStatus{
-					Backend:          "auto",
+					Backend:          "vibevoice",
 					Threads:          0,
 					Preload:          false,
 					IdleUnloadSec:    180,
@@ -566,17 +567,10 @@ func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
 					AutoDownload:     true,
 				}
 				node.Pipeline = &LocalInferPipelineStatus{
-					VADThreshold:      0.5,
-					VADMinSpeechMs:    150,
-					VADMinSilenceMs:   800,
-					VADSpeechPadMs:    200,
-					MaxChunkSec:       28.0,
-					MergeGapSec:       3.0,
-					OverlapSec:        1.5,
-					TurnMinOverlapSec: 0.10,
-					TurnMinSliceSec:   0.08,
-					MergePauseSec:     0.8,
-					MaxMergedSec:      30.0,
+					VADThreshold:    0.5,
+					VADMinSpeechMs:  150,
+					VADMinSilenceMs: 800,
+					VADSpeechPadMs:  200,
 				}
 			}
 			return Capabilities{
@@ -614,8 +608,21 @@ func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
 	if opsSt.LocalInfer == nil || !opsSt.LocalInfer.Online || opsSt.LocalInfer.VoiceprintDim != 256 || opsSt.LocalInfer.Device != "metal" || opsSt.LocalInfer.ActiveJobs != 1 {
 		t.Fatalf("unexpected ops/status payload: %+v", opsSt)
 	}
-	if opsSt.LocalInfer.Runtime == nil || opsSt.LocalInfer.Runtime.Backend != "auto" || opsSt.LocalInfer.Runtime.IdleUnloadSec != 180 || opsSt.LocalInfer.Pipeline == nil || opsSt.LocalInfer.Pipeline.MaxChunkSec != 28.0 {
-		t.Fatalf("expected runtime & pipeline passthrough in ops/status, got %+v", opsSt.LocalInfer)
+	if opsSt.LocalInfer.AlignerBackend != "crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf" || opsSt.LocalInfer.Runtime == nil || opsSt.LocalInfer.Runtime.Backend != "vibevoice" || opsSt.LocalInfer.Runtime.IdleUnloadSec != 180 || opsSt.LocalInfer.Pipeline == nil || opsSt.LocalInfer.Pipeline.VADMinSpeechMs != 150 {
+		t.Fatalf("expected aligner_backend, runtime & pipeline passthrough in ops/status, got %+v", opsSt.LocalInfer)
+	}
+	var rawFullEnvelope struct {
+		LocalInfer struct {
+			Pipeline map[string]any `json:"pipeline"`
+		} `json:"local_infer"`
+	}
+	if err := json.Unmarshal(opsRec.Body.Bytes(), &rawFullEnvelope); err != nil {
+		t.Fatalf("decode raw full ops/status envelope: %v", err)
+	}
+	for _, deadKey := range []string{"max_chunk_sec", "merge_gap_sec", "overlap_sec", "turn_min_overlap_sec", "turn_min_slice_sec", "merge_pause_sec", "max_merged_sec"} {
+		if _, exists := rawFullEnvelope.LocalInfer.Pipeline[deadKey]; exists {
+			t.Fatalf("expected legacy zero-value pipeline key %q to be omitted, got %v", deadKey, rawFullEnvelope.LocalInfer.Pipeline)
+		}
 	}
 	if probedCount != 0 {
 		t.Fatalf("plain ops/status should not trigger on-demand probe, probedCount=%d", probedCount)
@@ -636,7 +643,7 @@ func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
 	if err := json.Unmarshal(probeRec.Body.Bytes(), &rawEnvelope); err != nil {
 		t.Fatalf("decode raw ops/status envelope: %v", err)
 	}
-	for _, omittedKey := range []string{"runtime", "pipeline", "vad_backend", "asr_backend", "diarizer_backend"} {
+	for _, omittedKey := range []string{"runtime", "pipeline", "vad_backend", "asr_backend", "diarizer_backend", "aligner_backend"} {
 		if _, exists := rawEnvelope.LocalInfer[omittedKey]; exists {
 			t.Fatalf("legacy local-infer ops/status must omit local_infer.%s, body=%s", omittedKey, probeRec.Body.String())
 		}

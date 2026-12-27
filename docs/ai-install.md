@@ -87,7 +87,7 @@ done
 | --- | --- | --- | --- | --- | --- |
 | **档位 1（省心纯云端）** | `apps/server` + 火山引擎 **Seed-ASR 2.0** (`volc.seedasr.auc`) | 任意 1C1G / 2C2G 机器或个人电脑，无需 GPU | 约 **15–21 元/月**（按量计费） | 音频经 HTTPS Base64 直传火山引擎，无需公网对象存储 | 国内直连免代理，原生中英混说、场内说话人分离、词级时间戳与热词 |
 | **档位 2（隐私纯本地）** | 档位 1 底座 + `apps/local-infer` + 官方预编译 **CrispASR v0.8.61**（`VibeVoice-ASR Q4_K_M` + `Qwen3-ForcedAligner`） | 建议 Apple Silicon Mac (≥ 16 GB 统一内存) 或 NVIDIA GPU (≥ 8 GB 显存)；磁盘需 ~6 GB | **0 元转写费**（仅电费） | 音频完全不出本机 / 私网（VPS 场景经 Tailscale 私有隧道调用） | 本地高质量中英混说 + 原生说话人分离 + 词级时间戳 |
-| **档位 3（顶配音频精校，可叠加）** | 在档位 1 或 2 之上开启 **多模态带音频稀疏校准** (`correction.audio_grounded: true`) | 与基础档位相同，无需额外本地算力 | 按多模态 LLM 音频输入计费（`manual` 按需模式可仅对重要会议触发） | 4 分钟 16kHz MP3 音频窗发往所选多模态模型 | 锁定前置 ASR 时间戳与说话人，边听原声边修专有名词与远场含糊句 |
+| **档位 3（顶配音频精校，可叠加）** | 在档位 1 或 2 之上开启 **多模态带音频稀疏校准** (`correction.audio_grounded: true`) | 与基础档位相同，无需额外本地算力 | 按多模态 LLM 音频输入计费（`manual` 按需模式可仅对重要会议触发） | 4 分钟 16kHz Ogg Opus 音频窗发往所选多模态模型 | 锁定前置 ASR 时间戳与说话人，边听原声边修专有名词与远场含糊句 |
 
 请只回复以下 2 个问题即可开始自动安装：
 1. **选哪一档？**（填 `1`、`2`，或 `1+3` / `2+3`；若选 `3` 请顺便说明自动全量 `auto` 还是仅手动按需 `manual`）
@@ -113,10 +113,13 @@ cp -n config.example.yaml data/config.yaml
 chmod 600 data/config.yaml
 ```
 
-- **单机本机（形态 A）**：如不需公网访问，可删掉 `data/config.yaml` 中占位 `auth_token` 并保持 `127.0.0.1:4327`（宿主机直跑自动生成 0600 密钥）；Docker 容器内监听 `0.0.0.0:4327`，必须生成一个强随机密钥写入 `data/config.yaml` 的 `server.auth_token`（同时将 `server.listen_addr` 设为 `"0.0.0.0:4327"`、`server.data_dir` 设为 `"/data"`）：
+- **单机本机（形态 A）**：如不需公网访问，宿主机直跑（方式 B）可删掉 `data/config.yaml` 中占位 `auth_token` 并保持 `127.0.0.1:4327`，服务启动会自动生成 `0600` 的 `./data/auth_token`。
+- **Docker 部署（容器内监听 `0.0.0.0:4327`）**：必须显式生成一把强随机密钥并写入 `data/config.yaml` 的 `server.auth_token`（同时将 `server.listen_addr` 设为 `"0.0.0.0:4327"`、`server.data_dir` 设为 `"/data"`）。**注意**：只要 YAML 中显式配置了 `server.auth_token`，服务端就不会再自动生成 `./data/auth_token`；请将该密钥暂存到 `0600` 文件（如 `/tmp/.heard_tok`）供后续 Step 3/4 复用，验收完成后立即删除该临时文件：
   ```bash
-  # 示例：生成 32 字节随机十六进制密钥（写入文件，不直接打印到共享日志）
-  openssl rand -hex 32 > /tmp/.heard_tok && chmod 600 /tmp/.heard_tok
+  # 生成 32 字节随机十六进制密钥写入 0600 临时文件（不打印到共享日志）
+  umask 077 && openssl rand -hex 32 > /tmp/.heard_tok
+  # 读入当前 shell 变量，后续写入 data/config.yaml 的 server.auth_token 与 curl 请求复用
+  AUTH_TOKEN="$(tr -d '\r\n' < /tmp/.heard_tok)"
   ```
 - **如需在容器内直接启用跨场声纹识别与 Silero VAD**：使用 `ghcr.io/tiaot33/heard-server:onnx` 镜像并挂载模型目录 `/models`（含 `silero_vad.onnx` 与 `cnceleb_resnet34_LM.onnx`）：
   ```bash
@@ -148,8 +151,14 @@ Seed-ASR 2.0 走火山引擎大模型录音文件识别 V3 `/submit` + `/query` 
 引导用户打开 Web 管理台「方案配置」→ 选中「档位 1 · Seed-ASR 2.0」填入 `API Key`（或由 AI 读取用户提供的 Key 通过 stdin/临时变量调用 `PUT /api/v1/settings/pipeline`，避免密钥落入 shell 历史）：
 
 ```bash
-# 从 0600 文件读取 auth_token（避免明文出现在命令行历史中）
-AUTH_TOKEN="$(tr -d '\r\n' < ./data/auth_token)"
+# 按启动方式读取 AUTH_TOKEN（避免明文出现在命令行历史中）：
+# - 方式 B（本机回环未在 YAML 写 auth_token，服务端自动生成 ./data/auth_token）：
+if [ -f ./data/auth_token ]; then
+  AUTH_TOKEN="$(tr -d '\r\n' < ./data/auth_token)"
+# - 方式 A（Docker / YAML 已显式写入 server.auth_token，服务端不会生成 ./data/auth_token）：
+elif [ -z "${AUTH_TOKEN:-}" ] && [ -f /tmp/.heard_tok ]; then
+  AUTH_TOKEN="$(tr -d '\r\n' < /tmp/.heard_tok)"
+fi
 
 # 通过运行时接口写入并进程内热切换（零重启生效）
 curl -fsS -X PUT http://127.0.0.1:4327/api/v1/settings/pipeline \
@@ -241,7 +250,7 @@ cargo build --manifest-path apps/local-infer/Cargo.toml --release
 
 档位 3 是**叠加层**，要求先有基础转写方案（档位 1 或 2）以及支持 OpenAI 兼容 `input_audio` 的多模态模型（例如 `gemini-2.5-flash`、`gpt-4o-audio-preview` 等）。
 
-- **自动全量（`auto`）**：所有新入库会话自动附带 4 分钟 16 kHz 单声道 32 kbps MP3 窗口进行稀疏精校；
+- **自动全量（`auto`）**：所有新入库会话自动附带 4 分钟 16 kHz 单声道 Ogg Opus 音频窗进行稀疏精校；
 - **仅手动按需（`manual`）**：日常自动流水线保持纯文本校对，仅当你在会话详情页点击 **「音频精校」** 按钮（复用 `POST /api/v1/sessions/:id/rerun`，`{"stage":"correct"}`）时才附带原声窗精校，大幅节省音频 Token 费用。
 
 通过运行时接口开启并热生效（不单独填 `correction.base_url/api_key/model` 时自动继承 `llm.*`）：
@@ -296,7 +305,7 @@ curl -fsS -X POST http://127.0.0.1:4327/api/v1/settings/pipeline/test \
   -H "Content-Type: application/json" \
   -d '{"target":"local_infer"}'
 
-# 若启用 LLM / 档位 3，测试基础 LLM 与多模态音频精校（自动附带 100ms 静音 MP3 检测 input_audio 支持）：
+# 若启用 LLM / 档位 3，测试基础 LLM 与多模态音频精校（自动附带 100ms 静音音频检测 input_audio 支持）：
 curl -fsS -X POST http://127.0.0.1:4327/api/v1/settings/pipeline/test \
   -H "Authorization: Bearer ${AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -344,7 +353,7 @@ echo "UPLOAD_RESP: ${UPLOAD_RESP}"
 验收全部通过后，向用户输出以下交付卡片：
 
 - **Web 管理台地址**：`http://127.0.0.1:4327/`（或已配置的 `https://<你的域名>/`），登录后可在「方案配置」随时切换档位并即时生效。
-- **Bearer `auth_token` 位置**：`<data-dir>/auth_token`（权限 `0600`）或 `<data-dir>/config.yaml` 的 `server.auth_token` 字段（**不直接把明文 Token 打印到共享日志**）。
+- **Bearer `auth_token` 位置**：回环自动生成模式位于 `<data-dir>/auth_token`（权限 `0600`），Docker / 显式配置模式位于 `<data-dir>/config.yaml` 的 `server.auth_token` 字段（验收结束后请执行 `rm -f /tmp/.heard_tok` 清理临时密钥文件，**切勿把明文 Token 打印到共享日志**）。
 - **AI 助手 Streamable HTTP MCP 接入片段**（同时加载仓库内 `packages/skill/SKILL.md`）：
   ```json
   {

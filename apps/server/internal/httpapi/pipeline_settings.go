@@ -274,14 +274,60 @@ type PipelineTestResponse struct {
 	Details   map[string]any `json:"details,omitempty"`
 }
 
-func resolveFieldSource(base config.Config, saved db.RuntimePipelineSettings, key string) string {
+func resolveFieldSource(base config.Config, saved db.RuntimePipelineSettings, eff config.Config, key string) string {
 	if base.IsFieldLocked(key) {
 		return "env_locked"
 	}
-	if saved.HasExplicit(key) {
+	if saved.HasExplicit(key) && !isRedundantDBOverride(base, saved, eff, key) {
 		return "db"
 	}
 	return base.FieldSource(key)
+}
+
+// isRedundantDBOverride reports whether a persisted DB override matches the
+// cold-start base/default value without changing behavior, so previously saved
+// untouched empty/default fields never display misleading "Web 已保存" badges.
+func isRedundantDBOverride(base config.Config, saved db.RuntimePipelineSettings, eff config.Config, key string) bool {
+	if base.FieldSource(key) != "default" {
+		return false
+	}
+	switch key {
+	case "seed_asr.resource_id":
+		return cmp.Or(strings.TrimSpace(saved.SeedASR.ResourceID), config.DefaultSeedASRResourceID) == base.EffectiveSeedASRResourceID()
+	case "seed_asr.base_url":
+		return cmp.Or(strings.TrimRight(strings.TrimSpace(saved.SeedASR.BaseURL), "/"), config.DefaultSeedASRBaseURL) == strings.TrimRight(base.EffectiveSeedASRBaseURL(), "/")
+	case "local_infer.url":
+		return strings.TrimSpace(saved.LocalInfer.URL) == base.NormalizedLocalInferURL()
+	case "llm.base_url":
+		return strings.TrimSpace(saved.LLM.BaseURL) == strings.TrimSpace(base.LLMBaseURL)
+	case "llm.model":
+		return strings.TrimSpace(saved.LLM.Model) == strings.TrimSpace(base.LLMModel)
+	case "llm.reasoning_effort":
+		return strings.ToLower(strings.TrimSpace(saved.LLM.ReasoningEffort)) == strings.ToLower(strings.TrimSpace(base.LLMReasoningEffort))
+	case "correction.enabled":
+		if saved.Correction.Enabled == nil {
+			return true
+		}
+		// When base did not configure correction.enabled, implicit default is true iff LLM or explicit correction fields exist.
+		implicit := eff.LLMEnabled() ||
+			strings.TrimSpace(eff.RawCorrectionBaseURL) != "" ||
+			strings.TrimSpace(eff.RawCorrectionAPIKey) != "" ||
+			strings.TrimSpace(eff.RawCorrectionModel) != ""
+		return *saved.Correction.Enabled == implicit
+	case "correction.audio_grounded":
+		return saved.Correction.AudioGrounded == nil || *saved.Correction.AudioGrounded == base.CorrectionAudioGrounded
+	case "correction.audio_mode":
+		mode := cmp.Or(strings.ToLower(strings.TrimSpace(saved.Correction.AudioMode)), config.DefaultCorrectionAudioMode)
+		return mode == base.EffectiveCorrectionAudioMode()
+	case "correction.base_url":
+		return strings.TrimSpace(saved.Correction.BaseURL) == strings.TrimSpace(base.RawCorrectionBaseURL)
+	case "correction.model":
+		return strings.TrimSpace(saved.Correction.Model) == strings.TrimSpace(base.RawCorrectionModel)
+	case "correction.reasoning_effort":
+		return strings.ToLower(strings.TrimSpace(saved.Correction.ReasoningEffort)) == strings.ToLower(strings.TrimSpace(base.CorrectionReasoningEffort))
+	default:
+		return false
+	}
 }
 
 func mergePipelineConfig(base config.Config, saved db.RuntimePipelineSettings) config.Config {
@@ -380,6 +426,59 @@ func mergePipelineConfig(base config.Config, saved db.RuntimePipelineSettings) c
 	return eff
 }
 
+// LocalInferNodeStatusFromStatus converts a provider.LocalInferStatus snapshot into
+// the HTTP DTO shared by /api/v1/capabilities, /api/v1/ops/status, and /api/v1/settings/pipeline.
+func LocalInferNodeStatusFromStatus(li provider.LocalInferStatus) *LocalInferNodeStatus {
+	var checkedAt string
+	if !li.LastCheckedAt.IsZero() {
+		checkedAt = li.LastCheckedAt.UTC().Format(time.RFC3339)
+	}
+	var rt *LocalInferRuntimeStatus
+	if li.Runtime != nil {
+		rt = &LocalInferRuntimeStatus{
+			Backend:          li.Runtime.Backend,
+			Threads:          li.Runtime.Threads,
+			Preload:          li.Runtime.Preload,
+			IdleUnloadSec:    li.Runtime.IdleUnloadSec,
+			MaxUploadBytes:   li.Runtime.MaxUploadBytes,
+			UploadTimeoutSec: li.Runtime.UploadTimeoutSec,
+			AutoDownload:     li.Runtime.AutoDownload,
+		}
+	}
+	var pl *LocalInferPipelineStatus
+	if li.Pipeline != nil {
+		pl = &LocalInferPipelineStatus{
+			VADThreshold:    li.Pipeline.VADThreshold,
+			VADMinSpeechMs:  li.Pipeline.VADMinSpeechMs,
+			VADMinSilenceMs: li.Pipeline.VADMinSilenceMs,
+			VADSpeechPadMs:  li.Pipeline.VADSpeechPadMs,
+		}
+	}
+	return &LocalInferNodeStatus{
+		Configured:        li.Configured,
+		Discovered:        li.Discovered,
+		Active:            li.Active,
+		Online:            li.Online,
+		URL:               li.URL,
+		Device:            li.Device,
+		VADBackend:        li.VADBackend,
+		ASRBackend:        li.ASRBackend,
+		DiarizerBackend:   li.DiarizerBackend,
+		AlignerBackend:    li.AlignerBackend,
+		ModelsLoaded:      li.ModelsLoaded,
+		ActiveJobs:        li.ActiveJobs,
+		QueuedJobs:        li.QueuedJobs,
+		MaxQueueSize:      li.MaxQueueSize,
+		QueueDepth:        li.QueueDepth,
+		VoiceprintModelID: li.VoiceprintModelID,
+		VoiceprintDim:     li.VoiceprintDim,
+		Runtime:           rt,
+		Pipeline:          pl,
+		LastCheckedAt:     checkedAt,
+		LastError:         li.LastError,
+	}
+}
+
 func (m *PipelineSettingsManager) Snapshot() PipelineSettingsResponse {
 	m.mu.RLock()
 	base := m.baseCfg
@@ -395,60 +494,7 @@ func (m *PipelineSettingsManager) Snapshot() PipelineSettingsResponse {
 		li := mon.Status()
 		liOnline = li.Online
 		liActive = li.Active
-		var checkedAt string
-		if !li.LastCheckedAt.IsZero() {
-			checkedAt = li.LastCheckedAt.UTC().Format(time.RFC3339)
-		}
-		var rt *LocalInferRuntimeStatus
-		if li.Runtime != nil {
-			rt = &LocalInferRuntimeStatus{
-				Backend:          li.Runtime.Backend,
-				Threads:          li.Runtime.Threads,
-				Preload:          li.Runtime.Preload,
-				IdleUnloadSec:    li.Runtime.IdleUnloadSec,
-				MaxUploadBytes:   li.Runtime.MaxUploadBytes,
-				UploadTimeoutSec: li.Runtime.UploadTimeoutSec,
-				AutoDownload:     li.Runtime.AutoDownload,
-			}
-		}
-		var pl *LocalInferPipelineStatus
-		if li.Pipeline != nil {
-			pl = &LocalInferPipelineStatus{
-				VADThreshold:      li.Pipeline.VADThreshold,
-				VADMinSpeechMs:    li.Pipeline.VADMinSpeechMs,
-				VADMinSilenceMs:   li.Pipeline.VADMinSilenceMs,
-				VADSpeechPadMs:    li.Pipeline.VADSpeechPadMs,
-				MaxChunkSec:       li.Pipeline.MaxChunkSec,
-				MergeGapSec:       li.Pipeline.MergeGapSec,
-				OverlapSec:        li.Pipeline.OverlapSec,
-				TurnMinOverlapSec: li.Pipeline.TurnMinOverlapSec,
-				TurnMinSliceSec:   li.Pipeline.TurnMinSliceSec,
-				MergePauseSec:     li.Pipeline.MergePauseSec,
-				MaxMergedSec:      li.Pipeline.MaxMergedSec,
-			}
-		}
-		nodeStatus = &LocalInferNodeStatus{
-			Configured:        li.Configured,
-			Discovered:        li.Discovered,
-			Active:            li.Active,
-			Online:            li.Online,
-			URL:               li.URL,
-			Device:            li.Device,
-			VADBackend:        li.VADBackend,
-			ASRBackend:        li.ASRBackend,
-			DiarizerBackend:   li.DiarizerBackend,
-			ModelsLoaded:      li.ModelsLoaded,
-			ActiveJobs:        li.ActiveJobs,
-			QueuedJobs:        li.QueuedJobs,
-			MaxQueueSize:      li.MaxQueueSize,
-			QueueDepth:        li.QueueDepth,
-			VoiceprintModelID: li.VoiceprintModelID,
-			VoiceprintDim:     li.VoiceprintDim,
-			Runtime:           rt,
-			Pipeline:          pl,
-			LastCheckedAt:     checkedAt,
-			LastError:         li.LastError,
-		}
+		nodeStatus = LocalInferNodeStatusFromStatus(li)
 	}
 
 	effASR := eff.EffectiveASRProvider()
@@ -480,55 +526,55 @@ func (m *PipelineSettingsManager) Snapshot() PipelineSettingsResponse {
 
 	return PipelineSettingsResponse{
 		ASRMode:       asrMode,
-		ASRModeSource: resolveFieldSource(base, saved, "asr_mode"),
+		ASRModeSource: resolveFieldSource(base, saved, eff, "asr_mode"),
 		SeedASR: SeedASRSettingsView{
 			APIKeyConfigured: seedKey != "",
 			APIKeyMasked:     MaskSecret(seedKey),
-			APIKeySource:     resolveFieldSource(base, saved, "seed_asr.api_key"),
+			APIKeySource:     resolveFieldSource(base, saved, eff, "seed_asr.api_key"),
 			ResourceID:       eff.EffectiveSeedASRResourceID(),
-			ResourceIDSource: resolveFieldSource(base, saved, "seed_asr.resource_id"),
+			ResourceIDSource: resolveFieldSource(base, saved, eff, "seed_asr.resource_id"),
 			BaseURL:          eff.EffectiveSeedASRBaseURL(),
-			BaseURLSource:    resolveFieldSource(base, saved, "seed_asr.base_url"),
+			BaseURLSource:    resolveFieldSource(base, saved, eff, "seed_asr.base_url"),
 		},
 		LocalInfer: LocalInferSettingsView{
 			URL:              liURL,
-			URLSource:        resolveFieldSource(base, saved, "local_infer.url"),
+			URLSource:        resolveFieldSource(base, saved, eff, "local_infer.url"),
 			APIKeyConfigured: liKey != "",
 			APIKeyMasked:     MaskSecret(liKey),
-			APIKeySource:     resolveFieldSource(base, saved, "local_infer.api_key"),
+			APIKeySource:     resolveFieldSource(base, saved, eff, "local_infer.api_key"),
 			Node:             nodeStatus,
 		},
 		LLM: LLMSettingsView{
 			BaseURL:               strings.TrimSpace(eff.LLMBaseURL),
-			BaseURLSource:         resolveFieldSource(base, saved, "llm.base_url"),
+			BaseURLSource:         resolveFieldSource(base, saved, eff, "llm.base_url"),
 			APIKeyConfigured:      llmKey != "",
 			APIKeyMasked:          MaskSecret(llmKey),
-			APIKeySource:          resolveFieldSource(base, saved, "llm.api_key"),
+			APIKeySource:          resolveFieldSource(base, saved, eff, "llm.api_key"),
 			Model:                 strings.TrimSpace(eff.LLMModel),
-			ModelSource:           resolveFieldSource(base, saved, "llm.model"),
+			ModelSource:           resolveFieldSource(base, saved, eff, "llm.model"),
 			ReasoningEffort:       strings.TrimSpace(eff.LLMReasoningEffort),
-			ReasoningEffortSource: resolveFieldSource(base, saved, "llm.reasoning_effort"),
+			ReasoningEffortSource: resolveFieldSource(base, saved, eff, "llm.reasoning_effort"),
 		},
 		Correction: CorrectionSettingsView{
 			Enabled:                   eff.CorrectionActive(),
-			EnabledSource:             resolveFieldSource(base, saved, "correction.enabled"),
+			EnabledSource:             resolveFieldSource(base, saved, eff, "correction.enabled"),
 			AudioGrounded:             eff.CorrectionAudioGrounded,
-			AudioGroundedSource:       resolveFieldSource(base, saved, "correction.audio_grounded"),
+			AudioGroundedSource:       resolveFieldSource(base, saved, eff, "correction.audio_grounded"),
 			AudioMode:                 eff.EffectiveCorrectionAudioMode(),
-			AudioModeSource:           resolveFieldSource(base, saved, "correction.audio_mode"),
+			AudioModeSource:           resolveFieldSource(base, saved, eff, "correction.audio_mode"),
 			BaseURL:                   strings.TrimSpace(eff.RawCorrectionBaseURL),
 			BaseURLEffective:          corrEffBase,
-			BaseURLSource:             resolveFieldSource(base, saved, "correction.base_url"),
+			BaseURLSource:             resolveFieldSource(base, saved, eff, "correction.base_url"),
 			APIKeyConfigured:          corrRawKey != "",
 			APIKeyEffectiveConfigured: corrEffKey != "",
 			APIKeyMasked:              MaskSecret(corrRawKey),
-			APIKeySource:              resolveFieldSource(base, saved, "correction.api_key"),
+			APIKeySource:              resolveFieldSource(base, saved, eff, "correction.api_key"),
 			Model:                     strings.TrimSpace(eff.RawCorrectionModel),
 			ModelEffective:            corrEffModel,
-			ModelSource:               resolveFieldSource(base, saved, "correction.model"),
+			ModelSource:               resolveFieldSource(base, saved, eff, "correction.model"),
 			ReasoningEffort:           strings.TrimSpace(eff.CorrectionReasoningEffort),
 			ReasoningEffortEffective:  eff.EffectiveCorrectionReasoningEffort(),
-			ReasoningEffortSource:     resolveFieldSource(base, saved, "correction.reasoning_effort"),
+			ReasoningEffortSource:     resolveFieldSource(base, saved, eff, "correction.reasoning_effort"),
 		},
 		Readiness: PipelineReadiness{
 			ASRConfigured:      asrConfigured,
@@ -678,6 +724,7 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 		return nil
 	}
 
+	var pendingASRMode string
 	if req.ASRMode != nil {
 		mode := strings.ToLower(strings.TrimSpace(*req.ASRMode))
 		if mode != "" {
@@ -691,8 +738,7 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 				return PipelineSettingsResponse{}, err
 			}
 			if !base.IsFieldLocked("asr_mode") {
-				nextSaved.ASRMode = mode
-				nextSaved.ExplicitSet["asr_mode"] = true
+				pendingASRMode = mode
 			}
 		}
 	}
@@ -716,11 +762,16 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 				return PipelineSettingsResponse{}, err
 			}
 			if !base.IsFieldLocked("seed_asr.resource_id") {
-				if rid == config.DefaultSeedASRResourceID {
-					rid = ""
+				if effectiveSubmitted == base.EffectiveSeedASRResourceID() {
+					nextSaved.SeedASR.ResourceID = ""
+					delete(nextSaved.ExplicitSet, "seed_asr.resource_id")
+				} else {
+					if rid == config.DefaultSeedASRResourceID {
+						rid = ""
+					}
+					nextSaved.SeedASR.ResourceID = rid
+					nextSaved.ExplicitSet["seed_asr.resource_id"] = true
 				}
-				nextSaved.SeedASR.ResourceID = rid
-				nextSaved.ExplicitSet["seed_asr.resource_id"] = true
 			}
 		}
 		if req.SeedASR.BaseURL != nil {
@@ -734,11 +785,16 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 				return PipelineSettingsResponse{}, err
 			}
 			if !base.IsFieldLocked("seed_asr.base_url") {
-				if u == config.DefaultSeedASRBaseURL {
-					u = ""
+				if effectiveSubmitted == strings.TrimRight(base.EffectiveSeedASRBaseURL(), "/") {
+					nextSaved.SeedASR.BaseURL = ""
+					delete(nextSaved.ExplicitSet, "seed_asr.base_url")
+				} else {
+					if u == config.DefaultSeedASRBaseURL {
+						u = ""
+					}
+					nextSaved.SeedASR.BaseURL = u
+					nextSaved.ExplicitSet["seed_asr.base_url"] = true
 				}
-				nextSaved.SeedASR.BaseURL = u
-				nextSaved.ExplicitSet["seed_asr.base_url"] = true
 			}
 		}
 	}
@@ -755,8 +811,13 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 				return PipelineSettingsResponse{}, err
 			}
 			if !base.IsFieldLocked("local_infer.url") {
-				nextSaved.LocalInfer.URL = u
-				nextSaved.ExplicitSet["local_infer.url"] = true
+				if u == base.NormalizedLocalInferURL() {
+					nextSaved.LocalInfer.URL = ""
+					delete(nextSaved.ExplicitSet, "local_infer.url")
+				} else {
+					nextSaved.LocalInfer.URL = u
+					nextSaved.ExplicitSet["local_infer.url"] = true
+				}
 			}
 		}
 		if req.LocalInfer.APIKey != nil {
@@ -781,8 +842,13 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 				return PipelineSettingsResponse{}, err
 			}
 			if !base.IsFieldLocked("llm.base_url") {
-				nextSaved.LLM.BaseURL = u
-				nextSaved.ExplicitSet["llm.base_url"] = true
+				if u == strings.TrimSpace(base.LLMBaseURL) {
+					nextSaved.LLM.BaseURL = ""
+					delete(nextSaved.ExplicitSet, "llm.base_url")
+				} else {
+					nextSaved.LLM.BaseURL = u
+					nextSaved.ExplicitSet["llm.base_url"] = true
+				}
 			}
 		}
 		if req.LLM.APIKey != nil {
@@ -801,8 +867,13 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 				return PipelineSettingsResponse{}, err
 			}
 			if !base.IsFieldLocked("llm.model") {
-				nextSaved.LLM.Model = model
-				nextSaved.ExplicitSet["llm.model"] = true
+				if model == strings.TrimSpace(base.LLMModel) {
+					nextSaved.LLM.Model = ""
+					delete(nextSaved.ExplicitSet, "llm.model")
+				} else {
+					nextSaved.LLM.Model = model
+					nextSaved.ExplicitSet["llm.model"] = true
+				}
 			}
 		}
 		if req.LLM.ReasoningEffort != nil {
@@ -814,12 +885,18 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 				return PipelineSettingsResponse{}, err
 			}
 			if !base.IsFieldLocked("llm.reasoning_effort") {
-				nextSaved.LLM.ReasoningEffort = re
-				nextSaved.ExplicitSet["llm.reasoning_effort"] = true
+				if re == strings.ToLower(strings.TrimSpace(base.LLMReasoningEffort)) {
+					nextSaved.LLM.ReasoningEffort = ""
+					delete(nextSaved.ExplicitSet, "llm.reasoning_effort")
+				} else {
+					nextSaved.LLM.ReasoningEffort = re
+					nextSaved.ExplicitSet["llm.reasoning_effort"] = true
+				}
 			}
 		}
 	}
 
+	var pendingCorrEnabled *bool
 	if req.Correction != nil {
 		if req.Correction.Enabled != nil {
 			en := *req.Correction.Enabled
@@ -827,8 +904,7 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 				return PipelineSettingsResponse{}, validationErr("字段 correction.enabled 已被环境变量或启动参数锁定，无法在 Web 端修改")
 			}
 			if !base.IsFieldLocked("correction.enabled") {
-				nextSaved.Correction.Enabled = new(en)
-				nextSaved.ExplicitSet["correction.enabled"] = true
+				pendingCorrEnabled = new(en)
 			}
 		}
 		if req.Correction.AudioGrounded != nil {
@@ -837,8 +913,13 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 				return PipelineSettingsResponse{}, validationErr("字段 correction.audio_grounded 已被环境变量或启动参数锁定，无法在 Web 端修改")
 			}
 			if !base.IsFieldLocked("correction.audio_grounded") {
-				nextSaved.Correction.AudioGrounded = new(ag)
-				nextSaved.ExplicitSet["correction.audio_grounded"] = true
+				if ag == base.CorrectionAudioGrounded {
+					nextSaved.Correction.AudioGrounded = nil
+					delete(nextSaved.ExplicitSet, "correction.audio_grounded")
+				} else {
+					nextSaved.Correction.AudioGrounded = new(ag)
+					nextSaved.ExplicitSet["correction.audio_grounded"] = true
+				}
 			}
 		}
 		if req.Correction.AudioMode != nil {
@@ -853,8 +934,13 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 				return PipelineSettingsResponse{}, err
 			}
 			if !base.IsFieldLocked("correction.audio_mode") {
-				nextSaved.Correction.AudioMode = mode
-				nextSaved.ExplicitSet["correction.audio_mode"] = true
+				if mode == base.EffectiveCorrectionAudioMode() {
+					nextSaved.Correction.AudioMode = ""
+					delete(nextSaved.ExplicitSet, "correction.audio_mode")
+				} else {
+					nextSaved.Correction.AudioMode = mode
+					nextSaved.ExplicitSet["correction.audio_mode"] = true
+				}
 			}
 		}
 		if req.Correction.BaseURL != nil {
@@ -866,8 +952,13 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 				return PipelineSettingsResponse{}, err
 			}
 			if !base.IsFieldLocked("correction.base_url") {
-				nextSaved.Correction.BaseURL = u
-				nextSaved.ExplicitSet["correction.base_url"] = true
+				if u == strings.TrimSpace(base.RawCorrectionBaseURL) {
+					nextSaved.Correction.BaseURL = ""
+					delete(nextSaved.ExplicitSet, "correction.base_url")
+				} else {
+					nextSaved.Correction.BaseURL = u
+					nextSaved.ExplicitSet["correction.base_url"] = true
+				}
 			}
 		}
 		if req.Correction.APIKey != nil {
@@ -886,8 +977,13 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 				return PipelineSettingsResponse{}, err
 			}
 			if !base.IsFieldLocked("correction.model") {
-				nextSaved.Correction.Model = model
-				nextSaved.ExplicitSet["correction.model"] = true
+				if model == strings.TrimSpace(base.RawCorrectionModel) {
+					nextSaved.Correction.Model = ""
+					delete(nextSaved.ExplicitSet, "correction.model")
+				} else {
+					nextSaved.Correction.Model = model
+					nextSaved.ExplicitSet["correction.model"] = true
+				}
 			}
 		}
 		if req.Correction.ReasoningEffort != nil {
@@ -899,9 +995,47 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 				return PipelineSettingsResponse{}, err
 			}
 			if !base.IsFieldLocked("correction.reasoning_effort") {
-				nextSaved.Correction.ReasoningEffort = re
-				nextSaved.ExplicitSet["correction.reasoning_effort"] = true
+				if re == strings.ToLower(strings.TrimSpace(base.CorrectionReasoningEffort)) {
+					nextSaved.Correction.ReasoningEffort = ""
+					delete(nextSaved.ExplicitSet, "correction.reasoning_effort")
+				} else {
+					nextSaved.Correction.ReasoningEffort = re
+					nextSaved.ExplicitSet["correction.reasoning_effort"] = true
+				}
 			}
+		}
+	}
+
+	if pendingASRMode != "" {
+		probeSaved := nextSaved.Clone()
+		delete(probeSaved.ExplicitSet, "asr_mode")
+		probeSaved.ASRMode = ""
+		implicitASR := mergePipelineConfig(base, probeSaved).EffectiveASRProvider()
+		liActive := m.localInferMonitor != nil && m.localInferMonitor.IsActive()
+		switch {
+		case pendingASRMode == "disabled" && implicitASR == "" && !liActive:
+			nextSaved.ASRMode = ""
+			delete(nextSaved.ExplicitSet, "asr_mode")
+		case pendingASRMode == base.EffectiveASRProvider() && base.FieldSource("asr_mode") == "yaml":
+			nextSaved.ASRMode = ""
+			delete(nextSaved.ExplicitSet, "asr_mode")
+		default:
+			nextSaved.ASRMode = pendingASRMode
+			nextSaved.ExplicitSet["asr_mode"] = true
+		}
+	}
+
+	if pendingCorrEnabled != nil {
+		probeSaved := nextSaved.Clone()
+		delete(probeSaved.ExplicitSet, "correction.enabled")
+		probeSaved.Correction.Enabled = nil
+		implicitCorr := mergePipelineConfig(base, probeSaved).CorrectionActive()
+		if *pendingCorrEnabled == implicitCorr {
+			nextSaved.Correction.Enabled = nil
+			delete(nextSaved.ExplicitSet, "correction.enabled")
+		} else {
+			nextSaved.Correction.Enabled = new(*pendingCorrEnabled)
+			nextSaved.ExplicitSet["correction.enabled"] = true
 		}
 	}
 
@@ -1107,7 +1241,11 @@ func (m *PipelineSettingsManager) testLocalInfer(
 
 	backendDesc := cmp.Or(health.ASRBackend, "CrispASR")
 	deviceDesc := cmp.Or(health.Device, "CPU")
-	msg := fmt.Sprintf("连接成功：heard-local-infer 在线（设备：%s · 后端：%s）", deviceDesc, backendDesc)
+	msg := fmt.Sprintf("连接成功：heard-local-infer 在线（设备：%s · 后端：%s", deviceDesc, backendDesc)
+	if health.AlignerBackend != "" {
+		msg += fmt.Sprintf(" · 词级对齐：%s", health.AlignerBackend)
+	}
+	msg += "）"
 	details := map[string]any{
 		"url":                 rawURL,
 		"device":              health.Device,
@@ -1117,6 +1255,9 @@ func (m *PipelineSettingsManager) testLocalInfer(
 		"models_loaded":       health.ModelsLoaded,
 		"voiceprint_model_id": health.VoiceprintModelID,
 		"voiceprint_dim":      health.VoiceprintDim,
+	}
+	if health.AlignerBackend != "" {
+		details["aligner_backend"] = health.AlignerBackend
 	}
 	return PipelineTestResponse{
 		OK:        true,

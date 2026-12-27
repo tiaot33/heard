@@ -48,7 +48,7 @@ flowchart LR
 
     subgraph Compute["可切换推理算力层（二选一 / 混用）"]
         CloudAPI["云端 API（默认）\nOpenAI 兼容 / Deepgram ASR\nEmbedding / LLM"]
-        LocalInfer["apps/local-infer（可选, Rust）\n被动监听端口：本地 ASR + 场内分离\n(transcribe.cpp v0.6.0 GGUF 三模型栈)"]
+        LocalInfer["apps/local-infer（可选, Rust）\n被动监听端口：本地 ASR + 场内分离\n(CrispASR v0.8.61：VibeVoice-ASR + Qwen3-ForcedAligner)"]
     end
 
     subgraph L4["4. 消费层"]
@@ -78,7 +78,7 @@ flowchart LR
 | **`apps/recorder`**（Rust） | macOS / Windows 双轨内录、会议感知与黑名单、可选内存预录（默认关闭）、60s 切片、WAV / 48 kbps 独立双轨 Ogg Opus 封存、`outbox` 离线续传、本机 Unix Socket / Named Pipe 控录、`heard_recorder` 复用库 | 转写、声纹、LLM、数据库、搜索、图形界面 | 上报契约：[ingest-meta.schema.json](../contracts/ingest-meta.schema.json)<br>内部架构：[apps/recorder/docs/architecture.md](../apps/recorder/docs/architecture.md) |
 | **`apps/desktop`**（Rust） | 单进程内嵌 `heard_recorder`，提供 macOS 菜单栏 / Windows 系统托盘、一键启停、自动检测开关、队列查看、原生配置窗与平台权限引导 | 转写、LLM、数据库、搜索；反向不向 `apps/recorder` 引入 GUI 依赖 | 共享 `apps/recorder` 的 `config.json` 与本机 IPC<br>内部架构：[apps/desktop/docs/architecture.md](../apps/desktop/docs/architecture.md) |
 | **`apps/server`**（Go + `tools/onnx-helper`） | 统一收件箱、硬件拉取（安克 / Plaud）、长录音 VAD 切分、转写/校对/切块/摘要编排、转写后跨设备文本去重折叠、自闭环跨场声纹识别、SQLite 混合检索、Streamable HTTP MCP、极薄离线 Web 管理台 | 电脑音频采集、重型本地 ASR 推理、查询/运维 CLI、`stdio` MCP | MCP 契约：[mcp-tools.md](../contracts/mcp-tools.md)<br>内部架构：[apps/server/docs/architecture.md](../apps/server/docs/architecture.md) |
-| **`apps/local-infer`**（Rust） | 被动监听 HTTP 端口，运行固定三模型栈（Silero VAD v6.2 + Qwen3-ASR 1.7B + Nemotron 3 Diarization），执行本地 ASR + 场内说话人分离并输出匿名 `spk_0 / spk_1` | 主动连接 `apps/server`、访问 SQLite、保存原始音频/逐字稿、跨场声纹底库匹配 | 协议：OpenAI 兼容 `POST /v1/audio/transcriptions`（`verbose_json` / `diarized_json`）<br>内部架构：[apps/local-infer/docs/architecture.md](../apps/local-infer/docs/architecture.md) |
+| **`apps/local-infer`**（Rust） | 被动监听 HTTP 端口，托管官方预编译 `CrispASR v0.8.61`（默认 `VibeVoice-ASR` + `Qwen3-ForcedAligner`）与 ONNX `Silero VAD` / 无状态 `WeSpeaker` 声纹，执行本地 ASR + 场内说话人分离并输出匿名 `spk_0 / spk_1` | 主动连接 `apps/server`、访问 SQLite、保存原始音频/逐字稿、跨场声纹底库匹配 | 协议：OpenAI 兼容 `POST /v1/audio/transcriptions`（`verbose_json` / `diarized_json`）<br>内部架构：[apps/local-infer/docs/architecture.md](../apps/local-infer/docs/architecture.md) |
 | **`packages/skill`** | 指导外部 AI Agent 合理分页读取时间轴与逐字稿、强制溯源引用、遵循草稿审批与维护热词表 | 不含可执行代码 | 规范文件：[packages/skill/SKILL.md](../packages/skill/SKILL.md) |
 
 ---
@@ -131,7 +131,7 @@ flowchart TD
 | **`apps/recorder`**（Rust） | macOS：`cidre`（CoreAudio Process Tap）+ `cpal`（麦克风与设备枚举）；Windows：`wasapi`（Process/Device Loopback 与原生 `WindowsMicCapture`）+ `windows`；公共：`ringbuf`、`rubato`、`opus-pure`（48 kbps 独立双轨 Ogg Opus） | 100% MIT / Apache-2.0 / BSD；避开 LGPL MP3 编码器 |
 | **`apps/desktop`**（Rust） | `longbridge/nsh` 精确锁版本 `=0.9.0`（`default-features = false`）+ 内嵌 `heard_recorder` 库 | 零 WebView、零 QuickJS、零 MPL-2.0；CI 通过 `check-licenses.py` 双平台强制门禁 |
 | **`apps/server`**（Go `1.27.3`） | `modernc.org/sqlite`（纯 Go SQLite + WAL + FTS5）、官方 Go MCP SDK、`embed.FS` 纯离线 Web UI、系统 `ffmpeg` / `ffprobe`（子进程调用）、可选 `tools/onnx-helper`（零 PyTorch ONNX Runtime） | `CGO_ENABLED=0` 纯 Go 静态单二进制；不静态链接 `ffmpeg`；开启容器内声纹时使用 `Dockerfile.onnx`（glibc） |
-| **`apps/local-infer`**（Rust `1.89+`） | `handy-computer/transcribe.cpp` `v0.6.0`（`ggml` + GGUF）、`Silero VAD v6.2`、`Qwen3-ASR 1.7B Q8_0`、`Nemotron 3 Diarization BF16`、`axum` / `tokio` | HTTP 主进程零 GPU 驱动接触，按需拉起同二进制 `--internal-worker` 子进程隔离模型显存/内存 |
+| **`apps/local-infer`**（Rust `1.92+`） | 托管官方预编译 `CrispStrobe/CrispASR` `v0.8.61`（MIT/`ggml`，默认 `VibeVoice-ASR` GGUF + `Qwen3-ForcedAligner-0.6B`）、`ort`（ONNX `Silero VAD` + `WeSpeaker`）、`axum` / `tokio` | 零 Python、零 C-ABI FFI；默认 `vibevoice` CLI 子进程每次请求结束即退出归还内存，16 kHz 备选栈托管 `crispasr --server` 并按 `idle_unload_sec` 强杀回收 |
 
 ---
 
