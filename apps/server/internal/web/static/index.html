@@ -265,6 +265,13 @@
                   </div>
                 </div>
                 <div id="detail-job-banner" class="job-status-banner hidden"></div>
+                <div id="detail-skip-confirm" class="confirm-bar hidden">
+                  <span id="detail-skip-confirm-text">确认跳过并终止该场任务？正在执行的转写将被立即取消以释放算力，后续仍可点击「重试任务」恢复执行。</span>
+                  <div class="toolbar">
+                    <button id="detail-skip-confirm-btn" class="btn btn-danger btn-sm" type="button">确认跳过/终止</button>
+                    <button id="detail-skip-cancel-btn" class="btn btn-ghost btn-sm" type="button">取消</button>
+                  </div>
+                </div>
                 <div id="detail-rerun-bar" class="rerun-bar hidden">
                   <span class="muted">按阶段重跑（不重新转写）：</span>
                   <div class="toolbar">
@@ -687,6 +694,13 @@
               <button id="jobs-refresh-btn" class="btn btn-ghost" type="button">刷新</button>
             </div>
           </div>
+          <div id="jobs-cancel-confirm" class="confirm-bar hidden">
+            <span id="jobs-cancel-confirm-text"></span>
+            <div class="toolbar">
+              <button id="jobs-cancel-confirm-btn" class="btn btn-danger btn-sm" type="button">确认跳过/终止</button>
+              <button id="jobs-cancel-cancel-btn" class="btn btn-ghost btn-sm" type="button">取消</button>
+            </div>
+          </div>
           <div class="card table-card">
             <div id="jobs-list"></div>
           </div>
@@ -705,6 +719,13 @@
                 <button class="seg-btn" data-raw-status="failed" type="button">失败</button>
               </div>
               <button id="raw-recordings-refresh-btn" class="btn btn-ghost" type="button">刷新</button>
+            </div>
+          </div>
+          <div id="raw-reslice-confirm" class="confirm-bar hidden">
+            <span id="raw-reslice-confirm-text"></span>
+            <div class="toolbar">
+              <button id="raw-reslice-confirm-btn" class="btn btn-danger btn-sm" type="button">确认重新切场</button>
+              <button id="raw-reslice-cancel-btn" class="btn btn-ghost btn-sm" type="button">取消</button>
             </div>
           </div>
           <div class="card table-card">

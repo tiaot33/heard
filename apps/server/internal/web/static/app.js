@@ -178,6 +178,10 @@
     pendingSessionTarget: null,
     pendingDeleteSessionId: "",
     pendingDeleteSessionTitle: "",
+    pendingSkipSessionId: "",
+    pendingSkipSessionTitle: "",
+    pendingCancelJobId: "",
+    pendingResliceRawId: "",
     draftStatus: "pending_review",
     drafts: [],
     selectedDraftIds: {},
@@ -695,9 +699,11 @@
           const cur = state.selectedSessionDetail;
           const editForm = $("detail-edit-form");
           const delConfirm = $("detail-delete-confirm");
+          const skipConfirm = $("detail-skip-confirm");
           const isEditing =
             (editForm && !editForm.classList.contains("hidden")) ||
             (delConfirm && !delConfirm.classList.contains("hidden")) ||
+            (skipConfirm && !skipConfirm.classList.contains("hidden")) ||
             Boolean(state.editingSpeakerLabel);
           if (cur && cur.session_id === state.selectedSessionId && !isEditing) {
             await refreshSelectedSessionSilently(cur.session_id);
@@ -855,6 +861,14 @@
     state.pendingSessionTarget = null;
     state.pendingDeleteSessionId = "";
     state.pendingDeleteSessionTitle = "";
+    state.pendingSkipSessionId = "";
+    state.pendingSkipSessionTitle = "";
+    state.pendingCancelJobId = "";
+    state.pendingResliceRawId = "";
+    const jobsCancelConfirm = $("jobs-cancel-confirm");
+    if (jobsCancelConfirm) jobsCancelConfirm.classList.add("hidden");
+    const rawResliceConfirm = $("raw-reslice-confirm");
+    if (rawResliceConfirm) rawResliceConfirm.classList.add("hidden");
     state.audioRefreshing = false;
     state.transcriptStartedAt = "";
     state.transcriptEntries = [];
@@ -908,6 +922,8 @@
   function clearVisibleSessionDetail(placeholderText = DEFAULT_DETAIL_EMPTY_TEXT) {
     $("detail-edit-form").classList.add("hidden");
     $("detail-delete-confirm").classList.add("hidden");
+    const skipConfirm = $("detail-skip-confirm");
+    if (skipConfirm) skipConfirm.classList.add("hidden");
     const dupBanner = $("detail-duplicate-banner");
     if (dupBanner) dupBanner.classList.add("hidden");
     const jobBanner = $("detail-job-banner");
@@ -1535,6 +1551,8 @@
       : null;
     state.pendingDeleteSessionId = "";
     state.pendingDeleteSessionTitle = "";
+    state.pendingSkipSessionId = "";
+    state.pendingSkipSessionTitle = "";
     state.sessionMutSeq += 1;
     state.speakerRenameReqSeq += 1;
     state.transcriptStartedAt = "";
@@ -1546,6 +1564,8 @@
     state.editingSpeakerLabel = "";
     $("detail-edit-form").classList.add("hidden");
     $("detail-delete-confirm").classList.add("hidden");
+    const skipConfirmEl = $("detail-skip-confirm");
+    if (skipConfirmEl) skipConfirmEl.classList.add("hidden");
     updateTranscriptDiffToggle();
     renderSessionList();
     showAlert("");
@@ -1644,32 +1664,117 @@
     return `${prefix} ${asset.original_filename || asset.asset_id} (${asset.codec || "audio"})`;
   }
 
+  function openSkipSessionConfirmBar(detail) {
+    if (!detail || detail.session_id !== state.selectedSessionId) return;
+    $("detail-edit-form").classList.add("hidden");
+    $("detail-delete-confirm").classList.add("hidden");
+    state.pendingDeleteSessionId = "";
+    state.pendingDeleteSessionTitle = "";
+    const box = $("detail-skip-confirm");
+    if (!box) return;
+    if (!box.classList.contains("hidden") && state.pendingSkipSessionId === detail.session_id) {
+      state.pendingSkipSessionId = "";
+      state.pendingSkipSessionTitle = "";
+      box.classList.add("hidden");
+      return;
+    }
+    state.pendingSkipSessionId = detail.session_id;
+    state.pendingSkipSessionTitle = detail.title || detail.session_id;
+    const textEl = $("detail-skip-confirm-text");
+    if (textEl) {
+      textEl.textContent =
+        `确认跳过并终止会话「${state.pendingSkipSessionTitle}」(${state.pendingSkipSessionId}) 的当前任务？正在执行的处理将被立即取消以释放算力，后续仍可点击「重试任务」恢复执行。`;
+    }
+    box.classList.remove("hidden");
+  }
+
+  async function handleConfirmSkipSession() {
+    const targetId = state.pendingSkipSessionId;
+    if (
+      !state.token ||
+      !targetId ||
+      targetId !== state.selectedSessionId ||
+      !state.selectedSessionDetail ||
+      state.selectedSessionDetail.session_id !== targetId
+    ) {
+      state.pendingSkipSessionId = "";
+      state.pendingSkipSessionTitle = "";
+      const box = $("detail-skip-confirm");
+      if (box) box.classList.add("hidden");
+      return;
+    }
+    const confirmBtn = $("detail-skip-confirm-btn");
+    const cancelBtn = $("detail-skip-cancel-btn");
+    if (confirmBtn) confirmBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
+    showAlert("");
+    try {
+      await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetId)}/skip`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (!state.token) return;
+      state.pendingSkipSessionId = "";
+      state.pendingSkipSessionTitle = "";
+      const box = $("detail-skip-confirm");
+      if (box) box.classList.add("hidden");
+      await Promise.all([
+        selectSession(targetId),
+        runSessionQuery(),
+      ]);
+      showAlert("已跳过并终止该场任务，后续可随时点击「重试任务」恢复。", "success");
+    } catch (err) {
+      if (!state.token) return;
+      showAlert(`跳过/终止任务失败：${err.message}`);
+    } finally {
+      if (confirmBtn) confirmBtn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
+    }
+  }
+
   function renderDetailJobBanner(detail) {
     const banner = $("detail-job-banner");
     if (!banner) return;
     banner.replaceChildren();
     const job = detail && detail.job;
-    if (!job || !job.job_id || job.status === "done") {
+    const sessionActive = detail && (detail.status === "queued" || detail.status === "processing");
+    if ((!job || !job.job_id || job.status === "done") && !sessionActive) {
       banner.classList.add("hidden");
+      const skipConfirm = $("detail-skip-confirm");
+      if (skipConfirm) skipConfirm.classList.add("hidden");
+      state.pendingSkipSessionId = "";
+      state.pendingSkipSessionTitle = "";
       return;
     }
-    banner.className = `job-status-banner${job.status === "failed" ? " job-status-banner-failed" : ""}`;
+    const status = (job && job.status && job.status !== "done") ? job.status : detail.status;
+    banner.className = `job-status-banner${status === "failed" ? " job-status-banner-failed" : ""}`;
     const meta = el("div", "job-status-banner-meta");
-    meta.appendChild(el("span", statusBadgeClass(job.status), STATUS_LABELS[job.status] || job.status));
-    const stageText = job.status === "failed" && job.failed_stage
-      ? `失败阶段: ${job.failed_stage}`
-      : `当前阶段: ${job.stage || "—"}`;
+    meta.appendChild(el("span", statusBadgeClass(status), STATUS_LABELS[status] || status));
+    let stageText = `当前阶段: ${(job && job.stage) || "—"}`;
+    if (status === "failed" && job && job.stage === "skipped") {
+      stageText = job.failed_stage ? `已跳过 / 终止（原阶段: ${job.failed_stage}）` : "已跳过 / 终止";
+    } else if (status === "failed" && job && job.failed_stage) {
+      stageText = `失败阶段: ${job.failed_stage}`;
+    }
     meta.appendChild(el("span", "", stageText));
-    if (job.max_attempts > 0) {
+    if (job && job.max_attempts > 0) {
       meta.appendChild(el("span", "muted", `尝试 ${job.attempts || 0}/${job.max_attempts}`));
     }
-    if (job.error_message) {
+    if (job && job.error_message) {
       meta.appendChild(el("span", "draft-error", job.error_message));
     }
     banner.appendChild(meta);
 
-    if (job.status === "failed") {
+    if (status === "queued" || status === "processing") {
+      const skipBtn = el("button", "btn btn-danger btn-sm", "跳过 / 终止");
+      skipBtn.id = "detail-skip-btn";
+      skipBtn.type = "button";
+      skipBtn.addEventListener("click", () => openSkipSessionConfirmBar(detail));
+      banner.appendChild(skipBtn);
+    } else if (job && job.status === "failed") {
       const retryBtn = el("button", "btn btn-primary btn-sm", "重试任务");
+      retryBtn.id = "detail-retry-btn";
       retryBtn.type = "button";
       retryBtn.addEventListener("click", async () => {
         retryBtn.disabled = true;
@@ -4794,9 +4899,12 @@
       statusCell.appendChild(el("span", statusBadgeClass(job.status), STATUS_LABELS[job.status] || job.status));
       tr.appendChild(statusCell);
 
-      const stageLabel = job.status === "failed" && job.failed_stage
-        ? `${job.failed_stage} (failed)`
-        : (job.stage || "—");
+      let stageLabel = job.stage || "—";
+      if (job.status === "failed" && job.stage === "skipped") {
+        stageLabel = job.failed_stage ? `${job.failed_stage} (已跳过)` : "已跳过 (skipped)";
+      } else if (job.status === "failed" && job.failed_stage) {
+        stageLabel = `${job.failed_stage} (failed)`;
+      }
       tr.appendChild(el("td", "", stageLabel));
       const attemptsText = job.status === "queued" && job.next_retry_at
         ? `${job.attempts || 0} / ${job.max_attempts || 0}（下次重试 ${formatDateTime(job.next_retry_at)}）`
@@ -4809,8 +4917,15 @@
       if (job.status === "failed") {
         const retryBtn = el("button", "btn btn-primary btn-sm", "重试");
         retryBtn.type = "button";
+        retryBtn.dataset.retryJobId = job.job_id;
         retryBtn.addEventListener("click", () => retryJob(job.job_id, retryBtn));
         actionCell.appendChild(retryBtn);
+      } else if (job.status === "queued" || job.status === "processing") {
+        const cancelBtn = el("button", "btn btn-danger btn-sm", "跳过 / 终止");
+        cancelBtn.type = "button";
+        cancelBtn.dataset.cancelJobId = job.job_id;
+        cancelBtn.addEventListener("click", () => openCancelJobConfirm(job));
+        actionCell.appendChild(cancelBtn);
       } else {
         actionCell.appendChild(el("span", "muted", "—"));
       }
@@ -4820,6 +4935,64 @@
     }
     table.appendChild(tbody);
     container.appendChild(table);
+  }
+
+  function openCancelJobConfirm(job) {
+    if (!job || !job.job_id) return;
+    const box = $("jobs-cancel-confirm");
+    if (!box) return;
+    if (!box.classList.contains("hidden") && state.pendingCancelJobId === job.job_id) {
+      closeCancelJobConfirm();
+      return;
+    }
+    state.pendingCancelJobId = job.job_id;
+    const typeLabel = JOB_TYPE_LABELS[job.job_type] || job.job_type || "transcribe";
+    const textEl = $("jobs-cancel-confirm-text");
+    if (textEl) {
+      textEl.textContent =
+        `确认跳过并终止任务 ${job.job_id}（${typeLabel}）？若任务正在处理中将立即取消请求释放算力，后续仍可点击「重试」恢复执行。`;
+    }
+    box.classList.remove("hidden");
+  }
+
+  function closeCancelJobConfirm() {
+    state.pendingCancelJobId = "";
+    const box = $("jobs-cancel-confirm");
+    if (box) box.classList.add("hidden");
+  }
+
+  async function handleConfirmCancelJob() {
+    const jobId = state.pendingCancelJobId;
+    if (!state.token || !jobId) {
+      closeCancelJobConfirm();
+      return;
+    }
+    const confirmBtn = $("jobs-cancel-confirm-btn");
+    const cancelBtn = $("jobs-cancel-cancel-btn");
+    if (confirmBtn) confirmBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
+    showAlert("");
+    try {
+      const updated = await apiFetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (!state.token) return;
+      closeCancelJobConfirm();
+      showAlert(`任务 ${jobId} 已跳过/终止，后续可随时点击「重试」恢复。`, "success");
+      await Promise.all([loadJobs(), loadRawRecordings()]);
+      if (updated && updated.session_id && state.selectedSessionId === updated.session_id) {
+        await refreshSelectedSessionSilently(updated.session_id);
+      }
+      scheduleLiveRefresh();
+    } catch (err) {
+      if (!state.token) return;
+      showAlert(`跳过/终止任务失败：${err.message}`);
+    } finally {
+      if (confirmBtn) confirmBtn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
+    }
   }
 
   async function retryJob(jobId, btn) {
@@ -4918,7 +5091,7 @@
     const table = el("table", "data-table");
     const thead = el("thead");
     const headRow = el("tr");
-    for (const label of ["原始录音 ID", "文件名", "来源 / 设备", "时长", "状态", "切出片段", "切片阶段 / 错误", "更新时间"]) {
+    for (const label of ["原始录音 ID", "文件名 / 录制时间", "来源 / 设备", "时长", "状态", "归档原文件", "切出片段", "切片阶段 / 错误", "操作"]) {
       headRow.appendChild(el("th", "", label));
     }
     thead.appendChild(headRow);
@@ -4928,7 +5101,12 @@
     for (const raw of state.rawRecordings) {
       const tr = el("tr");
       tr.appendChild(el("td", "mono-cell", raw.raw_recording_id || "—"));
-      tr.appendChild(el("td", "", raw.original_filename || "—"));
+
+      const fileCell = el("td");
+      fileCell.appendChild(el("div", "", raw.original_filename || "—"));
+      fileCell.appendChild(el("div", "muted", formatDateTime(raw.started_at || raw.created_at)));
+      tr.appendChild(fileCell);
+
       const srcParts = [SOURCE_TYPE_LABELS[raw.source_type] || raw.source_type || "—"];
       if (raw.device_name) srcParts.push(raw.device_name);
       tr.appendChild(el("td", "", srcParts.join(" / ")));
@@ -4939,6 +5117,17 @@
       const badgeCls = effStatus === "done_empty" ? "badge badge-muted" : statusBadgeClass(effStatus);
       stCell.appendChild(el("span", badgeCls, STATUS_LABELS[effStatus] || effStatus));
       tr.appendChild(stCell);
+
+      const archiveExists = Boolean(raw.archive_exists);
+      const archiveCell = el("td");
+      if (archiveExists) {
+        archiveCell.appendChild(el("span", "badge badge-ok", "存在"));
+      } else if (raw.audio_pruned) {
+        archiveCell.appendChild(el("span", "badge badge-err", "已清理"));
+      } else {
+        archiveCell.appendChild(el("span", "badge badge-err", "缺失"));
+      }
+      tr.appendChild(archiveCell);
 
       tr.appendChild(el("td", "", String(raw.episode_count ?? 0)));
 
@@ -4952,11 +5141,95 @@
         detailParts.push(raw.latest_job_error);
       }
       tr.appendChild(el("td", raw.latest_job_error ? "job-error-cell" : "", detailParts.join(" · ") || "—"));
-      tr.appendChild(el("td", "", formatDateTime(raw.updated_at || raw.created_at)));
+
+      const actionCell = el("td");
+      const resliceBtn = el("button", "btn btn-ghost btn-sm", "重新切场");
+      resliceBtn.type = "button";
+      resliceBtn.dataset.resliceRawId = raw.raw_recording_id || "";
+      if (!archiveExists) {
+        resliceBtn.disabled = true;
+        resliceBtn.title = raw.audio_pruned
+          ? "原始归档文件已被清理，无法重新切场"
+          : "原始归档文件不存在，无法重新切场";
+      } else {
+        resliceBtn.addEventListener("click", () => openResliceRawConfirm(raw));
+      }
+      actionCell.appendChild(resliceBtn);
+      tr.appendChild(actionCell);
+
       tbody.appendChild(tr);
     }
     table.appendChild(tbody);
     container.appendChild(table);
+  }
+
+  function openResliceRawConfirm(raw) {
+    if (!raw || !raw.raw_recording_id) return;
+    const box = $("raw-reslice-confirm");
+    if (!box) return;
+    if (!box.classList.contains("hidden") && state.pendingResliceRawId === raw.raw_recording_id) {
+      closeResliceRawConfirm();
+      return;
+    }
+    state.pendingResliceRawId = raw.raw_recording_id;
+    const label = raw.original_filename || raw.raw_recording_id;
+    const epCount = Number(raw.episode_count) || 0;
+    const textEl = $("raw-reslice-confirm-text");
+    if (textEl) {
+      textEl.textContent =
+        `确认对原始录音「${label}」(${raw.raw_recording_id}) 重新切场？将清理并重建该条原始录音下的全部切场子会话（当前 ${epCount} 场）并终止其进行中的任务，但会完整保留原始归档文件、其他日期会话及已确认的说话人与跨场声纹底库。`;
+    }
+    box.classList.remove("hidden");
+  }
+
+  function closeResliceRawConfirm() {
+    state.pendingResliceRawId = "";
+    const box = $("raw-reslice-confirm");
+    if (box) box.classList.add("hidden");
+  }
+
+  async function handleConfirmResliceRaw() {
+    const rawId = state.pendingResliceRawId;
+    if (!state.token || !rawId) {
+      closeResliceRawConfirm();
+      return;
+    }
+    const confirmBtn = $("raw-reslice-confirm-btn");
+    const cancelBtn = $("raw-reslice-cancel-btn");
+    if (confirmBtn) confirmBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
+    showAlert("");
+    try {
+      const res = await apiFetch(`/api/v1/raw-recordings/${encodeURIComponent(rawId)}/reslice`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (!state.token) return;
+      closeResliceRawConfirm();
+      const deletedIds = Array.isArray(res && res.deleted_session_ids) ? res.deleted_session_ids : [];
+      if (state.selectedSessionId && deletedIds.includes(state.selectedSessionId)) {
+        state.selectedSessionId = "";
+        state.selectedSessionDetail = null;
+        resetAudioPlayer();
+        clearVisibleSessionDetail();
+      }
+      state.liveRefreshBoostUntil = Date.now() + 60_000;
+      const deletedCount = Number(res && res.deleted_count) || deletedIds.length;
+      const newJobId = (res && res.slice_job && res.slice_job.job_id) || "";
+      showAlert(
+        `已清理 ${deletedCount} 个旧切场子会话并重新派发切场任务${newJobId ? ` (${newJobId})` : ""}，其他日期会话与声纹底库已保留。`,
+        "success"
+      );
+      await Promise.all([loadRawRecordings(), loadJobs()]);
+      scheduleLiveRefresh();
+    } catch (err) {
+      if (!state.token) return;
+      showAlert(`重新切场失败：${err.message}`);
+    } finally {
+      if (confirmBtn) confirmBtn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
+    }
   }
 
   async function loadInboxFailed({ silent = false } = {}) {
@@ -6079,6 +6352,17 @@
       state.pendingDeleteSessionTitle = "";
       $("detail-delete-confirm").classList.add("hidden");
     });
+    const detailSkipConfirmBtn = $("detail-skip-confirm-btn");
+    if (detailSkipConfirmBtn) detailSkipConfirmBtn.addEventListener("click", handleConfirmSkipSession);
+    const detailSkipCancelBtn = $("detail-skip-cancel-btn");
+    if (detailSkipCancelBtn) {
+      detailSkipCancelBtn.addEventListener("click", () => {
+        state.pendingSkipSessionId = "";
+        state.pendingSkipSessionTitle = "";
+        const box = $("detail-skip-confirm");
+        if (box) box.classList.add("hidden");
+      });
+    }
 
     $("detail-asset-select").addEventListener("change", (e) => {
       const detail = state.selectedSessionDetail;
@@ -6312,6 +6596,10 @@
     const jobsRetryFailedBtn = $("jobs-retry-failed-btn");
     if (jobsRetryFailedBtn) jobsRetryFailedBtn.addEventListener("click", retryAllFailedJobs);
     $("jobs-refresh-btn").addEventListener("click", () => loadJobs());
+    const jobsCancelConfirmBtn = $("jobs-cancel-confirm-btn");
+    if (jobsCancelConfirmBtn) jobsCancelConfirmBtn.addEventListener("click", handleConfirmCancelJob);
+    const jobsCancelCancelBtn = $("jobs-cancel-cancel-btn");
+    if (jobsCancelCancelBtn) jobsCancelCancelBtn.addEventListener("click", closeCancelJobConfirm);
 
     document.querySelectorAll("[data-raw-status]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -6324,6 +6612,10 @@
     });
     const rawRefreshBtn = $("raw-recordings-refresh-btn");
     if (rawRefreshBtn) rawRefreshBtn.addEventListener("click", () => loadRawRecordings());
+    const rawResliceConfirmBtn = $("raw-reslice-confirm-btn");
+    if (rawResliceConfirmBtn) rawResliceConfirmBtn.addEventListener("click", handleConfirmResliceRaw);
+    const rawResliceCancelBtn = $("raw-reslice-cancel-btn");
+    if (rawResliceCancelBtn) rawResliceCancelBtn.addEventListener("click", closeResliceRawConfirm);
     const inboxFailedRefreshBtn = $("inbox-failed-refresh-btn");
     if (inboxFailedRefreshBtn) inboxFailedRefreshBtn.addEventListener("click", () => loadInboxFailed());
 

@@ -540,7 +540,12 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		}),
 	}
 	if pipelineWorker != nil {
-		handlerOpts = append(handlerOpts, httpapi.WithJobsWake(pipelineWorker.Wake))
+		handlerOpts = append(handlerOpts,
+			httpapi.WithJobsWake(pipelineWorker.Wake),
+			httpapi.WithJobsCancel(func(jobIDs ...string) {
+				pipelineWorker.CancelJobs(jobIDs...)
+			}),
+		)
 	}
 	handler := httpapi.NewHandler(
 		ingestSvc,

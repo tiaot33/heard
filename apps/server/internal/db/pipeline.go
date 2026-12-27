@@ -107,6 +107,7 @@ type RawRecording struct {
 	TimestampTrusted bool
 	Status           string
 	EpisodeCount     int
+	AudioPruned      bool
 	CreatedAt        string
 	UpdatedAt        string
 }
@@ -1143,7 +1144,7 @@ func (s *Store) GetRawRecording(ctx context.Context, rawID string) (RawRecording
 		SELECT id, sha256, archive_sha256, storage_path, byte_size, original_filename,
 		       source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
 		       started_at, ended_at, duration_ms, title_hint, tags_json, meta_json,
-		       external_source, external_id, timestamp_trusted, status, episode_count,
+		       external_source, external_id, timestamp_trusted, status, episode_count, audio_pruned,
 		       created_at, updated_at
 		FROM raw_recordings
 		WHERE id = ?
@@ -1152,20 +1153,22 @@ func (s *Store) GetRawRecording(ctx context.Context, rawID string) (RawRecording
 
 func scanRawRecording(row interface{ Scan(...any) error }) (RawRecording, error) {
 	var (
-		rr        RawRecording
-		tsTrusted int
+		rr          RawRecording
+		tsTrusted   int
+		audioPruned int
 	)
 	err := row.Scan(
 		&rr.ID, &rr.SHA256, &rr.ArchiveSHA256, &rr.StoragePath, &rr.ByteSize, &rr.OriginalFilename,
 		&rr.SourceType, &rr.SourceApp, &rr.DeviceName, &rr.ChannelLayout, &rr.SampleRateHz, &rr.Codec,
 		&rr.StartedAt, &rr.EndedAt, &rr.DurationMs, &rr.TitleHint, &rr.TagsJSON, &rr.MetaJSON,
-		&rr.ExternalSource, &rr.ExternalID, &tsTrusted, &rr.Status, &rr.EpisodeCount,
+		&rr.ExternalSource, &rr.ExternalID, &tsTrusted, &rr.Status, &rr.EpisodeCount, &audioPruned,
 		&rr.CreatedAt, &rr.UpdatedAt,
 	)
 	if err != nil {
 		return RawRecording{}, err
 	}
 	rr.TimestampTrusted = tsTrusted != 0
+	rr.AudioPruned = audioPruned != 0
 	return rr, nil
 }
 
@@ -1191,7 +1194,7 @@ func (s *Store) CompleteSliceJob(ctx context.Context, p SliceCompletion) error {
 			SELECT id, sha256, archive_sha256, storage_path, byte_size, original_filename,
 			       source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
 			       started_at, ended_at, duration_ms, title_hint, tags_json, meta_json,
-			       external_source, external_id, timestamp_trusted, status, episode_count,
+			       external_source, external_id, timestamp_trusted, status, episode_count, audio_pruned,
 			       created_at, updated_at
 			FROM raw_recordings
 			WHERE id = ?

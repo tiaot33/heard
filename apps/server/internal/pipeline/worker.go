@@ -123,10 +123,17 @@ type workerRuntime struct {
 	voiceprint              VoiceprintConfig
 }
 
+type activeJobHandle struct {
+	leaseToken string
+	cancel     context.CancelCauseFunc
+}
+
 type Worker struct {
 	store                     *db.Store
 	dataDir                   string
 	runtime                   atomic.Pointer[workerRuntime]
+	activeMu                  sync.Mutex
+	activeJobs                map[string]activeJobHandle
 	correctionMaxWindowTokens int
 	asrLanguage               string
 	ffmpegBin                 string
@@ -303,6 +310,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	w := &Worker{
 		store:                     cfg.Store,
 		dataDir:                   cfg.DataDir,
+		activeJobs:                make(map[string]activeJobHandle),
 		correctionMaxWindowTokens: corrMaxWindowTokens,
 		asrLanguage:               cmp.Or(strings.TrimSpace(cfg.ASRLanguage), "zh"),
 		ffmpegBin:                 cmp.Or(strings.TrimSpace(cfg.FFmpegBin), "ffmpeg"),
@@ -366,6 +374,67 @@ func (w *Worker) Wake() {
 	}
 }
 
+func (w *Worker) registerActiveJob(jobID, leaseToken string, cancel context.CancelCauseFunc) {
+	if w == nil || jobID == "" || cancel == nil {
+		return
+	}
+	w.activeMu.Lock()
+	if w.activeJobs == nil {
+		w.activeJobs = make(map[string]activeJobHandle)
+	}
+	w.activeJobs[jobID] = activeJobHandle{
+		leaseToken: leaseToken,
+		cancel:     cancel,
+	}
+	w.activeMu.Unlock()
+}
+
+func (w *Worker) unregisterActiveJob(jobID, leaseToken string) {
+	if w == nil || jobID == "" {
+		return
+	}
+	w.activeMu.Lock()
+	if cur, ok := w.activeJobs[jobID]; ok && cur.leaseToken == leaseToken {
+		delete(w.activeJobs, jobID)
+	}
+	w.activeMu.Unlock()
+}
+
+// CancelJob immediately cancels an in-flight job running in this worker with
+// db.ErrLeaseLost so downstream ASR/FFmpeg/LLM requests abort within milliseconds
+// and the worker will never overwrite DB state back to queued/failed/done.
+func (w *Worker) CancelJob(jobID string) bool {
+	if w == nil {
+		return false
+	}
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return false
+	}
+	w.activeMu.Lock()
+	h, ok := w.activeJobs[jobID]
+	w.activeMu.Unlock()
+	if !ok || h.cancel == nil {
+		return false
+	}
+	h.cancel(db.ErrLeaseLost)
+	return true
+}
+
+// CancelJobs cancels every matching in-flight job running in this worker.
+func (w *Worker) CancelJobs(jobIDs ...string) int {
+	if w == nil || len(jobIDs) == 0 {
+		return 0
+	}
+	var cancelled int
+	for _, id := range jobIDs {
+		if w.CancelJob(id) {
+			cancelled++
+		}
+	}
+	return cancelled
+}
+
 func (w *Worker) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for range w.workers {
@@ -387,7 +456,9 @@ func (w *Worker) runLoop(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				w.logger.Error("pipeline job processing error", "err", err)
+				if !errors.Is(err, db.ErrLeaseLost) {
+					w.logger.Error("pipeline job processing error", "err", err)
+				}
 			}
 			if !processed {
 				break
@@ -457,6 +528,8 @@ func (w *Worker) executeJob(ctx context.Context, rt *workerRuntime, job db.Job) 
 	}
 	jobCtx, cancelJob := context.WithCancelCause(ctx)
 	defer cancelJob(nil)
+	w.registerActiveJob(job.ID, job.LeaseToken, cancelJob)
+	defer w.unregisterActiveJob(job.ID, job.LeaseToken)
 
 	hbCtx, stopHB := context.WithCancel(context.Background())
 	var hbWg sync.WaitGroup
