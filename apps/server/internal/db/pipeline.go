@@ -310,6 +310,9 @@ func (s *Store) ClaimNextJobOfTypes(ctx context.Context, now time.Time, leaseTTL
 			return err
 		}
 
+		// Keep voiceprint jobs behind core pipeline work, then prioritize fresh jobs
+		// (attempts + defer_count == 0) and fewer-retried jobs over repeatedly failed/deferred
+		// ones so poison jobs from the same slice batch cannot starve fresh recordings.
 		rows, err := tx.QueryContext(ctx, `
 			SELECT j.id, COALESCE(j.session_id, ''), COALESCE(j.asset_id, ''), COALESCE(j.raw_recording_id, ''),
 			       j.job_type, j.status, j.stage, j.failed_stage,
@@ -323,7 +326,10 @@ func (s *Store) ClaimNextJobOfTypes(ctx context.Context, now time.Time, leaseTTL
 			      OR
 			      (j.status = 'processing' AND j.lease_until IS NOT NULL AND unixepoch(j.lease_until, 'subsec') <= unixepoch(?, 'subsec') + 1)
 			  )
-			ORDER BY CASE WHEN j.job_type = 'voiceprint' THEN 1 ELSE 0 END ASC, j.created_at ASC, j.id ASC
+			ORDER BY CASE WHEN j.job_type = 'voiceprint' THEN 1 ELSE 0 END ASC,
+			         (j.attempts + j.defer_count) ASC,
+			         j.created_at ASC,
+			         j.id ASC
 		`, nowStr, nowStr)
 		if err != nil {
 			return fmt.Errorf("select runnable jobs: %w", err)
@@ -709,7 +715,7 @@ func (s *Store) RequeueJob(ctx context.Context, jobID, leaseToken string, retryA
 	})
 }
 
-// DeferJob requeues a job after a transient compute-backend offline/busy/timeout
+// DeferJob requeues a job after a transient compute-backend offline/busy/unreachable
 // error without burning its permanent-failure attempts counter. Instead it
 // increments defer_count and schedules the next attempt via computeRetryAt.
 func (s *Store) DeferJob(ctx context.Context, jobID, leaseToken, lastErr string, now time.Time, computeRetryAt func(deferCount int) time.Time) (int, time.Time, error) {

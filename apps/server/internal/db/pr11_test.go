@@ -232,3 +232,110 @@ func TestRetryAllFailedJobsResetsJobsAndSkipsDuplicateVoiceprint(t *testing.T) {
 		t.Fatalf("raw_recording r1 status = %q, want queued", r1.Status)
 	}
 }
+
+func TestClaimNextJobOfTypesFreshBeforeRetriedAndDeferredPreservesVoiceprintOrder(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "heard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	base := time.Date(2026, 12, 20, 13, 0, 0, 0, time.UTC)
+	vpCreated := FormatTimestamp(base.Add(-time.Minute))
+	batchCreated := FormatTimestamp(base)
+
+	// Seed 4 transcribe jobs created at the exact same timestamp (mirroring a single slice batch)
+	// plus an older voiceprint job.
+	for _, id := range []string{"1", "2", "3", "4"} {
+		sessID := "s-" + id
+		assetID := "a-" + id
+		jobID := "j-0" + id
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+			VALUES (?, ?, 'offline_bean', ?, ?, 10000, ?, 'queued', ?, ?)
+		`, sessID, "Ep "+id, batchCreated, batchCreated, assetID, batchCreated, batchCreated); err != nil {
+			t.Fatalf("seed session %s: %v", sessID, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+			VALUES (?, ?, 'primary', 'offline_bean', 'mono_mixed', ?, ?, 10000, ?, 100, ?, '{}', ?)
+		`, assetID, sessID, batchCreated, batchCreated, "sha-"+id, "archive/2026/12/"+id+".ogg", batchCreated); err != nil {
+			t.Fatalf("seed asset %s: %v", assetID, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, created_at, updated_at)
+			VALUES (?, ?, ?, 'transcribe', 'queued', 'queued', 0, 3, ?, ?)
+		`, jobID, sessID, assetID, batchCreated, batchCreated); err != nil {
+			t.Fatalf("seed job %s: %v", jobID, err)
+		}
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, created_at, updated_at)
+		VALUES ('j-vp-old', 's-1', 'a-1', 'voiceprint', 'queued', 'queued', 0, 3, ?, ?)
+	`, vpCreated, vpCreated); err != nil {
+		t.Fatalf("seed voiceprint job: %v", err)
+	}
+
+	types := []string{"slice", "transcribe", "voiceprint"}
+	cur := base
+
+	// 1. Claim j-01 and requeue it (attempts=1, defer_count=0) with backoff already expired at cur+2s.
+	j1, ok, err := store.ClaimNextJobOfTypes(ctx, cur, 5*time.Minute, types)
+	if err != nil || !ok || j1.ID != "j-01" {
+		t.Fatalf("claim 1 = (%+v, %v, %v), want j-01", j1, ok, err)
+	}
+	if err := store.RequeueJob(ctx, j1.ID, j1.LeaseToken, cur.Add(time.Second), "timeout", cur); err != nil {
+		t.Fatalf("RequeueJob j-01: %v", err)
+	}
+
+	// 2. Claim j-02 and defer it (attempts=0, defer_count=1) with backoff already expired at cur+2s.
+	j2, ok, err := store.ClaimNextJobOfTypes(ctx, cur, 5*time.Minute, types)
+	if err != nil || !ok || j2.ID != "j-02" {
+		t.Fatalf("claim 2 = (%+v, %v, %v), want j-02", j2, ok, err)
+	}
+	if _, _, err := store.DeferJob(ctx, j2.ID, j2.LeaseToken, "busy", cur, func(_ int) time.Time {
+		return cur.Add(time.Second)
+	}); err != nil {
+		t.Fatalf("DeferJob j-02: %v", err)
+	}
+
+	// Advance past both backoffs: fresh j-03 and j-04 MUST be claimed before retried j-01 or deferred j-02.
+	cur = cur.Add(5 * time.Second)
+	j3, ok, err := store.ClaimNextJobOfTypes(ctx, cur, 5*time.Minute, types)
+	if err != nil || !ok || j3.ID != "j-03" {
+		t.Fatalf("claim 3 = (%+v, %v, %v), want fresh j-03 before j-01/j-02", j3, ok, err)
+	}
+	j4, ok, err := store.ClaimNextJobOfTypes(ctx, cur, 5*time.Minute, types)
+	if err != nil || !ok || j4.ID != "j-04" {
+		t.Fatalf("claim 4 = (%+v, %v, %v), want fresh j-04 before j-01/j-02", j4, ok, err)
+	}
+
+	// Next, j-01 (attempts+defer=1) comes before j-02 (attempts+defer=1) by FIFO id, and both still preempt j-vp-old.
+	j1Retry, ok, err := store.ClaimNextJobOfTypes(ctx, cur, 5*time.Minute, types)
+	if err != nil || !ok || j1Retry.ID != "j-01" || j1Retry.Attempts != 2 {
+		t.Fatalf("claim 5 = (%+v, %v, %v), want j-01 attempt 2", j1Retry, ok, err)
+	}
+	if err := store.RequeueJob(ctx, j1Retry.ID, j1Retry.LeaseToken, cur.Add(time.Second), "timeout 2", cur); err != nil {
+		t.Fatalf("RequeueJob j-01 attempt 2: %v", err)
+	}
+
+	// Advance past j-01's backoff: j-02 (sum=1) MUST run before j-01 (sum=2).
+	cur = cur.Add(5 * time.Second)
+	j2Retry, ok, err := store.ClaimNextJobOfTypes(ctx, cur, 5*time.Minute, types)
+	if err != nil || !ok || j2Retry.ID != "j-02" {
+		t.Fatalf("claim 6 = (%+v, %v, %v), want j-02 (sum=1) before j-01 (sum=2)", j2Retry, ok, err)
+	}
+
+	// Even with attempts=2, transcribe job j-01 MUST still preempt older fresh voiceprint job j-vp-old.
+	j1Third, ok, err := store.ClaimNextJobOfTypes(ctx, cur, 5*time.Minute, types)
+	if err != nil || !ok || j1Third.ID != "j-01" || j1Third.Attempts != 3 {
+		t.Fatalf("claim 7 = (%+v, %v, %v), want j-01 attempt 3 before j-vp-old", j1Third, ok, err)
+	}
+
+	// Only after all transcribe jobs are out of the queue is j-vp-old claimed.
+	jVP, ok, err := store.ClaimNextJobOfTypes(ctx, cur, 5*time.Minute, types)
+	if err != nil || !ok || jVP.ID != "j-vp-old" {
+		t.Fatalf("claim 8 = (%+v, %v, %v), want j-vp-old", jVP, ok, err)
+	}
+}
