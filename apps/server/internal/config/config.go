@@ -39,14 +39,22 @@ const (
 	DefaultFFmpegBin                 = "ffmpeg"
 	DefaultCorrectionMaxWindowTokens = 32000
 	DefaultCorrectionAudioMode       = "auto"
-	DefaultVADMode                   = "auto"
-	DefaultVADMinDuration            = 20 * time.Minute
-	DefaultVADSileroThreshold        = 0.5
-	DefaultVADMinGap                 = 3 * time.Minute
-	DefaultVADMaxEpisodeDuration     = 45 * time.Minute
-	DefaultVADMinSpeechDuration      = 2 * time.Second
-	DefaultVADPadding                = 500 * time.Millisecond
-	DefaultVADFFmpegNoiseDB          = -35.0
+	DefaultVADMode                         = "auto"
+	DefaultVADMinDuration                  = 20 * time.Minute
+	DefaultVADSileroThreshold              = 0.5
+	DefaultVADMinGap                       = 3 * time.Minute
+	DefaultVADMaxEpisodeDuration           = 45 * time.Minute
+	DefaultVADMinSpeechDuration            = 2 * time.Second
+	DefaultVADPadding                      = 500 * time.Millisecond
+	DefaultVADFFmpegNoiseDB                = -35.0
+	DefaultVADNearfieldAbsDB               = -26.0
+	DefaultVADNearfieldSNRDB               = 10.0
+	DefaultVADNearfieldMinLoudDuration     = 400 * time.Millisecond
+	DefaultVADNearfieldWindow              = 18 * time.Second
+	DefaultVADNearfieldNoiseWindow         = 45 * time.Second
+	DefaultOfflineBeanVADMinGap            = 75 * time.Second
+	DefaultOfflineBeanVADMaxEpisodeDuration = 20 * time.Minute
+	DefaultOfflineBeanVADMinSpeechDuration = 6 * time.Second
 	DefaultShortEpisodeMaxDuration   = 60 * time.Second
 	DefaultPlaudAPIBaseURL           = "https://platform.plaud.ai/developer/api"
 	DefaultPlaudPollInterval         = 5 * time.Minute
@@ -85,6 +93,25 @@ type ResolvedONNX struct {
 	VADModel     string
 	SpeakerModel string
 	Threads      int
+}
+
+// VADSourceOverride overrides episode-slicing thresholds for a specific source_type
+// (e.g. compact defaults for offline_bean vs relaxed defaults for manual_import).
+type VADSourceOverride struct {
+	MinGap             *time.Duration
+	MaxEpisodeDuration *time.Duration
+	MinSpeechDuration  *time.Duration
+}
+
+// DefaultVADSourceOverrides returns the built-in per-source VAD slicing overrides.
+func DefaultVADSourceOverrides() map[string]VADSourceOverride {
+	return map[string]VADSourceOverride{
+		"offline_bean": {
+			MinGap:             new(DefaultOfflineBeanVADMinGap),
+			MaxEpisodeDuration: new(DefaultOfflineBeanVADMaxEpisodeDuration),
+			MinSpeechDuration:  new(DefaultOfflineBeanVADMinSpeechDuration),
+		},
+	}
 }
 
 // OptionalFloat represents an optional floating-point LLM parameter with three states:
@@ -183,15 +210,21 @@ type Config struct {
 	ONNXSpeakerModel string
 	ONNXThreads      int
 
-	VADMode                   string
-	VADMinDuration            time.Duration
-	VADSileroThreshold        float64
-	VADMinGap                 time.Duration
-	VADMaxEpisodeDuration     time.Duration
-	VADMinSpeechDuration      time.Duration
-	VADPadding                time.Duration
-	VADFFmpegNoiseDB          float64
-	VADNearfieldFilterSources []string
+	VADMode                     string
+	VADMinDuration              time.Duration
+	VADSileroThreshold          float64
+	VADMinGap                   time.Duration
+	VADMaxEpisodeDuration       time.Duration
+	VADMinSpeechDuration        time.Duration
+	VADPadding                  time.Duration
+	VADFFmpegNoiseDB            float64
+	VADNearfieldFilterSources   []string
+	VADNearfieldAbsDB           float64
+	VADNearfieldSNRDB           float64
+	VADNearfieldMinLoudDuration time.Duration
+	VADNearfieldWindow          time.Duration
+	VADNearfieldNoiseWindow     time.Duration
+	VADSourceOverrides          map[string]VADSourceOverride
 
 	PlaudEnabled            bool
 	PlaudAPIBaseURL         string
@@ -1300,6 +1333,37 @@ func (c Config) Validate() error {
 	if math.IsNaN(c.VADFFmpegNoiseDB) || math.IsInf(c.VADFFmpegNoiseDB, 0) || c.VADFFmpegNoiseDB < -90 || c.VADFFmpegNoiseDB > -5 {
 		errs = append(errs, errors.New("HEARD_VAD_FFMPEG_NOISE_DB must be between -90 and -5"))
 	}
+	if math.IsNaN(c.VADNearfieldAbsDB) || math.IsInf(c.VADNearfieldAbsDB, 0) || c.VADNearfieldAbsDB < -90 || c.VADNearfieldAbsDB > 0 {
+		errs = append(errs, errors.New("HEARD_VAD_NEARFIELD_ABS_DB must be between -90 and 0"))
+	}
+	if math.IsNaN(c.VADNearfieldSNRDB) || math.IsInf(c.VADNearfieldSNRDB, 0) || c.VADNearfieldSNRDB < 0 || c.VADNearfieldSNRDB > 60 {
+		errs = append(errs, errors.New("HEARD_VAD_NEARFIELD_SNR_DB must be between 0 and 60"))
+	}
+	if c.VADNearfieldMinLoudDuration < 0 || c.VADNearfieldMinLoudDuration > 30*time.Second {
+		errs = append(errs, errors.New("HEARD_VAD_NEARFIELD_MIN_LOUD_DURATION must be between 0s and 30s"))
+	}
+	if c.VADNearfieldWindow < 0 || c.VADNearfieldWindow > 5*time.Minute {
+		errs = append(errs, errors.New("HEARD_VAD_NEARFIELD_WINDOW must be between 0s and 5m"))
+	}
+	if c.VADNearfieldNoiseWindow < 5*time.Second || c.VADNearfieldNoiseWindow > 10*time.Minute {
+		errs = append(errs, errors.New("HEARD_VAD_NEARFIELD_NOISE_WINDOW must be between 5s and 10m"))
+	}
+	for src, ov := range c.VADSourceOverrides {
+		norm := strings.ToLower(strings.TrimSpace(src))
+		if norm == "" {
+			errs = append(errs, errors.New("vad.source_overrides key must not be empty"))
+			continue
+		}
+		if ov.MinGap != nil && *ov.MinGap <= 0 {
+			errs = append(errs, fmt.Errorf("vad.source_overrides.%s.min_gap must be positive", norm))
+		}
+		if ov.MaxEpisodeDuration != nil && *ov.MaxEpisodeDuration <= 0 {
+			errs = append(errs, fmt.Errorf("vad.source_overrides.%s.max_episode_duration must be positive", norm))
+		}
+		if ov.MinSpeechDuration != nil && *ov.MinSpeechDuration < 0 {
+			errs = append(errs, fmt.Errorf("vad.source_overrides.%s.min_speech_duration must be >= 0", norm))
+		}
+	}
 
 	if c.PlaudPollInterval <= 0 {
 		errs = append(errs, errors.New("HEARD_PLAUD_POLL_INTERVAL must be positive"))
@@ -1569,6 +1633,12 @@ func defaultConfig() Config {
 		VADMinSpeechDuration:           DefaultVADMinSpeechDuration,
 		VADPadding:                     DefaultVADPadding,
 		VADFFmpegNoiseDB:               DefaultVADFFmpegNoiseDB,
+		VADNearfieldAbsDB:              DefaultVADNearfieldAbsDB,
+		VADNearfieldSNRDB:              DefaultVADNearfieldSNRDB,
+		VADNearfieldMinLoudDuration:    DefaultVADNearfieldMinLoudDuration,
+		VADNearfieldWindow:             DefaultVADNearfieldWindow,
+		VADNearfieldNoiseWindow:        DefaultVADNearfieldNoiseWindow,
+		VADSourceOverrides:             DefaultVADSourceOverrides(),
 		PlaudAPIBaseURL:                DefaultPlaudAPIBaseURL,
 		PlaudPollInterval:              DefaultPlaudPollInterval,
 		AnkerLarkBin:                   DefaultAnkerLarkBin,
@@ -1989,6 +2059,21 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	if v, ok := lookupNonEmptyEnv(lookupEnv, "HEARD_VAD_NEARFIELD_FILTER_SOURCES"); ok {
 		cfg.VADNearfieldFilterSources = NormalizeSourceTypeList([]string{v})
 	}
+	if err := applyEnvFloat64("HEARD_VAD_NEARFIELD_ABS_DB", &cfg.VADNearfieldAbsDB); err != nil {
+		return err
+	}
+	if err := applyEnvFloat64("HEARD_VAD_NEARFIELD_SNR_DB", &cfg.VADNearfieldSNRDB); err != nil {
+		return err
+	}
+	if err := applyEnvDuration("HEARD_VAD_NEARFIELD_MIN_LOUD_DURATION", &cfg.VADNearfieldMinLoudDuration); err != nil {
+		return err
+	}
+	if err := applyEnvDuration("HEARD_VAD_NEARFIELD_WINDOW", &cfg.VADNearfieldWindow); err != nil {
+		return err
+	}
+	if err := applyEnvDuration("HEARD_VAD_NEARFIELD_NOISE_WINDOW", &cfg.VADNearfieldNoiseWindow); err != nil {
+		return err
+	}
 
 	if err := applyEnvBool("HEARD_PLAUD_ENABLED", &cfg.PlaudEnabled); err != nil {
 		return err
@@ -2233,6 +2318,16 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, ov flagOverrides, visited ma
 			cfg.VADFFmpegNoiseDB = flagCfg.VADFFmpegNoiseDB
 		case "vad-nearfield-filter-sources":
 			cfg.VADNearfieldFilterSources = NormalizeSourceTypeList([]string{ov.vadNearfieldSources})
+		case "vad-nearfield-abs-db":
+			cfg.VADNearfieldAbsDB = flagCfg.VADNearfieldAbsDB
+		case "vad-nearfield-snr-db":
+			cfg.VADNearfieldSNRDB = flagCfg.VADNearfieldSNRDB
+		case "vad-nearfield-min-loud-duration":
+			cfg.VADNearfieldMinLoudDuration = flagCfg.VADNearfieldMinLoudDuration
+		case "vad-nearfield-window":
+			cfg.VADNearfieldWindow = flagCfg.VADNearfieldWindow
+		case "vad-nearfield-noise-window":
+			cfg.VADNearfieldNoiseWindow = flagCfg.VADNearfieldNoiseWindow
 		case "plaud-enabled":
 			cfg.PlaudEnabled = flagCfg.PlaudEnabled
 		case "plaud-api-base":
@@ -2449,7 +2544,12 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, ov *flagOverrides) {
 	fs.DurationVar(&cfg.VADMinSpeechDuration, "vad-min-speech-duration", cfg.VADMinSpeechDuration, "Minimum active speech duration required to keep an episode")
 	fs.DurationVar(&cfg.VADPadding, "vad-padding", cfg.VADPadding, "Padding added around detected speech segments")
 	fs.Float64Var(&cfg.VADFFmpegNoiseDB, "vad-ffmpeg-noise-db", cfg.VADFFmpegNoiseDB, "FFmpeg silencedetect noise floor in dB (-90..-5)")
-	fs.StringVar(&ov.vadNearfieldSources, "vad-nearfield-filter-sources", "", "Comma-separated source_type list enabling local-infer acoustic near-field filtering (e.g. offline_bean)")
+	fs.StringVar(&ov.vadNearfieldSources, "vad-nearfield-filter-sources", "", "Comma-separated source_type list enabling server-side acoustic near-field filtering (e.g. offline_bean)")
+	fs.Float64Var(&cfg.VADNearfieldAbsDB, "vad-nearfield-abs-db", cfg.VADNearfieldAbsDB, "Near-field anchor absolute p90 loudness floor in dBFS (-90..0)")
+	fs.Float64Var(&cfg.VADNearfieldSNRDB, "vad-nearfield-snr-db", cfg.VADNearfieldSNRDB, "Near-field anchor minimum relative SNR above local p20 noise floor in dB (0..60)")
+	fs.DurationVar(&cfg.VADNearfieldMinLoudDuration, "vad-nearfield-min-loud-duration", cfg.VADNearfieldMinLoudDuration, "Minimum sustained duration meeting dual threshold for near-field anchors")
+	fs.DurationVar(&cfg.VADNearfieldWindow, "vad-nearfield-window", cfg.VADNearfieldWindow, "Half-width keep window around each near-field anchor")
+	fs.DurationVar(&cfg.VADNearfieldNoiseWindow, "vad-nearfield-noise-window", cfg.VADNearfieldNoiseWindow, "Sliding window duration for local p20 noise floor estimation")
 	fs.BoolVar(&cfg.PlaudEnabled, "plaud-enabled", cfg.PlaudEnabled, "Enable Plaud V2 incremental pull sync")
 	fs.StringVar(&cfg.PlaudAPIBaseURL, "plaud-api-base", cfg.PlaudAPIBaseURL, "Plaud Developer API base URL")
 	fs.StringVar(&cfg.PlaudReadAPIBaseURL, "plaud-read-api-base", cfg.PlaudReadAPIBaseURL, "Optional Plaud V2 read API base URL override")

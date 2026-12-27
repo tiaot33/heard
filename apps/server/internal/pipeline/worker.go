@@ -695,9 +695,10 @@ func (w *Worker) runSliceJob(ctx context.Context, rt *workerRuntime, job db.Job)
 	}
 	rawEnd := rawStart.Add(time.Duration(totalDurMs) * time.Millisecond)
 
+	sliceVADCfg := rt.vad.ForSourceType(raw.SourceType)
 	detector := w.vadDetector
 	if detector == nil {
-		detector, err = NewVADDetector(rt.vad, w.ffmpegBin, w.logger)
+		detector, err = NewVADDetector(sliceVADCfg, w.ffmpegBin, w.logger)
 		if err != nil {
 			return err
 		}
@@ -707,7 +708,7 @@ func (w *Worker) runSliceJob(ctx context.Context, rt *workerRuntime, job db.Job)
 		return err
 	}
 	vadCtx := ctx
-	if rt.vad.ShouldNearfieldFilter(raw.SourceType) {
+	if sliceVADCfg.ShouldNearfieldFilter(raw.SourceType) {
 		vadCtx = WithVADNearfieldFilter(ctx, true)
 	}
 	speechSegs, err := detector.DetectSpeech(vadCtx, audioPath, totalDurMs)
@@ -718,7 +719,7 @@ func (w *Worker) runSliceJob(ctx context.Context, rt *workerRuntime, job db.Job)
 	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "slicing", w.now()); err != nil {
 		return err
 	}
-	episodes := BuildEpisodes(speechSegs, totalDurMs, rt.vad)
+	episodes := BuildEpisodes(speechSegs, totalDurMs, sliceVADCfg)
 
 	defaultKind := db.SessionKindConversation
 	if raw.SourceType == "phone_memo" {
@@ -937,8 +938,26 @@ func (w *Worker) runPipeline(ctx context.Context, rt *workerRuntime, job db.Job)
 						}
 					}
 				}
-				rawSegs = w.stitchMultiWindowSpeakers(ctx, rt, sess, asset, ChannelMixed, offsetMs, rawSegs)
-				assetSegments := NormalizeMixedSegments(job.SessionID, rawSegs, nowStr)
+				if nearfieldFilter && len(rawSegs) > 0 {
+					rawSegs = w.filterSingleTrackNearfield(ctx, rt, sess, asset, asrPath, clipDurMs, rawSegs)
+				}
+				previewSegments := NormalizeMixedSegments(job.SessionID, rawSegs, nowStr)
+				isEmptyTranscript, emptyReason := ClassifyEmptyTranscript(previewSegments)
+				if isEmptyTranscript {
+					cleaned, cleanupErr := w.tryCleanupEmptySession(ctx, job, sess, asset, emptyReason, true)
+					if cleanupErr != nil {
+						return cleanupErr
+					}
+					if cleaned {
+						return nil
+					}
+				} else {
+					rawSegs = w.stitchMultiWindowSpeakers(ctx, rt, sess, asset, ChannelMixed, offsetMs, rawSegs)
+				}
+				assetSegments := previewSegments
+				if !isEmptyTranscript {
+					assetSegments = NormalizeMixedSegments(job.SessionID, rawSegs, nowStr)
+				}
 				for i := range assetSegments {
 					assetSegments[i].AssetID = asset.ID
 					assetSegments[i].StartMs += offsetMs
@@ -960,6 +979,18 @@ func (w *Worker) runPipeline(ctx context.Context, rt *workerRuntime, job db.Job)
 				if metaErr := w.store.UpdateSessionProcessingMetadata(ctx, job.SessionID, rt.asrProviderName, "", w.now()); metaErr != nil {
 					w.logger.Warn("record session asr_provider failed", "session_id", job.SessionID, "err", metaErr)
 				}
+			}
+		}
+	}
+
+	if snap.AllPrimaryDone {
+		if isEmpty, reason := ClassifyEmptyTranscript(snap.Segments); isEmpty {
+			cleaned, cleanupErr := w.tryCleanupEmptySession(ctx, job, snap.Session, asset, reason, false)
+			if cleanupErr != nil {
+				return cleanupErr
+			}
+			if cleaned {
+				return nil
 			}
 		}
 	}

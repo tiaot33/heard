@@ -214,16 +214,28 @@ type onnxFileConfig struct {
 	Threads      *int    `yaml:"threads"`
 }
 
+type vadSourceOverrideFileConfig struct {
+	MinGap             *Duration `yaml:"min_gap"`
+	MaxEpisodeDuration *Duration `yaml:"max_episode_duration"`
+	MinSpeechDuration  *Duration `yaml:"min_speech_duration"`
+}
+
 type vadFileConfig struct {
-	Mode                   *string   `yaml:"mode"`
-	MinDuration            *Duration `yaml:"min_duration"`
-	SileroThreshold        *float64  `yaml:"silero_threshold"`
-	MinGap                 *Duration `yaml:"min_gap"`
-	MaxEpisodeDuration     *Duration `yaml:"max_episode_duration"`
-	MinSpeechDuration      *Duration `yaml:"min_speech_duration"`
-	Padding                *Duration `yaml:"padding"`
-	FFmpegNoiseDB          *float64  `yaml:"ffmpeg_noise_db"`
-	NearfieldFilterSources *[]string `yaml:"nearfield_filter_sources"`
+	Mode                     *string                                `yaml:"mode"`
+	MinDuration              *Duration                              `yaml:"min_duration"`
+	SileroThreshold          *float64                               `yaml:"silero_threshold"`
+	MinGap                   *Duration                              `yaml:"min_gap"`
+	MaxEpisodeDuration       *Duration                              `yaml:"max_episode_duration"`
+	MinSpeechDuration        *Duration                              `yaml:"min_speech_duration"`
+	Padding                  *Duration                              `yaml:"padding"`
+	FFmpegNoiseDB            *float64                               `yaml:"ffmpeg_noise_db"`
+	NearfieldFilterSources   *[]string                              `yaml:"nearfield_filter_sources"`
+	NearfieldAbsDB           *float64                               `yaml:"nearfield_abs_db"`
+	NearfieldSNRDB           *float64                               `yaml:"nearfield_snr_db"`
+	NearfieldMinLoudDuration *Duration                              `yaml:"nearfield_min_loud_duration"`
+	NearfieldWindow          *Duration                              `yaml:"nearfield_window"`
+	NearfieldNoiseWindow     *Duration                              `yaml:"nearfield_noise_window"`
+	SourceOverrides          map[string]vadSourceOverrideFileConfig `yaml:"source_overrides"`
 }
 
 type voiceprintFileConfig struct {
@@ -474,6 +486,24 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyValue(&cfg.VADFFmpegNoiseDB, v.FFmpegNoiseDB)
 		if v.NearfieldFilterSources != nil {
 			cfg.VADNearfieldFilterSources = NormalizeSourceTypeList(*v.NearfieldFilterSources)
+		}
+		applyValue(&cfg.VADNearfieldAbsDB, v.NearfieldAbsDB)
+		applyValue(&cfg.VADNearfieldSNRDB, v.NearfieldSNRDB)
+		applyDuration(&cfg.VADNearfieldMinLoudDuration, v.NearfieldMinLoudDuration)
+		applyDuration(&cfg.VADNearfieldWindow, v.NearfieldWindow)
+		applyDuration(&cfg.VADNearfieldNoiseWindow, v.NearfieldNoiseWindow)
+		if len(v.SourceOverrides) > 0 {
+			if cfg.VADSourceOverrides == nil {
+				cfg.VADSourceOverrides = make(map[string]VADSourceOverride, len(v.SourceOverrides))
+			}
+			for rawKey, srcOv := range v.SourceOverrides {
+				key := strings.ToLower(strings.TrimSpace(rawKey))
+				merged := cfg.VADSourceOverrides[key]
+				applyDurationPtr(&merged.MinGap, srcOv.MinGap)
+				applyDurationPtr(&merged.MaxEpisodeDuration, srcOv.MaxEpisodeDuration)
+				applyDurationPtr(&merged.MinSpeechDuration, srcOv.MinSpeechDuration)
+				cfg.VADSourceOverrides[key] = merged
+			}
 		}
 	}
 	if vp := f.Voiceprint; vp != nil {
