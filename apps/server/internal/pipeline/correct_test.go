@@ -824,3 +824,55 @@ func TestApplySparseCorrectionsHardSpeechAndSpeakerPrefixGuardrails(t *testing.T
 		}
 	}
 }
+
+func TestApplySparseCorrectionsPureTextRejectsHardSpeechOnLongSegments(t *testing.T) {
+	// Segments >= 38 runes stay well below exceedsRewriteLimit for a 13-rune "[Hard Speech]" edit,
+	// so pure-text rejection MUST be enforced explicitly rather than by rewrite-ratio accident.
+	seg0Text := "甲甲甲甲甲甲[Hard Speech]乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙"
+	seg1Text := "今天评审飞数妙计的时候，他说[hard speech]后面再继续核对服务配置和部署指标。"
+	if utf8.RuneCountInString(seg0Text) < 38 || utf8.RuneCountInString(seg1Text) < 38 {
+		t.Fatalf("test fixture segments must be >= 38 runes: seg0=%d seg1=%d",
+			utf8.RuneCountInString(seg0Text), utf8.RuneCountInString(seg1Text))
+	}
+
+	window := []db.TranscriptSegment{
+		{Seq: 0, SpeakerLabel: "spk_0", StartMs: 0, EndMs: 5000, Text: seg0Text},
+		{Seq: 1, SpeakerLabel: "spk_1", StartMs: 5000, EndMs: 12000, Text: seg1Text},
+	}
+
+	pureEdits := []provider.CorrectionEdit{
+		{Seq: 0, From: "[Hard Speech]", To: "模型编造的话"},
+		{Seq: 1, From: "[hard speech]", To: "编造的内容"},
+		// Wrapping [Hard Speech] with adjacent chars must not bypass the pure-text guard.
+		{Seq: 1, From: "说[hard speech]后", To: "说编造内容后"},
+		// Unrelated typo in the same long segment must still be allowed.
+		{Seq: 1, From: "飞数妙计", To: "飞书妙记"},
+	}
+
+	applied, confirmed, rejected := applySparseCorrectionsWithGlossary(window, pureEdits, false)
+	if _, ok := applied[0]; ok {
+		t.Fatalf("pure-text mode must reject [Hard Speech] edit on long segment, got %q", applied[0])
+	}
+	wantSeg1 := "今天评审飞书妙记的时候，他说[hard speech]后面再继续核对服务配置和部署指标。"
+	if applied[1] != wantSeg1 {
+		t.Fatalf("applied[1] = %q, want %q", applied[1], wantSeg1)
+	}
+	if rejected != 3 {
+		t.Fatalf("rejected = %d, want 3", rejected)
+	}
+	if len(confirmed) != 1 || confirmed[0] != (provider.GlossaryEntry{From: "飞数妙计", To: "飞书妙记"}) {
+		t.Fatalf("pure-text [Hard Speech] must never pollute SessionGlossary; got %+v", confirmed)
+	}
+
+	// Audio-grounded mode still permits bounded [Hard Speech] restoration without glossary pollution.
+	audioApplied, audioConfirmed, audioRejected := applySparseCorrectionsWithGlossary(window[:1], []provider.CorrectionEdit{
+		{Seq: 0, From: "[Hard Speech]", To: "已经完成线上发布"},
+	}, true)
+	wantAudioSeg0 := "甲甲甲甲甲甲已经完成线上发布乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙"
+	if audioApplied[0] != wantAudioSeg0 || audioRejected != 0 {
+		t.Fatalf("audio-grounded restore failed: applied=%+v rejected=%d", audioApplied, audioRejected)
+	}
+	if len(audioConfirmed) != 0 {
+		t.Fatalf("audio-grounded [Hard Speech] restore must not pollute SessionGlossary: %+v", audioConfirmed)
+	}
+}

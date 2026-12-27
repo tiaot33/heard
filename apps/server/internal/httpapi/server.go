@@ -508,10 +508,15 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	// Drain multipart epilogue so MaxBytesReader enforces maxUploadBytes over the full body.
 	if _, drainErr := io.Copy(io.Discard, idleBody); drainErr != nil {
+		idleBody.clearDeadline()
 		status, msg := classifyUploadReadError(r.Context(), drainErr, idleBody.timedOut, "failed reading request body")
 		writeError(w, status, msg)
 		return
 	}
+	// Clear the upload read deadline as soon as the body is fully read/drained so
+	// post-body validation, DB writes, and response writes never trip a stale read
+	// timeout on net/http's keep-alive background reader.
+	idleBody.clearDeadline()
 
 	if !hasMeta {
 		writeError(w, http.StatusBadRequest, "missing required meta part")
@@ -549,15 +554,31 @@ type uploadIdleDeadlineReader struct {
 	rc          *http.ResponseController
 	idleTimeout time.Duration
 	timedOut    bool
+	eof         bool
+}
+
+func (u *uploadIdleDeadlineReader) clearDeadline() {
+	if u.rc != nil {
+		_ = u.rc.SetReadDeadline(time.Time{})
+	}
 }
 
 func (u *uploadIdleDeadlineReader) Read(p []byte) (int, error) {
+	if u.eof {
+		return 0, io.EOF
+	}
 	if u.idleTimeout > 0 && u.rc != nil {
 		_ = u.rc.SetReadDeadline(time.Now().Add(u.idleTimeout))
 	}
 	n, err := u.r.Read(p)
-	if err != nil && isTimeoutError(err) {
-		u.timedOut = true
+	if err != nil {
+		if isTimeoutError(err) {
+			u.timedOut = true
+		}
+		if errors.Is(err, io.EOF) {
+			u.eof = true
+			u.clearDeadline()
+		}
 	}
 	return n, err
 }

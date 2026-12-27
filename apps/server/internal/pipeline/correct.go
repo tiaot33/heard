@@ -530,6 +530,10 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 			rejected++
 			continue
 		}
+		if !audioAttached && containsHardSpeechPlaceholder(edit.From) {
+			rejected++
+			continue
+		}
 		hardSpeech := audioAttached && isHardSpeechPlaceholder(edit.From)
 		fromRunes := utf8.RuneCountInString(edit.From)
 		toRunes := utf8.RuneCountInString(edit.To)
@@ -672,7 +676,7 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 				continue
 			}
 			recordedEdit[sp.editID] = true
-			if sp.hardSpeech {
+			if sp.hardSpeech || containsHardSpeechPlaceholder(sp.from) {
 				continue
 			}
 			normFrom := strings.TrimSpace(sp.from)
@@ -694,6 +698,10 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 
 func isHardSpeechPlaceholder(s string) bool {
 	return strings.EqualFold(strings.TrimSpace(s), "[hard speech]")
+}
+
+func containsHardSpeechPlaceholder(s string) bool {
+	return strings.Contains(strings.ToLower(s), "[hard speech]")
 }
 
 func introducesSpeakerOrSeqPrefix(from, to string, windowSpeakers map[string]struct{}) bool {

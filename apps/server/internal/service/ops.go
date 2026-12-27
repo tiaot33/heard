@@ -398,14 +398,13 @@ func (s *Service) AssignSessionSpeaker(ctx context.Context, sessionID, speakerLa
 		}
 
 		var retroCreated int
-		if s.voiceprintEnabled() {
-			vpModelID := s.voiceprintModelID()
-			promotedModels, err := db.PromoteSpeakerEmbeddingTx(ctx, tx, sessionID, speakerLabel, speakerID, vpModelID, s.maxSamplesPerSpeaker())
+		if vpSnap := s.voiceprintSnapshot(); vpSnap.enabled && vpSnap.modelID != "" {
+			promotedModels, err := db.PromoteSpeakerEmbeddingTx(ctx, tx, sessionID, speakerLabel, speakerID, vpSnap.modelID, vpSnap.maxSamplesPerSpeaker())
 			if err != nil {
 				return err
 			}
 			if len(promotedModels) > 0 {
-				retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, vpModelID, s.voiceprintConfig().Thresholds, nowStr)
+				retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, vpSnap.modelID, vpSnap.cfg.Thresholds, nowStr)
 				if err != nil {
 					return err
 				}
