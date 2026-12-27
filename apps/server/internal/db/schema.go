@@ -963,6 +963,179 @@ func migrateLegacyVoiceprintData(ctx context.Context, conn *sql.Conn) error {
 		}
 	}
 
+	if err := migrateLegacyWeSpeakerModelID(ctx, conn); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+const (
+	canonicalWeSpeakerModelID      = "wespeaker-cnceleb-resnet34-lm-v1"
+	legacyWeSpeakerModelIDFilename = "cnceleb_resnet34_LM"
+	legacyWeSpeakerModelIDHelper   = "wespeaker-cnceleb-resnet34-lm"
+	canonicalWeSpeakerDim          = 256
+)
+
+// migrateLegacyWeSpeakerModelID idempotently normalizes historical WeSpeaker CN-Celeb
+// ResNet34-LM model IDs ("cnceleb_resnet34_LM" from pre-consolidation Go filename derivation
+// and "wespeaker-cnceleb-resnet34-lm" from older onnx-helper defaults) to the unified
+// canonical ID "wespeaker-cnceleb-resnet34-lm-v1" so existing verified speaker libraries
+// keep matching seamlessly after upgrade.
+func migrateLegacyWeSpeakerModelID(ctx context.Context, conn *sql.Conn) error {
+	// 1. Merge legacy revocations into the canonical model_id first so revoked samples
+	//    cannot be revived when normalizing embeddings below.
+	if _, err := conn.ExecContext(ctx, `
+		INSERT INTO voiceprint_revocations (session_id, speaker_label, model_id, created_at)
+		SELECT session_id, speaker_label, ?, MAX(created_at)
+		FROM voiceprint_revocations
+		WHERE model_id IN (?, ?)
+		GROUP BY session_id, speaker_label
+		ON CONFLICT (session_id, speaker_label, model_id) DO UPDATE SET
+			created_at = CASE
+				WHEN excluded.created_at > voiceprint_revocations.created_at THEN excluded.created_at
+				ELSE voiceprint_revocations.created_at
+			END
+	`, canonicalWeSpeakerModelID, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper); err != nil {
+		return fmt.Errorf("migrate legacy WeSpeaker voiceprint_revocations: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `
+		DELETE FROM voiceprint_revocations WHERE model_id IN (?, ?)
+	`, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper); err != nil {
+		return fmt.Errorf("delete migrated legacy WeSpeaker voiceprint_revocations: %w", err)
+	}
+
+	// 2. Drop legacy 256-dim embeddings whose (session_id, speaker_label) is already revoked
+	//    under the canonical model_id.
+	if _, err := conn.ExecContext(ctx, `
+		DELETE FROM speaker_embeddings
+		WHERE model_id IN (?, ?)
+		  AND dim = ?
+		  AND EXISTS (
+			SELECT 1 FROM voiceprint_revocations r
+			WHERE r.session_id = speaker_embeddings.session_id
+			  AND r.speaker_label = speaker_embeddings.speaker_label
+			  AND r.model_id = ?
+		  )
+	`, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper, canonicalWeSpeakerDim, canonicalWeSpeakerModelID); err != nil {
+		return fmt.Errorf("prune revoked legacy WeSpeaker embeddings: %w", err)
+	}
+
+	// 3. Normalize remaining legacy 256-dim embeddings best-first while resolving
+	//    UNIQUE (session_id, speaker_label, model_id) conflicts without losing verified rows.
+	type legacyEmbRow struct {
+		id           string
+		sessionID    string
+		speakerLabel string
+		verified     bool
+		hasSpeaker   bool
+	}
+	rows, err := conn.QueryContext(ctx, `
+		SELECT id, session_id, speaker_label, verified, speaker_id IS NOT NULL
+		FROM speaker_embeddings
+		WHERE model_id IN (?, ?) AND dim = ?
+		ORDER BY verified DESC,
+		         CASE WHEN speaker_id IS NOT NULL THEN 0 ELSE 1 END,
+		         quality_score DESC,
+		         created_at DESC,
+		         id DESC
+	`, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper, canonicalWeSpeakerDim)
+	if err != nil {
+		return fmt.Errorf("query legacy WeSpeaker embeddings: %w", err)
+	}
+	var legacyRows []legacyEmbRow
+	for rows.Next() {
+		var (
+			r             legacyEmbRow
+			verifiedInt   int
+			hasSpeakerInt int
+		)
+		if err := rows.Scan(&r.id, &r.sessionID, &r.speakerLabel, &verifiedInt, &hasSpeakerInt); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan legacy WeSpeaker embedding: %w", err)
+		}
+		r.verified = verifiedInt != 0
+		r.hasSpeaker = hasSpeakerInt != 0
+		legacyRows = append(legacyRows, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate legacy WeSpeaker embeddings: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close legacy WeSpeaker embeddings: %w", err)
+	}
+
+	for _, r := range legacyRows {
+		var (
+			canonID         string
+			canonVerified   int
+			canonHasSpeaker int
+		)
+		err := conn.QueryRowContext(ctx, `
+			SELECT id, verified, speaker_id IS NOT NULL
+			FROM speaker_embeddings
+			WHERE session_id = ? AND speaker_label = ? AND model_id = ?
+			LIMIT 1
+		`, r.sessionID, r.speakerLabel, canonicalWeSpeakerModelID).Scan(&canonID, &canonVerified, &canonHasSpeaker)
+		if errors.Is(err, sql.ErrNoRows) {
+			if _, err := conn.ExecContext(ctx, `
+				UPDATE speaker_embeddings SET model_id = ? WHERE id = ?
+			`, canonicalWeSpeakerModelID, r.id); err != nil {
+				return fmt.Errorf("normalize legacy WeSpeaker embedding %s: %w", r.id, err)
+			}
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("check canonical WeSpeaker embedding (%s/%s): %w", r.sessionID, r.speakerLabel, err)
+		}
+
+		// Canonical row already exists: prefer a verified+bound legacy row over an unverified/unbound canonical row.
+		if r.verified && r.hasSpeaker && (canonVerified == 0 || canonHasSpeaker == 0) {
+			if _, err := conn.ExecContext(ctx, `DELETE FROM speaker_embeddings WHERE id = ?`, canonID); err != nil {
+				return fmt.Errorf("replace unverified canonical WeSpeaker embedding %s: %w", canonID, err)
+			}
+			if _, err := conn.ExecContext(ctx, `
+				UPDATE speaker_embeddings SET model_id = ? WHERE id = ?
+			`, canonicalWeSpeakerModelID, r.id); err != nil {
+				return fmt.Errorf("promote verified legacy WeSpeaker embedding %s: %w", r.id, err)
+			}
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM speaker_embeddings WHERE id = ?`, r.id); err != nil {
+			return fmt.Errorf("delete duplicate legacy WeSpeaker embedding %s: %w", r.id, err)
+		}
+	}
+
+	// 4. Merge legacy voiceprint_attempts keeping the latest attempted_at + stage per session.
+	if _, err := conn.ExecContext(ctx, `
+		INSERT INTO voiceprint_attempts (session_id, model_id, stage, attempted_at)
+		SELECT session_id, ?, stage, attempted_at
+		FROM (
+			SELECT session_id, stage, attempted_at,
+			       ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY attempted_at DESC, model_id ASC) AS rn
+			FROM voiceprint_attempts
+			WHERE model_id IN (?, ?)
+		)
+		WHERE rn = 1
+		ON CONFLICT (session_id, model_id) DO UPDATE SET
+			stage = CASE
+				WHEN excluded.attempted_at > voiceprint_attempts.attempted_at THEN excluded.stage
+				ELSE voiceprint_attempts.stage
+			END,
+			attempted_at = CASE
+				WHEN excluded.attempted_at > voiceprint_attempts.attempted_at THEN excluded.attempted_at
+				ELSE voiceprint_attempts.attempted_at
+			END
+	`, canonicalWeSpeakerModelID, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper); err != nil {
+		return fmt.Errorf("migrate legacy WeSpeaker voiceprint_attempts: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `
+		DELETE FROM voiceprint_attempts WHERE model_id IN (?, ?)
+	`, legacyWeSpeakerModelIDFilename, legacyWeSpeakerModelIDHelper); err != nil {
+		return fmt.Errorf("delete migrated legacy WeSpeaker voiceprint_attempts: %w", err)
+	}
+
 	return nil
 }
 
