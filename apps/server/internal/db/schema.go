@@ -393,6 +393,26 @@ CREATE TABLE IF NOT EXISTS runtime_settings (
 	updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS usage_events (
+	id TEXT PRIMARY KEY,
+	created_at TEXT NOT NULL,
+	session_id TEXT,
+	job_id TEXT,
+	stage TEXT NOT NULL CHECK (stage IN ('asr', 'audio_refine', 'text_correct', 'summarize', 'embedding', 'relisten', 'digest')),
+	provider TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	audio_duration_ms INTEGER NOT NULL DEFAULT 0,
+	input_tokens INTEGER NOT NULL DEFAULT 0,
+	audio_input_tokens INTEGER NOT NULL DEFAULT 0,
+	output_tokens INTEGER NOT NULL DEFAULT 0,
+	reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+	cached_tokens INTEGER NOT NULL DEFAULT 0,
+	latency_ms INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'ok' CHECK (status IN ('ok', 'error', 'rate_limited', 'timeout')),
+	error_code TEXT NOT NULL DEFAULT '',
+	estimated_cost_usd REAL NOT NULL DEFAULT 0
+);
+
 `
 
 const schemaIndexesSQL = `
@@ -422,6 +442,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_speakers_single_self ON speakers(is_self) 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_active_voiceprint_session ON jobs(session_id) WHERE job_type = 'voiceprint' AND status IN ('queued', 'processing');
 CREATE INDEX IF NOT EXISTS idx_correction_glossary_to ON correction_glossary_hits(to_term, session_id);
 CREATE INDEX IF NOT EXISTS idx_hotword_suggestions_status_count ON hotword_suggestions(status, occurrence_count DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_events_created_at ON usage_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_usage_events_stage_created_at ON usage_events(stage, created_at);
+CREATE INDEX IF NOT EXISTS idx_usage_events_session_id ON usage_events(session_id);
 `
 
 func InitSchema(ctx context.Context, db *sql.DB) error {

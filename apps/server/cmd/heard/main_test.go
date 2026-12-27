@@ -1707,7 +1707,7 @@ func TestInFlightVoiceprintJobSurvivesRuntimeSwapToNewExtractor(t *testing.T) {
 		t.Fatalf("expected adopted modelID=vp-a, got %q", vpResolvedA.modelID)
 	}
 
-	worker, err := buildManagedPipelineWorker(cfgA, store, nil, vpResolvedA, voiceprint.MatchThresholds{}, config.ResolvedONNX{}, nil, slog.New(slog.DiscardHandler))
+	worker, err := buildManagedPipelineWorker(cfgA, store, nil, vpResolvedA, voiceprint.MatchThresholds{}, config.ResolvedONNX{}, nil, nil, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatalf("buildManagedPipelineWorker: %v", err)
 	}

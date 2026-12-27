@@ -193,6 +193,7 @@ func truncateTermToBudget(term string, maxRunes, maxTokens int) string {
 }
 
 type OpenAICompatASRConfig struct {
+	ProviderName            string
 	BaseURL                 string
 	APIKey                  string
 	AllowEmptyAPIKey        bool
@@ -206,6 +207,7 @@ type OpenAICompatASRConfig struct {
 }
 
 type OpenAICompatASR struct {
+	providerName            string
 	endpoint                string
 	apiKey                  string
 	model                   string
@@ -233,6 +235,7 @@ func NewOpenAICompatASR(cfg OpenAICompatASRConfig) (*OpenAICompatASR, error) {
 		client = &http.Client{Timeout: timeout}
 	}
 	return &OpenAICompatASR{
+		providerName:            cmp.Or(strings.TrimSpace(cfg.ProviderName), "openai_compat"),
 		endpoint:                endpointURL.String(),
 		apiKey:                  strings.TrimSpace(cfg.APIKey),
 		model:                   strings.TrimSpace(cfg.Model),
@@ -244,10 +247,19 @@ func NewOpenAICompatASR(cfg OpenAICompatASRConfig) (*OpenAICompatASR, error) {
 	}, nil
 }
 
+func (c *OpenAICompatASR) ProviderName() string {
+	return c.providerName
+}
+
+func (c *OpenAICompatASR) ModelName() string {
+	return c.model
+}
+
 type openAIASRResponse struct {
 	Error    jsontext.Value     `json:"error"`
 	Text     *string            `json:"text"`
 	Duration float64            `json:"duration"`
+	Usage    *openAIUsageRaw    `json:"usage"`
 	Segments *[]openAIASRSegRaw `json:"segments"`
 }
 
@@ -336,12 +348,27 @@ func parseOpenAIASRWords(rawWords []openAIASRWordRaw) []ASRWord {
 }
 
 func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegment, error) {
+	res, err := c.TranscribeWithUsage(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return res.Segments, nil
+}
+
+func (c *OpenAICompatASR) TranscribeWithUsage(ctx context.Context, req ASRRequest) (ASRResult, error) {
+	start := time.Now()
+	baseUsage := UsageMetadata{
+		Provider: c.providerName,
+		Model:    c.model,
+	}
 	if strings.TrimSpace(req.AudioPath) == "" {
-		return nil, errors.New("audio path is required")
+		baseUsage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: baseUsage}, errors.New("audio path is required")
 	}
 	audioFile, err := os.Open(req.AudioPath)
 	if err != nil {
-		return nil, fmt.Errorf("open audio file: %w", err)
+		baseUsage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: baseUsage}, fmt.Errorf("open audio file: %w", err)
 	}
 	defer audioFile.Close()
 
@@ -416,7 +443,8 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, pr)
 	if err != nil {
 		closePipe()
-		return nil, fmt.Errorf("build openai_compat ASR request: %w", err)
+		baseUsage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: baseUsage}, fmt.Errorf("build openai_compat ASR request: %w", err)
 	}
 	if c.apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
@@ -426,15 +454,17 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 	resp, err := c.client.Do(httpReq)
 	closePipe()
 	if err != nil {
+		baseUsage.LatencyMs = time.Since(start).Milliseconds()
 		if pipeErr != nil && !errors.Is(pipeErr, io.ErrClosedPipe) && ctx.Err() == nil {
-			return nil, fmt.Errorf("openai_compat ASR stream failed: %w", pipeErr)
+			return ASRResult{Usage: baseUsage}, fmt.Errorf("openai_compat ASR stream failed: %w", pipeErr)
 		}
-		return nil, fmt.Errorf("openai_compat ASR request failed: %w", err)
+		return ASRResult{Usage: baseUsage}, fmt.Errorf("openai_compat ASR request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &APIError{
+		baseUsage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: baseUsage}, &APIError{
 			Provider:   "openai_compat_asr",
 			StatusCode: resp.StatusCode,
 			Body:       readErrorBody(resp.Body),
@@ -444,23 +474,36 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 
 	body, err := readBoundedBody(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("read openai_compat ASR response: %w", err)
+		baseUsage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: baseUsage}, fmt.Errorf("read openai_compat ASR response: %w", err)
 	}
 
 	if !isJSONObject(body) {
-		return nil, errors.New("decode openai_compat ASR response: expected JSON object")
+		baseUsage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: baseUsage}, errors.New("decode openai_compat ASR response: expected JSON object")
 	}
 
 	var parsed openAIASRResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("decode openai_compat ASR response: %w", err)
+		baseUsage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: baseUsage}, fmt.Errorf("decode openai_compat ASR response: %w", err)
 	}
 	if hasNonNullJSONValue(parsed.Error) {
-		return nil, fmt.Errorf("openai_compat ASR response error: %s", strings.TrimSpace(string(bytes.TrimSpace(parsed.Error))))
+		baseUsage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: baseUsage}, fmt.Errorf("openai_compat ASR response error: %s", strings.TrimSpace(string(bytes.TrimSpace(parsed.Error))))
 	}
 	if parsed.Text == nil && parsed.Segments == nil {
-		return nil, errors.New("openai_compat ASR response missing required text or segments field")
+		baseUsage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: baseUsage}, errors.New("openai_compat ASR response missing required text or segments field")
 	}
+
+	usage := extractOpenAIUsage(parsed.Usage)
+	usage.Provider = c.providerName
+	usage.Model = c.model
+	if usage.AudioDurationMs == 0 && parsed.Duration > 0 {
+		usage.AudioDurationMs = secondsToMs(parsed.Duration)
+	}
+	usage.LatencyMs = time.Since(start).Milliseconds()
 
 	var rawSegs []openAIASRSegRaw
 	if parsed.Segments != nil {
@@ -472,13 +515,16 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 			text = strings.TrimSpace(*parsed.Text)
 		}
 		if text == "" {
-			return nil, nil
+			return ASRResult{Usage: usage}, nil
 		}
-		return []ASRSegment{{
-			StartMs: 0,
-			EndMs:   secondsToMs(parsed.Duration),
-			Text:    text,
-		}}, nil
+		return ASRResult{
+			Segments: []ASRSegment{{
+				StartMs: 0,
+				EndMs:   secondsToMs(parsed.Duration),
+				Text:    text,
+			}},
+			Usage: usage,
+		}, nil
 	}
 
 	segments := make([]ASRSegment, 0, len(rawSegs))
@@ -505,5 +551,5 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 			Words:      parseOpenAIASRWords(raw.Words),
 		})
 	}
-	return segments, nil
+	return ASRResult{Segments: segments, Usage: usage}, nil
 }

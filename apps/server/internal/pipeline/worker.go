@@ -73,6 +73,8 @@ type WorkerConfig struct {
 	MaxBackoff                time.Duration
 	ComputeBaseBackoff        time.Duration
 	ComputeMaxBackoff         time.Duration
+	UsageRecorder             UsageRecorder
+	BudgetGuard               BudgetGuard
 	Logger                    *slog.Logger
 	Now                       func() time.Time
 }
@@ -146,6 +148,8 @@ type Worker struct {
 	maxBackoff                time.Duration
 	computeBaseBackoff        time.Duration
 	computeMaxBackoff         time.Duration
+	usageRecorder             UsageRecorder
+	budgetGuard               BudgetGuard
 	wakeCh                    chan struct{}
 	logger                    *slog.Logger
 	now                       func() time.Time
@@ -323,6 +327,8 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		maxBackoff:                maxBackoff,
 		computeBaseBackoff:        computeBaseBackoff,
 		computeMaxBackoff:         computeMaxBackoff,
+		usageRecorder:             cfg.UsageRecorder,
+		budgetGuard:               cfg.BudgetGuard,
 		wakeCh:                    make(chan struct{}, workers),
 		logger:                    logger,
 		now:                       nowFn,
@@ -532,6 +538,7 @@ func (w *Worker) executeJob(ctx context.Context, rt *workerRuntime, job db.Job) 
 	}
 	jobCtx, cancelJob := context.WithCancelCause(ctx)
 	defer cancelJob(nil)
+	jobCtx = withUsageJobContext(jobCtx, job.SessionID, job.ID)
 	w.registerActiveJob(job.ID, job.LeaseToken, cancelJob)
 	defer w.unregisterActiveJob(job.ID, job.LeaseToken)
 
@@ -609,6 +616,31 @@ func (w *Worker) executeJob(ctx context.Context, rt *workerRuntime, job db.Job) 
 	}
 
 	errMsg := truncateError(err.Error())
+	if budgetErr, ok := errors.AsType[*BudgetExceededError](err); ok {
+		now := w.now()
+		retryAt := budgetErr.ResumeAt.UTC()
+		if retryAt.IsZero() || !retryAt.After(now) {
+			retryAt = now.Add(time.Minute)
+		}
+		dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer dbCancel()
+		deferCount, scheduledAt, dqErr := w.store.DeferJob(dbCtx, job.ID, job.LeaseToken, errMsg, now, func(_ int) time.Time {
+			return retryAt
+		})
+		if dqErr != nil && !errors.Is(dqErr, db.ErrLeaseLost) {
+			return fmt.Errorf("defer job %s after budget limit (%w): %v", job.ID, err, dqErr)
+		}
+		w.logger.Warn("pipeline paid cloud job deferred by daily budget guard; attempts preserved",
+			"job_id", job.ID,
+			"job_type", job.JobType,
+			"stage", budgetErr.Stage,
+			"provider", budgetErr.Provider,
+			"reason", budgetErr.Reason,
+			"defer_count", deferCount,
+			"resume_at", scheduledAt.Format(time.RFC3339),
+		)
+		return err
+	}
 	errClass, retryAfter := classifyJobErrorForBackend(err, rt.isBackendOnlineForJob(job.JobType))
 	if errClass == jobErrorComputeUnavailable {
 		now := w.now()
@@ -798,6 +830,10 @@ func (w *Worker) runPipeline(ctx context.Context, rt *workerRuntime, job db.Job)
 		}
 		job.SessionID = snap.Session.ID
 	} else {
+		idProv, _ := providerIdentity(rt.asr)
+		if err := w.checkBudget(ctx, db.UsageStageASR, cmp.Or(idProv, rt.asrProviderName)); err != nil {
+			return err
+		}
 		sess, err := w.store.GetSession(ctx, job.SessionID)
 		if err != nil {
 			return permanentErrorf("load session %s: %w", job.SessionID, err)
@@ -1066,7 +1102,7 @@ func (w *Worker) runPipeline(ctx context.Context, rt *workerRuntime, job db.Job)
 			for i, ch := range chunks {
 				texts[i] = ch.Text
 			}
-			embRes, err := rt.embedding.Embed(ctx, texts)
+			embRes, err := w.callEmbed(ctx, rt, texts)
 			if err != nil {
 				return fmt.Errorf("embed semantic chunks: %w", err)
 			}
@@ -1095,7 +1131,7 @@ func (w *Worker) runPipeline(ctx context.Context, rt *workerRuntime, job db.Job)
 			updateKind = db.IsValidSessionKind(summaryOut.Kind)
 		} else if rt.llm != nil && len(segments) > 0 {
 			sumReq := BuildSummarizeRequestWithContext(sess, segments, speakerStats, preMatch.displayNames, knownContacts)
-			sumRes, err := rt.llm.Summarize(ctx, sumReq)
+			sumRes, err := w.callSummarize(ctx, rt, sumReq)
 			if err != nil {
 				return fmt.Errorf("summarize transcript: %w", err)
 			}
@@ -1299,7 +1335,7 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 		}
 	}
 
-	runWindow := func(win CorrectionWindow, metaReq provider.CorrectTranscriptRequest, winIdx int, loadAudio func() ([]byte, error)) error {
+	runWindow := func(win CorrectionWindow, metaReq provider.CorrectTranscriptRequest, winIdx int, winAudioDurMs int64, loadAudio func() ([]byte, error)) error {
 		req := metaReq
 		req.Hotwords = win.Hotwords
 		req.SessionGlossary = win.SessionGlossary
@@ -1344,8 +1380,11 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 			req.AudioData = audioBytes
 		}
 
-		res, corrErr := rt.corrector.CorrectTranscript(ctx, req)
+		res, corrErr := w.callCorrect(ctx, rt, req, winAudioDurMs)
 		if corrErr != nil {
+			if _, isBudget := errors.AsType[*BudgetExceededError](corrErr); isBudget {
+				return corrErr
+			}
 			if ctx.Err() != nil {
 				return context.Cause(ctx)
 			}
@@ -1368,6 +1407,16 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 	}
 
 	useAudio := rt.shouldUseAudioGroundedCorrection(rerunMode)
+	corrStage := db.UsageStageTextCorrect
+	if useAudio {
+		corrStage = db.UsageStageAudioRefine
+	}
+	idProv, _ := providerIdentity(rt.corrector)
+	// Enforce soft daily budget once at asset correction entry so admitted
+	// multi-window correction finishes and persists without discarding paid windows.
+	if err := w.checkBudget(ctx, corrStage, cmp.Or(idProv, "openai_compat")); err != nil {
+		return db.SessionTranscriptSnapshot{}, false, err
+	}
 	var audioPath string
 	if useAudio {
 		resolvedPath, resolveErr := ResolveArchivedAudioPath(w.dataDir, asset.StoragePath)
@@ -1449,7 +1498,8 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 						return oggBytes, readErr
 					}
 
-					if err := runWindow(win.CorrectionWindow, metaReq, winIdx, loadAudio); err != nil {
+					winAudioDurMs := max(int64(0), win.AudioEndMs-win.AudioStartMs)
+					if err := runWindow(win.CorrectionWindow, metaReq, winIdx, winAudioDurMs, loadAudio); err != nil {
 						return db.SessionTranscriptSnapshot{}, false, err
 					}
 					start = nextStart
@@ -1471,7 +1521,7 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 			})
 			winIdx := totalWindows
 			totalWindows++
-			if err := runWindow(win, metaReq, winIdx, nil); err != nil {
+			if err := runWindow(win, metaReq, winIdx, 0, nil); err != nil {
 				return db.SessionTranscriptSnapshot{}, false, err
 			}
 			start = nextStart
@@ -1575,7 +1625,7 @@ func (w *Worker) runStageRerunSummarize(ctx context.Context, rt *workerRuntime, 
 	replaceDrafts := false
 	if len(segments) > 0 {
 		sumReq := BuildSummarizeRequestWithContext(sess, segments, speakerStats, preMatch.displayNames, knownContacts)
-		sumRes, err := rt.llm.Summarize(ctx, sumReq)
+		sumRes, err := w.callSummarize(ctx, rt, sumReq)
 		if err != nil {
 			return fmt.Errorf("summarize transcript rerun: %w", err)
 		}
@@ -1646,7 +1696,7 @@ func (w *Worker) runStageRerunEmbedWithRuntime(ctx context.Context, rt *workerRu
 			for i, ch := range chunks {
 				texts[i] = ch.Text
 			}
-			embRes, err := rt.embedding.Embed(ctx, texts)
+			embRes, err := w.callEmbed(ctx, rt, texts)
 			if err != nil {
 				return fmt.Errorf("embed semantic chunks rerun: %w", err)
 			}
@@ -1736,7 +1786,7 @@ func (w *Worker) runStageRerunCorrect(ctx context.Context, rt *workerRuntime, jo
 			for i, ch := range chunks {
 				texts[i] = ch.Text
 			}
-			embRes, err := rt.embedding.Embed(ctx, texts)
+			embRes, err := w.callEmbed(ctx, rt, texts)
 			if err != nil {
 				return fmt.Errorf("embed semantic chunks after correct rerun: %w", err)
 			}
@@ -1760,7 +1810,7 @@ func (w *Worker) runStageRerunCorrect(ctx context.Context, rt *workerRuntime, jo
 				return err
 			}
 			sumReq := BuildSummarizeRequestWithContext(sess, segments, speakerStats, preMatch.displayNames, knownContacts)
-			sumRes, err := rt.llm.Summarize(ctx, sumReq)
+			sumRes, err := w.callSummarize(ctx, rt, sumReq)
 			if err != nil {
 				return fmt.Errorf("summarize transcript after correct rerun: %w", err)
 			}
@@ -1905,7 +1955,7 @@ func (w *Worker) loadHotwordTerms(ctx context.Context) ([]string, error) {
 	return terms, nil
 }
 
-func (w *Worker) transcribeWithGate(ctx context.Context, rt *workerRuntime, req provider.ASRRequest) ([]provider.ASRSegment, error) {
+func (w *Worker) transcribeWithGate(ctx context.Context, rt *workerRuntime, req provider.ASRRequest, fallbackDurMs int64) ([]provider.ASRSegment, error) {
 	if rt.asrSem != nil {
 		select {
 		case rt.asrSem <- struct{}{}:
@@ -1914,7 +1964,7 @@ func (w *Worker) transcribeWithGate(ctx context.Context, rt *workerRuntime, req 
 			return nil, context.Cause(ctx)
 		}
 	}
-	return rt.asr.Transcribe(ctx, req)
+	return w.callASR(ctx, rt, req, fallbackDurMs)
 }
 
 func (w *Worker) planDualTrackWindows(ctx context.Context, trackPath string, trackDurMs int64) ([]SpeechSegment, error) {
@@ -1999,7 +2049,7 @@ func (w *Worker) transcribeTrackWithWindows(ctx context.Context, rt *workerRunti
 			Diarize:         diarize,
 			NearfieldFilter: nearfieldFilter,
 			Hotwords:        hotwords,
-		})
+		}, trackDurMs)
 	}
 
 	windows, err := w.planTrackWindows(ctx, rt, trackPath, trackDurMs, maxWinMs)
@@ -2016,7 +2066,7 @@ func (w *Worker) transcribeTrackWithWindows(ctx context.Context, rt *workerRunti
 			Diarize:         diarize,
 			NearfieldFilter: nearfieldFilter,
 			Hotwords:        hotwords,
-		})
+		}, trackDurMs)
 	}
 
 	if tmpDir == "" {
@@ -2044,7 +2094,7 @@ func (w *Worker) transcribeTrackWithWindows(ctx context.Context, rt *workerRunti
 			Diarize:         diarize,
 			NearfieldFilter: nearfieldFilter,
 			Hotwords:        hotwords,
-		})
+		}, win.EndMs-win.StartMs)
 		_ = os.Remove(winPath)
 		if asrErr != nil {
 			return nil, fmt.Errorf("window %d [%d..%d]: %w", i, win.StartMs, win.EndMs, asrErr)

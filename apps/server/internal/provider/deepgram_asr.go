@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -203,19 +204,43 @@ type deepgramResponse struct {
 	Results *deepgramResults `json:"results"`
 }
 
+func (c *DeepgramASR) ProviderName() string {
+	return "deepgram"
+}
+
+func (c *DeepgramASR) ModelName() string {
+	return c.model
+}
+
 func (c *DeepgramASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegment, error) {
+	res, err := c.TranscribeWithUsage(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return res.Segments, nil
+}
+
+func (c *DeepgramASR) TranscribeWithUsage(ctx context.Context, req ASRRequest) (ASRResult, error) {
+	start := time.Now()
+	usage := UsageMetadata{
+		Provider: "deepgram",
+		Model:    c.model,
+	}
 	if strings.TrimSpace(req.AudioPath) == "" {
-		return nil, errors.New("audio path is required")
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, errors.New("audio path is required")
 	}
 	f, err := os.Open(req.AudioPath)
 	if err != nil {
-		return nil, fmt.Errorf("open audio file: %w", err)
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, fmt.Errorf("open audio file: %w", err)
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("stat audio file: %w", err)
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, fmt.Errorf("stat audio file: %w", err)
 	}
 
 	endpoint := c.endpointURL.Clone()
@@ -232,7 +257,8 @@ func (c *DeepgramASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegm
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), f)
 	if err != nil {
-		return nil, fmt.Errorf("build deepgram request: %w", redactTransportError(err))
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, fmt.Errorf("build deepgram request: %w", redactTransportError(err))
 	}
 	httpReq.ContentLength = info.Size()
 	httpReq.Header.Set("Authorization", "Token "+c.apiKey)
@@ -240,12 +266,14 @@ func (c *DeepgramASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegm
 
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("deepgram ASR request failed: %w", redactTransportError(err))
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, fmt.Errorf("deepgram ASR request failed: %w", redactTransportError(err))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &APIError{
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, &APIError{
 			Provider:   "deepgram_asr",
 			StatusCode: resp.StatusCode,
 			Body:       readErrorBody(resp.Body),
@@ -255,16 +283,19 @@ func (c *DeepgramASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegm
 
 	body, err := readBoundedBody(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("read deepgram response: %w", err)
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, fmt.Errorf("read deepgram response: %w", err)
 	}
 
 	if !isJSONObject(body) {
-		return nil, errors.New("decode deepgram response: expected JSON object")
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, errors.New("decode deepgram response: expected JSON object")
 	}
 
 	var parsed deepgramResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("decode deepgram response: %w", err)
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, fmt.Errorf("decode deepgram response: %w", err)
 	}
 	if hasNonNullJSONValue(parsed.Error) || hasNonNullJSONValue(parsed.ErrCode) || hasNonNullJSONValue(parsed.ErrMsg) {
 		var parts []string
@@ -273,11 +304,16 @@ func (c *DeepgramASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegm
 				parts = append(parts, string(bytes.TrimSpace(raw)))
 			}
 		}
-		return nil, fmt.Errorf("deepgram ASR response error: %s", strings.Join(parts, ": "))
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, fmt.Errorf("deepgram ASR response error: %s", strings.Join(parts, ": "))
 	}
 	if parsed.Results == nil {
-		return nil, errors.New("deepgram ASR response missing required results field")
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, errors.New("deepgram ASR response missing required results field")
 	}
+
+	usage.AudioDurationMs = secondsToMs(parsed.Metadata.Duration)
+	usage.LatencyMs = time.Since(start).Milliseconds()
 
 	if len(parsed.Results.Utterances) > 0 {
 		segments := make([]ASRSegment, 0, len(parsed.Results.Utterances))
@@ -300,21 +336,24 @@ func (c *DeepgramASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegm
 				Confidence: clampConfidence(u.Confidence),
 			})
 		}
-		return segments, nil
+		return ASRResult{Segments: segments, Usage: usage}, nil
 	}
 
 	if len(parsed.Results.Channels) > 0 && len(parsed.Results.Channels[0].Alternatives) > 0 {
 		alt := parsed.Results.Channels[0].Alternatives[0]
 		if text := strings.TrimSpace(alt.Transcript); text != "" {
-			return []ASRSegment{{
-				StartMs:    0,
-				EndMs:      secondsToMs(parsed.Metadata.Duration),
-				Text:       text,
-				Confidence: clampConfidence(alt.Confidence),
-			}}, nil
+			return ASRResult{
+				Segments: []ASRSegment{{
+					StartMs:    0,
+					EndMs:      secondsToMs(parsed.Metadata.Duration),
+					Text:       text,
+					Confidence: clampConfidence(alt.Confidence),
+				}},
+				Usage: usage,
+			}, nil
 		}
 	}
-	return nil, nil
+	return ASRResult{Usage: usage}, nil
 }
 
 func contentTypeForAudio(audioPath string) string {

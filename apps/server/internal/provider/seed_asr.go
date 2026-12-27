@@ -227,9 +227,31 @@ type seedQueryResponse struct {
 	} `json:"result"`
 }
 
+func (c *SeedASR) ProviderName() string {
+	return "seed_asr"
+}
+
+func (c *SeedASR) ModelName() string {
+	return c.resourceID
+}
+
 func (c *SeedASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegment, error) {
+	res, err := c.TranscribeWithUsage(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return res.Segments, nil
+}
+
+func (c *SeedASR) TranscribeWithUsage(ctx context.Context, req ASRRequest) (ASRResult, error) {
+	start := time.Now()
+	usage := UsageMetadata{
+		Provider: "seed_asr",
+		Model:    c.resourceID,
+	}
 	if strings.TrimSpace(req.AudioPath) == "" {
-		return nil, errors.New("audio path is required")
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, errors.New("audio path is required")
 	}
 
 	jobCtx := ctx
@@ -241,24 +263,35 @@ func (c *SeedASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegment,
 
 	audioPath, cleanup, err := c.prepareAudio(jobCtx, req.AudioPath)
 	if err != nil {
-		return nil, err
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, err
 	}
 	defer cleanup()
 
 	payload, err := buildSeedSubmitPayload(audioPath, req)
 	if err != nil {
-		return nil, err
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, err
 	}
 
 	outcome, err := c.submitWithRetry(jobCtx, payload, req.Diarize)
 	if err != nil {
-		return nil, err
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Usage: usage}, err
 	}
 	if outcome.done {
-		return outcome.segments, nil
+		usage.AudioDurationMs = outcome.audioDurationMs
+		usage.LatencyMs = time.Since(start).Milliseconds()
+		return ASRResult{Segments: outcome.segments, Usage: usage}, nil
 	}
 
-	return c.pollResult(jobCtx, outcome.reqID, req.Diarize)
+	segs, durMs, err := c.pollResult(jobCtx, outcome.reqID, req.Diarize)
+	usage.AudioDurationMs = durMs
+	usage.LatencyMs = time.Since(start).Milliseconds()
+	if err != nil {
+		return ASRResult{Usage: usage}, err
+	}
+	return ASRResult{Segments: segs, Usage: usage}, nil
 }
 
 // ProbeAuth verifies Seed-ASR 2.0 connectivity, API key authentication, and resource
@@ -667,9 +700,10 @@ func isRetryableSeedErr(err error) (bool, time.Duration) {
 }
 
 type seedSubmitOutcome struct {
-	reqID    string
-	done     bool
-	segments []ASRSegment
+	reqID           string
+	done            bool
+	segments        []ASRSegment
+	audioDurationMs int64
 }
 
 type seedQueryProbeResult int
@@ -713,30 +747,30 @@ func isSeedTaskNotFound(httpStatus int, apiCode, apiMsg string) bool {
 		strings.Contains(lower, "invalid request id")
 }
 
-func (c *SeedASR) probeSubmittedTask(ctx context.Context, reqID string, diarize bool) (seedQueryProbeResult, []ASRSegment, error) {
+func (c *SeedASR) probeSubmittedTask(ctx context.Context, reqID string, diarize bool) (seedQueryProbeResult, []ASRSegment, int64, error) {
 	httpStatus, apiCode, apiMsg, retryAfter, rawBody, err := c.doRequest(ctx, c.queryURL, reqID, []byte("{}"))
 	if err != nil {
-		return seedProbeUnknown, nil, nil
+		return seedProbeUnknown, nil, 0, nil
 	}
 	if httpStatus >= 200 && httpStatus < 300 {
 		switch apiCode {
 		case "20000000":
-			segs, parseErr := parseSeedQueryResponse(rawBody, diarize)
-			return seedProbeDone, segs, parseErr
+			segs, durMs, parseErr := parseSeedQueryResponseWithDuration(rawBody, diarize)
+			return seedProbeDone, segs, durMs, parseErr
 		case "20000003":
-			return seedProbeDone, []ASRSegment{}, nil
+			return seedProbeDone, []ASRSegment{}, 0, nil
 		case "20000001", "20000002":
-			return seedProbeAccepted, nil, nil
+			return seedProbeAccepted, nil, 0, nil
 		}
 	}
 	if isSeedTaskNotFound(httpStatus, apiCode, apiMsg) {
-		return seedProbeNotFound, nil, nil
+		return seedProbeNotFound, nil, 0, nil
 	}
 	apiErr := c.seedStatusToAPIError(httpStatus, apiCode, apiMsg, retryAfter, rawBody)
 	if !apiErr.IsRetryable() {
-		return seedProbePermanentErr, nil, apiErr
+		return seedProbePermanentErr, nil, 0, apiErr
 	}
-	return seedProbeUnknown, nil, nil
+	return seedProbeUnknown, nil, 0, nil
 }
 
 func (c *SeedASR) submitWithRetry(ctx context.Context, payload []byte, diarize bool) (seedSubmitOutcome, error) {
@@ -783,13 +817,13 @@ func (c *SeedASR) submitWithRetry(ctx context.Context, payload []byte, diarize b
 				if sleepErr := sleepWithContext(ctx, probeWait); sleepErr != nil {
 					return seedSubmitOutcome{}, sleepErr
 				}
-				probeState, segs, probeErr := c.probeSubmittedTask(ctx, reqID, diarize)
+				probeState, segs, durMs, probeErr := c.probeSubmittedTask(ctx, reqID, diarize)
 				if ctx.Err() != nil {
 					return seedSubmitOutcome{}, context.Cause(ctx)
 				}
 				switch probeState {
 				case seedProbeDone:
-					return seedSubmitOutcome{reqID: reqID, done: true, segments: segs}, probeErr
+					return seedSubmitOutcome{reqID: reqID, done: true, segments: segs, audioDurationMs: durMs}, probeErr
 				case seedProbeAccepted:
 					return seedSubmitOutcome{reqID: reqID}, nil
 				case seedProbePermanentErr:
@@ -821,13 +855,13 @@ func (c *SeedASR) submitWithRetry(ctx context.Context, payload []byte, diarize b
 	return seedSubmitOutcome{}, lastErr
 }
 
-func (c *SeedASR) pollResult(ctx context.Context, reqID string, diarize bool) ([]ASRSegment, error) {
+func (c *SeedASR) pollResult(ctx context.Context, reqID string, diarize bool) ([]ASRSegment, int64, error) {
 	queryBody := []byte("{}")
 	delay := c.pollInterval
 
 	for {
 		if err := sleepWithContext(ctx, delay); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 
 		httpStatus, apiCode, apiMsg, retryAfter, rawBody, err := c.doRequest(ctx, c.queryURL, reqID, queryBody)
@@ -835,10 +869,10 @@ func (c *SeedASR) pollResult(ctx context.Context, reqID string, diarize bool) ([
 			if httpStatus >= 200 && httpStatus < 300 {
 				switch apiCode {
 				case "20000000":
-					return parseSeedQueryResponse(rawBody, diarize)
+					return parseSeedQueryResponseWithDuration(rawBody, diarize)
 				case "20000003":
 					// Normal silence audio: valid empty transcript, not an error.
-					return []ASRSegment{}, nil
+					return []ASRSegment{}, 0, nil
 				case "20000001", "20000002":
 					// Processing / queued: continue polling with gentle backoff.
 					delay = nextPollDelay(delay, c.maxPollInterval)
@@ -850,7 +884,7 @@ func (c *SeedASR) pollResult(ctx context.Context, reqID string, diarize bool) ([
 
 		retryable, errRetryAfter := isRetryableSeedErr(err)
 		if !retryable {
-			return nil, err
+			return nil, 0, err
 		}
 		// Once a job is accepted, keep retrying transient /query failures with backoff
 		// on the SAME X-Api-Request-Id until ctx / overall seed_timeout expires so we
@@ -894,16 +928,22 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 }
 
 func parseSeedQueryResponse(body []byte, diarize bool) ([]ASRSegment, error) {
+	segs, _, err := parseSeedQueryResponseWithDuration(body, diarize)
+	return segs, err
+}
+
+func parseSeedQueryResponseWithDuration(body []byte, diarize bool) ([]ASRSegment, int64, error) {
 	if !isJSONObject(body) {
-		return nil, errors.New("decode seed_asr response: expected JSON object")
+		return nil, 0, errors.New("decode seed_asr response: expected JSON object")
 	}
 	var parsed seedQueryResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("decode seed_asr response: %w", err)
+		return nil, 0, fmt.Errorf("decode seed_asr response: %w", err)
 	}
 	if parsed.Result == nil {
-		return nil, errors.New("seed_asr response missing required result field")
+		return nil, 0, errors.New("seed_asr response missing required result field")
 	}
+	durMs := max(int64(0), parsed.AudioInfo.Duration)
 
 	if len(parsed.Result.Utterances) > 0 {
 		segments := make([]ASRSegment, 0, len(parsed.Result.Utterances))
@@ -926,17 +966,17 @@ func parseSeedQueryResponse(body []byte, diarize bool) ([]ASRSegment, error) {
 				Words:   parseSeedWords(u.Words, spk),
 			})
 		}
-		return segments, nil
+		return segments, durMs, nil
 	}
 
 	if text := strings.TrimSpace(parsed.Result.Text); text != "" {
 		return []ASRSegment{{
 			StartMs: 0,
-			EndMs:   max(int64(0), parsed.AudioInfo.Duration),
+			EndMs:   durMs,
 			Text:    text,
-		}}, nil
+		}}, durMs, nil
 	}
-	return []ASRSegment{}, nil
+	return []ASRSegment{}, durMs, nil
 }
 
 func normalizeSeedSpeaker(raw string) string {
