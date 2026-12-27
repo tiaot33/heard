@@ -62,7 +62,8 @@ type EditTranscriptSegmentOutput struct {
 }
 
 // EditTranscriptSegment updates only transcript_segments.corrected_text (never mutating raw ASR text),
-// keeps FTS5 indexed via SQLite triggers, refreshes overlapping semantic_chunks text/vectors,
+// keeps FTS5 indexed via SQLite triggers, deterministically rebuilds semantic_chunks from the updated
+// segments (reusing embeddings for unchanged chunks and re-embedding only changed chunks),
 // and mines short replacement pairs into hotword_suggestions.
 func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, seq int, correctedText string) (EditTranscriptSegmentOutput, error) {
 	sessionID = strings.TrimSpace(sessionID)
@@ -92,7 +93,7 @@ func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, s
 	}
 	var (
 		out           EditTranscriptSegmentOutput
-		updatedChunks []touchedChunk
+		chunksToEmbed []touchedChunk
 	)
 
 	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
@@ -113,18 +114,16 @@ func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, s
 
 		var (
 			segID        int64
-			segStartMs   int64
-			segEndMs     int64
 			rawText      string
 			oldCorrected string
 		)
 		err := tx.QueryRowContext(ctx, `
-			SELECT id, start_ms, end_ms, text, corrected_text
+			SELECT id, text, corrected_text
 			FROM transcript_segments
 			WHERE session_id = ? AND seq = ?
 			ORDER BY id ASC
 			LIMIT 1
-		`, sessionID, seq).Scan(&segID, &segStartMs, &segEndMs, &rawText, &oldCorrected)
+		`, sessionID, seq).Scan(&segID, &rawText, &oldCorrected)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("transcript segment seq=%d in session %q: %w", seq, sessionID, ErrNotFound)
 		}
@@ -146,44 +145,13 @@ func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, s
 			return fmt.Errorf("update transcript_segments.corrected_text %d: %w", segID, err)
 		}
 
-		if beforeEffective != "" && beforeEffective != trimmed {
-			cRows, err := tx.QueryContext(ctx, `
-				SELECT id, text
-				FROM semantic_chunks
-				WHERE session_id = ?
-				  AND start_ms <= ?
-				  AND end_ms >= ?
-				ORDER BY chunk_index ASC, id ASC
-			`, sessionID, segEndMs, segStartMs)
+		if beforeEffective != trimmed {
+			rebuilt, err := rebuildSessionSemanticChunksTx(ctx, tx, sessionID, nowStr)
 			if err != nil {
-				return fmt.Errorf("query overlapping semantic chunks for %s/%d: %w", sessionID, seq, err)
+				return err
 			}
-			for cRows.Next() {
-				var cid, ctext string
-				if err := cRows.Scan(&cid, &ctext); err != nil {
-					_ = cRows.Close()
-					return fmt.Errorf("scan overlapping semantic chunk: %w", err)
-				}
-				if strings.Contains(ctext, beforeEffective) {
-					updatedChunks = append(updatedChunks, touchedChunk{
-						id:   cid,
-						text: strings.ReplaceAll(ctext, beforeEffective, trimmed),
-					})
-				}
-			}
-			if err := cRows.Err(); err != nil {
-				_ = cRows.Close()
-				return fmt.Errorf("iterate overlapping semantic chunks: %w", err)
-			}
-			if err := cRows.Close(); err != nil {
-				return fmt.Errorf("close overlapping semantic chunks: %w", err)
-			}
-			for _, ch := range updatedChunks {
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE semantic_chunks SET text = ? WHERE id = ?
-				`, ch.text, ch.id); err != nil {
-					return fmt.Errorf("refresh semantic chunk text %s: %w", ch.id, err)
-				}
+			for _, ch := range rebuilt {
+				chunksToEmbed = append(chunksToEmbed, touchedChunk{id: ch.id, text: ch.text})
 			}
 		}
 
@@ -212,19 +180,19 @@ func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, s
 		return EditTranscriptSegmentOutput{}, err
 	}
 
-	// Best-effort re-embedding of the 1-2 touched semantic chunks so semantic search
+	// Best-effort re-embedding of only the changed semantic chunks so semantic search
 	// reflects the edited text immediately without failing the save if embedder is offline.
-	if len(updatedChunks) > 0 && s.searcher != nil {
+	if len(chunksToEmbed) > 0 && s.searcher != nil {
 		if embedder := s.searcher.CurrentEmbedder(); embedder != nil {
 			embCtx, cancel := context.WithTimeout(ctx, manualChunkReembedTimeout)
 			defer cancel()
-			texts := make([]string, len(updatedChunks))
-			for i, ch := range updatedChunks {
+			texts := make([]string, len(chunksToEmbed))
+			for i, ch := range chunksToEmbed {
 				texts[i] = ch.text
 			}
-			if embRes, embErr := embedder.Embed(embCtx, texts); embErr == nil && len(embRes.Vectors) == len(updatedChunks) {
+			if embRes, embErr := embedder.Embed(embCtx, texts); embErr == nil && len(embRes.Vectors) == len(chunksToEmbed) {
 				_ = s.store.WriteTx(ctx, func(tx *sql.Tx) error {
-					for i, ch := range updatedChunks {
+					for i, ch := range chunksToEmbed {
 						vec := embRes.Vectors[i]
 						if len(vec) == 0 {
 							continue
@@ -248,6 +216,156 @@ func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, s
 	}
 
 	return out, nil
+}
+
+type chunkToEmbed struct {
+	id   string
+	text string
+}
+
+// rebuildSessionSemanticChunksTx deterministically rebuilds semantic_chunks from the session's
+// updated transcript_segments when semantic_chunks already exist. Chunks whose rebuilt text
+// matches an existing chunk verbatim reuse its stored embedding; only chunks with changed text
+// are returned for best-effort re-embedding.
+func rebuildSessionSemanticChunksTx(ctx context.Context, tx *sql.Tx, sessionID, nowStr string) ([]chunkToEmbed, error) {
+	type prevChunk struct {
+		id    string
+		model string
+		dim   int
+		blob  []byte
+	}
+	prevRows, err := tx.QueryContext(ctx, `
+		SELECT id, text, embedding_model, embedding_dim, embedding_blob
+		FROM semantic_chunks
+		WHERE session_id = ?
+		ORDER BY chunk_index ASC, id ASC
+	`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("load existing semantic chunks for %s: %w", sessionID, err)
+	}
+	prevByText := make(map[string][]prevChunk)
+	existingCount := 0
+	for prevRows.Next() {
+		var (
+			pc   prevChunk
+			text string
+		)
+		if err := prevRows.Scan(&pc.id, &text, &pc.model, &pc.dim, &pc.blob); err != nil {
+			_ = prevRows.Close()
+			return nil, fmt.Errorf("scan existing semantic chunk for %s: %w", sessionID, err)
+		}
+		existingCount++
+		prevByText[text] = append(prevByText[text], pc)
+	}
+	if err := prevRows.Err(); err != nil {
+		_ = prevRows.Close()
+		return nil, fmt.Errorf("iterate existing semantic chunks for %s: %w", sessionID, err)
+	}
+	if err := prevRows.Close(); err != nil {
+		return nil, fmt.Errorf("close existing semantic chunks for %s: %w", sessionID, err)
+	}
+	if existingCount == 0 {
+		return nil, nil
+	}
+
+	segRows, err := tx.QueryContext(ctx, `
+		SELECT id, session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at
+		FROM transcript_segments
+		WHERE session_id = ?
+		ORDER BY seq ASC, id ASC
+	`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("load transcript segments for chunk rebuild %s: %w", sessionID, err)
+	}
+	var segments []db.TranscriptSegment
+	for segRows.Next() {
+		var seg db.TranscriptSegment
+		if err := segRows.Scan(
+			&seg.ID, &seg.SessionID, &seg.AssetID, &seg.Seq, &seg.SpeakerLabel, &seg.Channel,
+			&seg.StartMs, &seg.EndMs, &seg.Text, &seg.CorrectedText, &seg.Confidence, &seg.CreatedAt,
+		); err != nil {
+			_ = segRows.Close()
+			return nil, fmt.Errorf("scan transcript segment for chunk rebuild %s: %w", sessionID, err)
+		}
+		segments = append(segments, seg)
+	}
+	if err := segRows.Err(); err != nil {
+		_ = segRows.Close()
+		return nil, fmt.Errorf("iterate transcript segments for chunk rebuild %s: %w", sessionID, err)
+	}
+	if err := segRows.Close(); err != nil {
+		return nil, fmt.Errorf("close transcript segments for chunk rebuild %s: %w", sessionID, err)
+	}
+
+	spRows, err := tx.QueryContext(ctx, `
+		SELECT speaker_label, display_name
+		FROM session_speakers
+		WHERE session_id = ? AND TRIM(display_name) != ''
+	`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("load display names for chunk rebuild %s: %w", sessionID, err)
+	}
+	displayNames := make(map[string]string)
+	for spRows.Next() {
+		var lbl, dn string
+		if err := spRows.Scan(&lbl, &dn); err != nil {
+			_ = spRows.Close()
+			return nil, fmt.Errorf("scan display name for chunk rebuild %s: %w", sessionID, err)
+		}
+		displayNames[lbl] = dn
+	}
+	if err := spRows.Err(); err != nil {
+		_ = spRows.Close()
+		return nil, fmt.Errorf("iterate display names for chunk rebuild %s: %w", sessionID, err)
+	}
+	if err := spRows.Close(); err != nil {
+		return nil, fmt.Errorf("close display names for chunk rebuild %s: %w", sessionID, err)
+	}
+
+	newChunks := db.BuildSemanticChunksWithDisplayNames(sessionID, segments, displayNames, db.DefaultMinChunkRunes, db.DefaultMaxChunkRunes, nowStr)
+	var toEmbed []chunkToEmbed
+	for i := range newChunks {
+		if list := prevByText[newChunks[i].Text]; len(list) > 0 {
+			reused := list[0]
+			prevByText[newChunks[i].Text] = list[1:]
+			newChunks[i].ID = reused.id
+			newChunks[i].EmbeddingModel = reused.model
+			newChunks[i].EmbeddingDim = reused.dim
+			newChunks[i].EmbeddingBlob = reused.blob
+			continue
+		}
+		toEmbed = append(toEmbed, chunkToEmbed{id: newChunks[i].ID, text: newChunks[i].Text})
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM semantic_chunks WHERE session_id = ?`, sessionID); err != nil {
+		return nil, fmt.Errorf("delete old semantic chunks for %s: %w", sessionID, err)
+	}
+	if len(newChunks) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO semantic_chunks (
+				id, session_id, chunk_index, start_ms, end_ms,
+				speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		if err != nil {
+			return nil, fmt.Errorf("prepare rebuilt semantic chunk insert: %w", err)
+		}
+		defer stmt.Close()
+
+		for _, ch := range newChunks {
+			var blob any
+			if len(ch.EmbeddingBlob) > 0 {
+				blob = ch.EmbeddingBlob
+			}
+			if _, err := stmt.ExecContext(ctx,
+				ch.ID, ch.SessionID, ch.ChunkIndex, ch.StartMs, ch.EndMs,
+				ch.SpeakerLabelsJSON, ch.Text, ch.EmbeddingModel, ch.EmbeddingDim, blob, ch.CreatedAt,
+			); err != nil {
+				return nil, fmt.Errorf("insert rebuilt semantic chunk %d: %w", ch.ChunkIndex, err)
+			}
+		}
+	}
+	return toEmbed, nil
 }
 
 func recordManualHotwordDiffTx(ctx context.Context, tx *sql.Tx, sessionID, before, after, nowStr string) error {

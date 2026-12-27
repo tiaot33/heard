@@ -82,10 +82,10 @@ func NormalizeHotwordKey(term string) string {
 	return strings.ToLower(CollapseHotwordWhitespace(term))
 }
 
-// sqlNormHotwordExpr matches NormalizeHotwordKey in SQLite (collapses up to 8 consecutive spaces)
-// so legacy rows with repeated spaces still match canonical normalized_key values.
+// sqlNormHotwordExpr matches NormalizeHotwordKey in SQLite (normalizes full-width space U+3000
+// and collapses up to 8 consecutive ASCII spaces) so legacy rows match canonical normalized_key values.
 func sqlNormHotwordExpr(col string) string {
-	return "REPLACE(REPLACE(REPLACE(LOWER(TRIM(" + col + ")), '  ', ' '), '  ', ' '), '  ', ' ')"
+	return "REPLACE(REPLACE(REPLACE(REPLACE(LOWER(TRIM(" + col + ")), char(12288), ' '), '  ', ' '), '  ', ' '), '  ', ' ')"
 }
 
 // IsHotwordSuggestionCandidate validates whether a (from, to) replacement pair is a clean

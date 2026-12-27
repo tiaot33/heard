@@ -93,14 +93,14 @@ func (s *Store) ManageHotwords(ctx context.Context, addTerms, deleteTerms []stri
 
 	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
 		if len(cleanedDelete) > 0 {
-			stmt, err := tx.PrepareContext(ctx, `DELETE FROM hotwords WHERE term = ?`)
+			stmt, err := tx.PrepareContext(ctx, `DELETE FROM hotwords WHERE term = ? OR `+sqlNormHotwordExpr("term")+` = ?`)
 			if err != nil {
 				return fmt.Errorf("prepare delete hotword: %w", err)
 			}
 			defer stmt.Close()
 
 			for _, term := range cleanedDelete {
-				res, err := stmt.ExecContext(ctx, term)
+				res, err := stmt.ExecContext(ctx, term, NormalizeHotwordKey(term))
 				if err != nil {
 					return fmt.Errorf("delete hotword %q: %w", term, err)
 				}

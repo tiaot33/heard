@@ -364,7 +364,7 @@ func TestIssue90ManualEditUpdatesSemanticChunksAndSelfGalleryRemovalRestoresFold
 	if rawSeg != "太瑞是桌面工具。" {
 		t.Fatalf("raw transcript_segments.text mutated: %q", rawSeg)
 	}
-	if err := store.Reader().QueryRowContext(ctx, `SELECT text FROM semantic_chunks WHERE id = 'ch-self'`).Scan(&chunkText); err != nil {
+	if err := store.Reader().QueryRowContext(ctx, `SELECT text FROM semantic_chunks WHERE session_id = 's-self' LIMIT 1`).Scan(&chunkText); err != nil {
 		t.Fatalf("read semantic chunk: %v", err)
 	}
 	if !containsSubstr(chunkText, "Tauri是桌面工具。") || containsSubstr(chunkText, "太瑞") {
@@ -414,5 +414,118 @@ func TestIssue90ManualEditUpdatesSemanticChunksAndSelfGalleryRemovalRestoresFold
 	}
 	if !monoAfterDel.SelfParticipated {
 		t.Fatal("s-mono-folded must restore to self_participated=true when last verified [我] embedding is deleted")
+	}
+}
+
+func TestIssue90ManualEditRepeatedUtteranceAndMultiChunkLongSegment(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "service-issue90-r2.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 23, 14, 0, 0, 0, time.UTC)
+	nowStr := db.FormatTimestamp(now)
+
+	svc, err := New(store, termAwareTestEmbedder{})
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	// Case A: Same chunk has spk_0 and spk_1 both saying "对的。" -> editing seq 0 must NOT alter spk_1's line!
+	// Case B: Long segment (> DefaultMaxChunkRunes=500) split across 2 semantic chunks.
+	longPrefix := ""
+	for range 520 {
+		longPrefix += "测"
+	}
+	longSegRaw := longPrefix + "，接下来详细讨论太瑞桌面端架构设计。"
+	longSegFixed := longPrefix + "，接下来详细讨论Tauri桌面端架构设计。"
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		for _, sid := range []string{"s-repeat", "s-long"} {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+				VALUES (?, ?, 'meeting', 'offline_bean', ?, ?, 20000, ?, 'done', ?, ?)
+			`, sid, sid, nowStr, nowStr, "a-"+sid, nowStr, nowStr); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, created_at)
+			VALUES ('s-repeat', 'a-s-repeat', 0, 'spk_0', 'mixed', 0, 2000, '对的。', '', ?),
+			       ('s-repeat', 'a-s-repeat', 1, 'spk_1', 'mixed', 2000, 4000, '对的。', '', ?),
+			       ('s-long', 'a-s-long', 0, 'spk_0', 'mixed', 0, 15000, ?, '', ?)
+		`, nowStr, nowStr, longSegRaw, nowStr); err != nil {
+			return err
+		}
+		// Seed canonical semantic_chunks for both sessions.
+		repSegs := []db.TranscriptSegment{
+			{SessionID: "s-repeat", Seq: 0, SpeakerLabel: "spk_0", StartMs: 0, EndMs: 2000, Text: "对的。"},
+			{SessionID: "s-repeat", Seq: 1, SpeakerLabel: "spk_1", StartMs: 2000, EndMs: 4000, Text: "对的。"},
+		}
+		longSegs := []db.TranscriptSegment{
+			{SessionID: "s-long", Seq: 0, SpeakerLabel: "spk_0", StartMs: 0, EndMs: 15000, Text: longSegRaw},
+		}
+		for _, ch := range append(
+			db.BuildSemanticChunksWithDisplayNames("s-repeat", repSegs, nil, db.DefaultMinChunkRunes, db.DefaultMaxChunkRunes, nowStr),
+			db.BuildSemanticChunksWithDisplayNames("s-long", longSegs, nil, db.DefaultMinChunkRunes, db.DefaultMaxChunkRunes, nowStr)...,
+		) {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, 'test-emb', 4, ?, ?)
+			`, ch.ID, ch.SessionID, ch.ChunkIndex, ch.StartMs, ch.EndMs, ch.SpeakerLabelsJSON, ch.Text, voiceprint.EncodeVectorBlob([]float32{1, 0, 0, 0}), nowStr); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed r2 test: %v", err)
+	}
+
+	// Verify Case A: editing seq 0 to "不对。" keeps spk_1 as "对的。".
+	if _, err := svc.EditTranscriptSegment(ctx, "s-repeat", 0, "不对。"); err != nil {
+		t.Fatalf("EditTranscriptSegment s-repeat: %v", err)
+	}
+	var repChunkText string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT text FROM semantic_chunks WHERE session_id = 's-repeat'`).Scan(&repChunkText); err != nil {
+		t.Fatalf("read s-repeat chunk: %v", err)
+	}
+	wantRep := "spk_0: 不对。\nspk_1: 对的。"
+	if repChunkText != wantRep {
+		t.Fatalf("s-repeat chunk text = %q, want %q (must not alter spk_1)", repChunkText, wantRep)
+	}
+
+	// Verify Case B: editing long segment split across 2 chunks updates the second chunk and re-embeds it!
+	if _, err := svc.EditTranscriptSegment(ctx, "s-long", 0, longSegFixed); err != nil {
+		t.Fatalf("EditTranscriptSegment s-long: %v", err)
+	}
+	rows, err := store.Reader().QueryContext(ctx, `SELECT text, embedding_blob FROM semantic_chunks WHERE session_id = 's-long' ORDER BY chunk_index ASC`)
+	if err != nil {
+		t.Fatalf("query s-long chunks: %v", err)
+	}
+	defer rows.Close()
+	var chunkTexts []string
+	var sawTauriChunk bool
+	for rows.Next() {
+		var txt string
+		var blob []byte
+		if err := rows.Scan(&txt, &blob); err != nil {
+			t.Fatalf("scan s-long chunk: %v", err)
+		}
+		chunkTexts = append(chunkTexts, txt)
+		if containsSubstr(txt, "太瑞") {
+			t.Fatalf("stale uncorrected term left in rebuilt multi-chunk segment: %q", txt)
+		}
+		if containsSubstr(txt, "Tauri") {
+			sawTauriChunk = true
+			vec, decErr := voiceprint.DecodeVectorBlob(blob, 4)
+			if decErr != nil || vec[1] < 0.9 {
+				t.Fatalf("expected changed split chunk to be re-embedded for Tauri ([0,1,0,0]), got %v (err=%v)", vec, decErr)
+			}
+		}
+	}
+	if len(chunkTexts) < 2 || !sawTauriChunk {
+		t.Fatalf("expected >= 2 rebuilt chunks with updated Tauri chunk, got %d chunks (sawTauri=%v)", len(chunkTexts), sawTauriChunk)
 	}
 }

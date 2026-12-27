@@ -205,6 +205,18 @@ func TestHotwordMiningWhitespaceParityGoAndSQL(t *testing.T) {
 	if added != 0 || len(items) != 1 {
 		t.Fatalf("expected whitespace-normalized dedup (added=0, len=1), got added=%d len=%d", added, len(items))
 	}
+
+	// Regression (R2 #2): legacy double-spaced and full-width-spaced hotwords can be deleted cleanly.
+	if _, err := store.Writer().ExecContext(ctx, `INSERT INTO hotwords (term, created_at) VALUES ('Seed　ASR', ?)`, nowStr); err != nil {
+		t.Fatalf("seed legacy full-width space hotword: %v", err)
+	}
+	deleted, afterDel, err := store.DeleteHotwords(ctx, []string{"Ogg  Opus", "Seed　ASR"})
+	if err != nil {
+		t.Fatalf("DeleteHotwords legacy spaced terms: %v", err)
+	}
+	if deleted != 2 || len(afterDel) != 0 {
+		t.Fatalf("DeleteHotwords legacy spaced terms = (deleted=%d, remaining=%+v), want (2, [])", deleted, afterDel)
+	}
 }
 
 func TestRecomputeSessionSelfParticipatedRules(t *testing.T) {
