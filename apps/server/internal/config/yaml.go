@@ -139,8 +139,9 @@ type serverFileConfig struct {
 }
 
 type localInferFileConfig struct {
-	URL    *string `yaml:"url"`
-	APIKey *string `yaml:"api_key"`
+	URL       *string   `yaml:"url"`
+	APIKey    *string   `yaml:"api_key"`
+	MaxWindow *Duration `yaml:"max_window"`
 }
 
 type inboxFileConfig struct {
@@ -326,6 +327,7 @@ func (f *fileConfig) apply(cfg *Config) {
 				cfg.setFieldSource("local_infer.api_key", "yaml")
 			}
 		}
+		applyDuration(&cfg.LocalInferMaxWindow, li.MaxWindow)
 	}
 	if in := f.Inbox; in != nil {
 		applyString(&cfg.InboxDir, in.Dir)

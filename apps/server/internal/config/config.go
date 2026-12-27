@@ -28,6 +28,7 @@ const (
 	DefaultMaxUploadBytes            = int64(512 << 20)
 	DefaultLocalInferLoopbackURL     = "http://127.0.0.1:8090"
 	DefaultLocalInferModel           = "heard-local-infer"
+	DefaultLocalInferMaxWindow       = 10 * time.Minute
 	DefaultASRLanguage               = "zh"
 	DefaultSeedASRBaseURL            = "https://openspeech.bytedance.com/api/v3/auc/bigmodel"
 	DefaultSeedASRResourceID         = "volc.seedasr.auc"
@@ -129,8 +130,9 @@ type Config struct {
 	AuthToken         string
 	MaxUploadBytes    int64
 
-	LocalInferURL    string
-	LocalInferAPIKey string
+	LocalInferURL       string
+	LocalInferAPIKey    string
+	LocalInferMaxWindow time.Duration
 
 	ASRProvider               string
 	ASRBaseURL                string
@@ -302,6 +304,13 @@ func (c Config) LocalInferConfigured() bool {
 
 func (c Config) NormalizedLocalInferURL() string {
 	return NormalizeLocalInferRootURL(c.LocalInferURL)
+}
+
+func (c Config) EffectiveLocalInferMaxWindow() time.Duration {
+	if c.LocalInferMaxWindow > 0 {
+		return c.LocalInferMaxWindow
+	}
+	return DefaultLocalInferMaxWindow
 }
 
 func (c Config) hasCloudASRFields() bool {
@@ -1106,6 +1115,9 @@ func (c Config) Validate() error {
 			errs = append(errs, err)
 		}
 	}
+	if c.LocalInferMaxWindow < 0 {
+		errs = append(errs, errors.New("HEARD_LOCAL_INFER_MAX_WINDOW must be >= 0"))
+	}
 
 	asrProvider := strings.ToLower(strings.TrimSpace(c.ASRProvider))
 	switch asrProvider {
@@ -1539,6 +1551,7 @@ func defaultConfig() Config {
 		DataDir:                        DefaultDataDir,
 		InboxPollInterval:              DefaultInboxPollInterval,
 		MaxUploadBytes:                 DefaultMaxUploadBytes,
+		LocalInferMaxWindow:            DefaultLocalInferMaxWindow,
 		ASRLanguage:                    DefaultASRLanguage,
 		CorrectionMaxWindowTokens:      DefaultCorrectionMaxWindowTokens,
 		CorrectionAudioMode:            DefaultCorrectionAudioMode,
@@ -1844,6 +1857,9 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 
 	applyEnvStringLocked("HEARD_LOCAL_INFER_URL", "local_infer.url", &cfg.LocalInferURL)
 	applyEnvStringLocked("HEARD_LOCAL_INFER_API_KEY", "local_infer.api_key", &cfg.LocalInferAPIKey)
+	if err := applyEnvDuration("HEARD_LOCAL_INFER_MAX_WINDOW", &cfg.LocalInferMaxWindow); err != nil {
+		return err
+	}
 
 	applyEnvStringLocked("HEARD_ASR_PROVIDER", "asr_mode", &cfg.ASRProvider)
 	applyEnvString("HEARD_ASR_BASE_URL", &cfg.ASRBaseURL)
@@ -2064,6 +2080,8 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, ov flagOverrides, visited ma
 		case "local-infer-api-key":
 			cfg.LocalInferAPIKey = flagCfg.LocalInferAPIKey
 			cfg.setFieldSource("local_infer.api_key", "env_locked")
+		case "local-infer-max-window":
+			cfg.LocalInferMaxWindow = flagCfg.LocalInferMaxWindow
 		case "asr-provider":
 			cfg.ASRProvider = flagCfg.ASRProvider
 			cfg.setFieldSource("asr_mode", "env_locked")
@@ -2375,6 +2393,7 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, ov *flagOverrides) {
 	fs.Int64Var(&cfg.MaxUploadBytes, "max-upload-bytes", cfg.MaxUploadBytes, "Maximum allowed HTTP upload and pull-sync file size in bytes")
 	fs.StringVar(&cfg.LocalInferURL, "local-infer-url", cfg.LocalInferURL, "Optional heard-local-infer base URL (e.g. http://100.x.y.z:8090)")
 	fs.StringVar(&cfg.LocalInferAPIKey, "local-infer-api-key", cfg.LocalInferAPIKey, "Optional Bearer API key for heard-local-infer")
+	fs.DurationVar(&cfg.LocalInferMaxWindow, "local-infer-max-window", cfg.LocalInferMaxWindow, "Maximum single/dual-track ASR window duration for local_infer (default 10m)")
 	fs.StringVar(&cfg.ASRProvider, "asr-provider", cfg.ASRProvider, "Optional ASR provider override (local_infer, openai_compat, deepgram, seed_asr, disabled)")
 	fs.StringVar(&cfg.ASRBaseURL, "asr-base-url", cfg.ASRBaseURL, "Cloud ASR base URL")
 	fs.StringVar(&cfg.ASRAPIKey, "asr-api-key", cfg.ASRAPIKey, "Cloud ASR API key")

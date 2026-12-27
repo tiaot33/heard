@@ -73,13 +73,13 @@
 | `models.cache_dir` | `LOCAL_INFER_CACHE_DIR` | `path` | `~/.cache/heard-local-infer/models` | GGUF 模型缓存目录（未设 `HOME`/`USERPROFILE` 时在 Windows 回退到 `%LOCALAPPDATA%\heard-local-infer\models`，再回退到 `.heard-local-infer-cache/models`） |
 | `models.crispasr_bin` | `LOCAL_INFER_CRISPASR_BIN` | `path?` | `null` | 显式指定官方预编译 `crispasr`（`v0.8.61`）可执行文件路径；未设时依次搜索 `<exe>/crispasr`、`<exe>/bin/crispasr`、`<cache_dir>/../crispasr/v0.8.61/...`、`PATH`，缺失且 `auto_download=true` 时自动从 GitHub Releases 拉取官方预编译包 |
 | `models.auto_download` | `LOCAL_INFER_AUTO_DOWNLOAD` | `bool` | `true` | 本地缺失 `crispasr` 或 GGUF 模型时是否自动纯 HTTP 下载并原子落盘（若显式设置了 `crispasr_bin` / `*_path` 且不存在，不会触发自动下载） |
-| —（仅环境变量） | `HF_ENDPOINT` | `string` | `"https://huggingface.co"` | 模型下载源地址，必须以 `http://` 或 `https://` 开头；以 `https://` 开头时会先探测本地 HF 缓存（`HF_HUB_CACHE` → `$HF_HOME/hub` → `~/.cache/huggingface/hub`）复用 |
+| —（仅环境变量） | `HF_ENDPOINT` | `string` | `"https://huggingface.co"` | 模型下载源地址，必须以 `http://` 或 `https://` 开头；以 `https://` 开头时会先探测本地 HF 缓存（`HF_HUB_CACHE` → `$HF_HOME/hub` → `~/.cache/huggingface/hub`）复用；遇镜像站 `429` 限流自动退避重试并提示回退直连 |
 | —（仅环境变量） | `HF_TOKEN` | `string?` | `null` | 可选 HuggingFace Bearer 访问令牌 |
 | —（仅环境变量） | `LOCAL_INFER_CRISPASR_RELEASE_BASE_URL` | `string` | `https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61` | 可选；覆盖自动下载官方 `crispasr` 预编译压缩包的基址（便于内网镜像） |
 | `models.backend` | `LOCAL_INFER_BACKEND` | `string` | `"vibevoice"` | CrispASR ASR 后端标识（默认 `vibevoice` 走 CLI 模式以规避 `v0.8.61 --server` 16 kHz → 24 kHz 1.5× 加速 Bug；其他 16 kHz 后端如 `qwen3`、`firered-asr`、`parakeet` 走托管 `crispasr --server` 进程） |
 | `models.threads` | `LOCAL_INFER_THREADS` | `i32` | `0` | `>= 0`；`0` 使用 `crispasr` 默认线程数 |
 | `models.model_repo` | — | `string` | `"cstr/vibevoice-asr-GGUF"` | 主 ASR 模型 HuggingFace 仓库（默认 VibeVoice-ASR 为 MIT 许可证） |
-| `models.model_file` | `LOCAL_INFER_MODEL_FILE` | `string` | `"vibevoice-asr-q4_k.gguf"` | 主 ASR GGUF 文件名；默认 `Q4_K_M`（约 4.6 GB，适合 16–32 GB 机器），内存充裕可切 `vibevoice-asr-q8_0.gguf` |
+| `models.model_file` | `LOCAL_INFER_MODEL_FILE` | `string` | `"vibevoice-asr-q4_k.gguf"` | 主 ASR GGUF 文件名；**16 GB 机器推荐**默认 `vibevoice-asr-q4_k.gguf`（~4.59 GB）；**Apple Silicon ≥32 GB 统一内存推荐** `vibevoice-asr-q8_0.gguf`（~9.01 GB，Metal 实测速度比 `q4_k` 快 ~2× 且质量更高） |
 | `models.model_path` | `LOCAL_INFER_MODEL_PATH` | `path?` | `null` | 显式覆盖本地主 ASR GGUF 文件路径（跳过缓存与自动下载，强校验 GGUF 头） |
 | `models.aligner_repo` | — | `string` | `"cstr/qwen3-forced-aligner-0.6b-GGUF"` | 可选词级对齐器仓库（Apache-2.0） |
 | `models.aligner_file` | `LOCAL_INFER_ALIGNER_FILE` | `string` | `"qwen3-forced-aligner-0.6b-q4_k.gguf"` | 可选词级对齐器 GGUF 文件名（约 504 MB）；设为 `""` 空字符串（且未设 `aligner_model_path`）即可完全关闭 `--align-only` 词级对齐，仅输出段级时间戳 |

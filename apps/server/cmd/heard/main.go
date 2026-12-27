@@ -871,6 +871,9 @@ func buildRuntimeProviders(
 		rp.ASRProviderName = "local_infer"
 		rp.ASR = asr
 		rp.SerializeDualTrack = true
+		maxWin := cfg.EffectiveLocalInferMaxWindow()
+		rp.DualTrackMaxWindow = maxWin
+		rp.SingleTrackMaxWindow = maxWin
 		if localInferMonitor != nil {
 			rp.ASRReady = localInferMonitor.IsOnline
 		}
@@ -1100,6 +1103,9 @@ func buildPipelineWorkerWithDeps(
 			Timeout:          cfg.ASRTimeout,
 		})
 		serializeDualTrack = true
+		maxWin := cfg.EffectiveLocalInferMaxWindow()
+		dualTrackMaxWindow = maxWin
+		singleTrackMaxWindow = maxWin
 		if localInferMonitor != nil {
 			asrReady = localInferMonitor.IsOnline
 		}

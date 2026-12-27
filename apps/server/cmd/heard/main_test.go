@@ -1774,3 +1774,32 @@ func TestInFlightVoiceprintJobSurvivesRuntimeSwapToNewExtractor(t *testing.T) {
 		t.Fatalf("voiceprint attempt = (%q, %q), want (vp-a, done)", attemptModel, attemptStage)
 	}
 }
+
+func TestBuildRuntimeProvidersLocalInferWindowDefaultsAndOverride(t *testing.T) {
+	defaultCfg := config.Config{
+		ASRProvider:   "local_infer",
+		LocalInferURL: "http://127.0.0.1:18090",
+	}
+	rp, _, _, err := buildRuntimeProviders(defaultCfg, config.ResolvedONNX{}, nil)
+	if err != nil {
+		t.Fatalf("buildRuntimeProviders(default): %v", err)
+	}
+	if rp.SingleTrackMaxWindow != config.DefaultLocalInferMaxWindow || rp.DualTrackMaxWindow != config.DefaultLocalInferMaxWindow {
+		t.Fatalf("default local_infer windows = (single=%v, dual=%v), want (%v, %v)",
+			rp.SingleTrackMaxWindow, rp.DualTrackMaxWindow, config.DefaultLocalInferMaxWindow, config.DefaultLocalInferMaxWindow)
+	}
+	if !rp.SerializeDualTrack {
+		t.Fatal("expected local_infer SerializeDualTrack=true")
+	}
+
+	overrideCfg := defaultCfg
+	overrideCfg.LocalInferMaxWindow = 12 * time.Minute
+	rp2, _, _, err := buildRuntimeProviders(overrideCfg, config.ResolvedONNX{}, nil)
+	if err != nil {
+		t.Fatalf("buildRuntimeProviders(override): %v", err)
+	}
+	if rp2.SingleTrackMaxWindow != 12*time.Minute || rp2.DualTrackMaxWindow != 12*time.Minute {
+		t.Fatalf("override local_infer windows = (single=%v, dual=%v), want (12m, 12m)",
+			rp2.SingleTrackMaxWindow, rp2.DualTrackMaxWindow)
+	}
+}

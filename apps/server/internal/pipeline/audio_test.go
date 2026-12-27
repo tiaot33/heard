@@ -366,7 +366,7 @@ func firstToneOnsetMs(t *testing.T, wavPath string, threshold int16) float64 {
 
 func TestBuildExtractSpeechClipArgs(t *testing.T) {
 	opusTail := []string{
-		"-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "40k",
+		"-ac", "1", "-ar", "24000", "-c:a", "libopus", "-b:a", "40k",
 		"-vbr", "on", "-application", "audio", "out.ogg",
 	}
 	tests := []struct {
@@ -471,6 +471,18 @@ func TestBuildSplitDualTrackArgsOpusQuality(t *testing.T) {
 	}
 	if bitrateCount != 2 {
 		t.Fatalf("expected 40k bitrate for both left and right outputs, got count=%d in %v", bitrateCount, args)
+	}
+	rateCount := 0
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-ar" && args[i+1] == "24000" {
+			rateCount++
+		}
+		if args[i] == "-filter_complex" && !bytes.Contains([]byte(args[i+1]), []byte("aresample=24000")) {
+			t.Fatalf("expected aresample=24000 in filter_complex, got %q", args[i+1])
+		}
+	}
+	if rateCount != 2 {
+		t.Fatalf("expected -ar 24000 for both left and right outputs, got count=%d in %v", rateCount, args)
 	}
 }
 
@@ -600,5 +612,59 @@ func TestExtractSpeechClipOpusRealFFmpeg(t *testing.T) {
 	}
 	if math.Abs(float64(p2.DurationMs-4000)) > 200 {
 		t.Fatalf("win2 duration = %d ms, want ~4000 ms", p2.DurationMs)
+	}
+}
+
+func readOggOpusInputSampleRate(t *testing.T, oggPath string) uint32 {
+	t.Helper()
+	raw, err := os.ReadFile(oggPath)
+	if err != nil {
+		t.Fatalf("read ogg %s: %v", oggPath, err)
+	}
+	idx := bytes.Index(raw, []byte("OpusHead"))
+	if idx < 0 || idx+16 > len(raw) {
+		t.Fatalf("ogg %s missing OpusHead header", oggPath)
+	}
+	return binary.LittleEndian.Uint32(raw[idx+12 : idx+16])
+}
+
+func TestOpusClips24kHzRealFFmpeg(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+
+	// Synthesize a 48 kHz stereo WAV with a 10 kHz tone (above 16 kHz Nyquist = 8 kHz)
+	// so only a 24 kHz+ Opus pipeline preserves the signal.
+	wavPath := filepath.Join(tmpDir, "stereo-48k.wav")
+	synthesizeStereoToneWAV(t, wavPath, 48000, 1.5, 10000, 10000)
+
+	clipPath := filepath.Join(tmpDir, "clip24k.ogg")
+	if err := ExtractSpeechClipOpus(ctx, "ffmpeg", wavPath, clipPath, 0, 1500); err != nil {
+		t.Fatalf("ExtractSpeechClipOpus: %v", err)
+	}
+	if sr := readOggOpusInputSampleRate(t, clipPath); sr != 24000 {
+		t.Fatalf("ExtractSpeechClipOpus OpusHead input_sample_rate = %d, want 24000", sr)
+	}
+	if p, err := ingest.ProbeAudio(ctx, clipPath); err != nil || p.Channels != 1 {
+		t.Fatalf("ProbeAudio(clip24k) = (%+v, %v), want 1ch decodable Opus", p, err)
+	}
+
+	splitDir := filepath.Join(tmpDir, "split24k")
+	if err := os.MkdirAll(splitDir, 0o755); err != nil {
+		t.Fatalf("mkdir split24k: %v", err)
+	}
+	splitRes, err := SplitDualTrackOpus(ctx, "ffmpeg", wavPath, splitDir)
+	if err != nil {
+		t.Fatalf("SplitDualTrackOpus: %v", err)
+	}
+	for name, p := range map[string]string{"left": splitRes.LeftPath, "right": splitRes.RightPath} {
+		if sr := readOggOpusInputSampleRate(t, p); sr != 24000 {
+			t.Fatalf("SplitDualTrackOpus(%s) OpusHead input_sample_rate = %d, want 24000", name, sr)
+		}
+		if probe, err := ingest.ProbeAudio(ctx, p); err != nil || probe.Channels != 1 {
+			t.Fatalf("ProbeAudio(%s) = (%+v, %v), want 1ch decodable Opus", name, probe, err)
+		}
 	}
 }

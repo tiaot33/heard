@@ -45,6 +45,8 @@ server:
 local_infer:
   url: ""
   api_key: ""
+  # 单/双轨长音频送往 local_infer 的最大切窗时长（默认 10m，按后半段最大静音边界切分并跨窗声纹缝合）
+  # max_window: "10m"
 
 # 场景 3：纯云端 ASR（留空 local_infer 时生效）
 # 推荐：仅填 seed_api_key 即自动启用火山引擎 Seed-ASR 2.0（volc.seedasr.auc，支持中英混说、场内说话人分离、词级时间戳与热词）；

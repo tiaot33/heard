@@ -24,6 +24,7 @@ const (
 	maxFFmpegStderrBytes       = 8 << 10
 	leftTrackSilentMaxVolumeDB = -65.0
 	minValidOggOpusBytes       = 28
+	asrOpusSampleRate          = "24000"
 	asrOpusBitrate             = "40k"
 )
 
@@ -111,9 +112,9 @@ func buildSplitDualTrackArgs(inputPath, leftPath, rightPath string) []string {
 		"-nostdin",
 		"-y",
 		"-i", inputPath,
-		"-filter_complex", "aresample=16000,channelsplit=channel_layout=stereo[l][r];[l]volumedetect[lout]",
-		"-map", "[lout]", "-ac", "1", "-c:a", "libopus", "-b:a", asrOpusBitrate, "-vbr", "on", "-application", "audio", leftPath,
-		"-map", "[r]", "-ac", "1", "-c:a", "libopus", "-b:a", asrOpusBitrate, "-vbr", "on", "-application", "audio", rightPath,
+		"-filter_complex", "aresample=" + asrOpusSampleRate + ",channelsplit=channel_layout=stereo[l][r];[l]volumedetect[lout]",
+		"-map", "[lout]", "-ac", "1", "-ar", asrOpusSampleRate, "-c:a", "libopus", "-b:a", asrOpusBitrate, "-vbr", "on", "-application", "audio", leftPath,
+		"-map", "[r]", "-ac", "1", "-ar", asrOpusSampleRate, "-c:a", "libopus", "-b:a", asrOpusBitrate, "-vbr", "on", "-application", "audio", rightPath,
 	}
 }
 
@@ -297,7 +298,7 @@ func buildHybridSeekInputArgs(inputPath string, sourceOffsetMs, sourceEndMs int6
 func buildExtractSpeechClipArgs(inputPath, outPath string, sourceOffsetMs, sourceEndMs int64) []string {
 	return append(buildHybridSeekInputArgs(inputPath, sourceOffsetMs, sourceEndMs),
 		"-ac", "1",
-		"-ar", "16000",
+		"-ar", asrOpusSampleRate,
 		"-c:a", "libopus",
 		"-b:a", asrOpusBitrate,
 		"-vbr", "on",
@@ -308,7 +309,7 @@ func buildExtractSpeechClipArgs(inputPath, outPath string, sourceOffsetMs, sourc
 
 // ExtractSpeechClipOpus slices a contiguous interval [sourceOffsetMs, sourceEndMs)
 // using hybrid exact -ss seeking (never atrim+concat silence splicing) and encodes it
-// as 16kHz mono Ogg Opus (BSD-3-Clause libopus) with OggS header verification.
+// as 24kHz mono Ogg Opus (BSD-3-Clause libopus) with OggS header verification.
 func ExtractSpeechClipOpus(ctx context.Context, ffmpegBin, inputPath, outPath string, sourceOffsetMs, sourceEndMs int64) error {
 	ffmpegBin = cmp.Or(strings.TrimSpace(ffmpegBin), "ffmpeg")
 	args := buildExtractSpeechClipArgs(inputPath, outPath, sourceOffsetMs, sourceEndMs)

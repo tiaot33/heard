@@ -5,7 +5,10 @@
 **调用方向**：`heard-local-infer` **被动监听 HTTP 端口**（默认 `127.0.0.1:8090`），由 **`apps/server` 主动发起**标准 OpenAI 兼容转写请求（`POST /v1/audio/transcriptions`），零代码替代云端 ASR 并保证敏感会议音频不出私网。
 
 > **许可证与默认档位说明**：
-> - **默认推荐栈（全栈零 Python、零 ONNX，MIT / Apache-2.0）**：`CrispASR v0.8.61`（MIT）+ `VibeVoice-ASR Q4_K_M`（MIT，~4.59 GB，内置长窗说话人分离；可配置 `Q8_0` ~9.01 GB）+ `Qwen3-ForcedAligner-0.6B Q4_K`（Apache-2.0，~504 MB）。Silero VAD 与 WeSpeaker 跨场声纹统一收口在 `apps/server` 侧完成。
+> - **默认推荐栈（全栈零 Python、零 ONNX，MIT / Apache-2.0）**：`CrispASR v0.8.61`（MIT）+ `VibeVoice-ASR`（MIT，原生 24 kHz 直通与长窗说话人分离）+ `Qwen3-ForcedAligner-0.6B Q4_K`（Apache-2.0，~504 MB，按需降采样至 16 kHz 对齐）。Silero VAD 与 WeSpeaker 跨场声纹统一收口在 `apps/server` 侧完成。
+> - **Apple Silicon 统一内存实测分档推荐**：
+>   - **≥32 GB 统一内存**：推荐 `model_file: "vibevoice-asr-q8_0.gguf"`（~9.01 GB），Metal 实测推理速度比 `q4_k` 快约 **2×**（同样本约 16.0s vs 29.1s）且识别质量更高；
+>   - **16 GB 统一内存**：推荐默认 `vibevoice-asr-q4_k.gguf"`（~4.59 GB），内存余量更稳妥。
 > - **可选通用后处理分离器许可提示**：若切换到 16 kHz 通用后端并启用 `diarize_method: foxnose`（使用 `wespeaker-resnet34-lm.gguf`，**CC-BY-4.0** 需署名）或 `diarize_method: sortformer`（`Nemotron-3-Diarization`，**OpenMDW-1.1**），请按对应权重协议合规使用；默认 `vibevoice` 的 `diarize_method: native` 无需上述权重。
 
 ---

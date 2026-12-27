@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::audio::DecodedAudio;
+use crate::audio::{
+    self, DecodedAudio, TARGET_SAMPLE_RATE, VIBEVOICE_SAMPLE_RATE,
+};
 use crate::config::{Config, ModelsConfig};
 use crate::crispasr::{
     ManagedCrispAsrServer, align_segments_with_crispasr, run_vibevoice_cli,
-    write_pcm_f32_range_as_wav_16k,
+    write_pcm_f32_range_as_wav, write_pcm_f32_range_as_wav_16k,
 };
 use crate::download::{ensure_aligner_model_gguf, ensure_asr_model_gguf, ensure_crispasr_binary};
 use crate::pipeline::{
@@ -32,6 +34,7 @@ pub struct HealthEngineSnapshot {
 pub struct TranscribeJob {
     pub audio: DecodedAudio,
     pub pcm_file: Option<PathBuf>,
+    pub sample_rate: u32,
     pub sample_count: usize,
     pub format: ResponseFormat,
     pub language: Option<String>,
@@ -150,16 +153,21 @@ impl WorkerRuntimeState {
         let _dir_cleanup = DirCleanup(work_dir.clone());
 
         let wav_path = work_dir.join("input.wav");
-        write_pcm_f32_range_as_wav_16k(pcm_file, 0, job.sample_count, &wav_path)?;
-
         let t_asr = Instant::now();
         let raw_segments = if self.models_cfg.is_vibevoice_backend() {
-            // VibeVoice ALWAYS runs via CLI subprocess (24 kHz native decode, zero 16k->24k bug).
+            // VibeVoice ALWAYS receives a 24 kHz native WAV via CLI subprocess (zero 16k->24k resampling).
+            let vv_rate = if job.sample_rate > 0 {
+                job.sample_rate
+            } else {
+                VIBEVOICE_SAMPLE_RATE
+            };
+            write_pcm_f32_range_as_wav(pcm_file, 0, job.sample_count, vv_rate, &wav_path)?;
             run_vibevoice_cli(
                 &crispasr_bin,
                 &self.models_cfg.backend,
                 &model_path,
                 &wav_path,
+                duration,
                 &work_dir,
                 &job.hotwords,
                 self.models_cfg.threads,
@@ -167,6 +175,7 @@ impl WorkerRuntimeState {
                 shutdown,
             )?
         } else {
+            write_pcm_f32_range_as_wav_16k(pcm_file, 0, job.sample_count, &wav_path)?;
             // 16 kHz backends run via managed `crispasr --server` subprocess with idle kill.
             let need_respawn = match self.managed_server.as_mut() {
                 Some(srv) => {
@@ -214,33 +223,72 @@ impl WorkerRuntimeState {
 
         // Optional word-level alignment via `crispasr --align-only` on clean non-placeholder
         // segments, with lossless fallback to segment-level timestamps on error / RC=10.
+        // Qwen3-ForcedAligner always requires 16 kHz PCM; when VibeVoice ran at native 24 kHz,
+        // downsample to a temporary 16 kHz PCM file on demand inside `work_dir`.
         if !response.segments.is_empty() {
             match ensure_aligner_model_gguf(&self.models_cfg, Some(&job.cancel)) {
                 Ok(Some(aligner_path)) => {
                     let t_align = Instant::now();
-                    match align_segments_with_crispasr(
-                        &crispasr_bin,
-                        &aligner_path,
-                        pcm_file,
-                        job.sample_count,
-                        duration,
-                        &work_dir,
-                        self.models_cfg.threads,
-                        &mut response.segments,
-                        &job.cancel,
-                        shutdown,
-                    ) {
-                        Ok((aligned, fallbacks)) => {
-                            metrics.align_ms = t_align.elapsed().as_secs_f64() * 1000.0;
-                            metrics.aligned_segments = aligned;
-                            metrics.fallback_segments = fallbacks;
+                    let align_pcm_res: Result<(PathBuf, usize), EngineError> =
+                        if job.sample_rate == TARGET_SAMPLE_RATE {
+                            Ok((pcm_file.to_path_buf(), job.sample_count))
+                        } else if job.sample_rate == VIBEVOICE_SAMPLE_RATE {
+                            let align_16k = work_dir.join("align_16k.f32");
+                            match audio::resample_pcm_f32_file_24k_to_16k(
+                                pcm_file,
+                                job.sample_count,
+                                &align_16k,
+                                &job.cancel,
+                                shutdown,
+                            ) {
+                                Ok(n16) => Ok((align_16k, n16)),
+                                Err(audio::AudioError::Cancelled) => Err(EngineError::Cancelled),
+                                Err(err) => Err(EngineError::Internal(format!(
+                                    "failed downsampling 24 kHz PCM to 16 kHz for aligner: {err}"
+                                ))),
+                            }
+                        } else {
+                            Err(EngineError::Internal(format!(
+                                "unsupported sample rate {} Hz for 16 kHz aligner",
+                                job.sample_rate
+                            )))
+                        };
+
+                    match align_pcm_res {
+                        Ok((align_pcm_path, align_samples)) => {
+                            match align_segments_with_crispasr(
+                                &crispasr_bin,
+                                &aligner_path,
+                                &align_pcm_path,
+                                align_samples,
+                                duration,
+                                &work_dir,
+                                self.models_cfg.threads,
+                                &mut response.segments,
+                                &job.cancel,
+                                shutdown,
+                            ) {
+                                Ok((aligned, fallbacks)) => {
+                                    metrics.align_ms = t_align.elapsed().as_secs_f64() * 1000.0;
+                                    metrics.aligned_segments = aligned;
+                                    metrics.fallback_segments = fallbacks;
+                                }
+                                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                                Err(err) => {
+                                    metrics.align_ms = t_align.elapsed().as_secs_f64() * 1000.0;
+                                    metrics.fallback_segments = response.segments.len();
+                                    tracing::warn!(
+                                        "word-level alignment failed ({err}); returning transcription losslessly with segment-level timestamps"
+                                    );
+                                }
+                            }
                         }
                         Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
                         Err(err) => {
                             metrics.align_ms = t_align.elapsed().as_secs_f64() * 1000.0;
                             metrics.fallback_segments = response.segments.len();
                             tracing::warn!(
-                                "word-level alignment failed ({err}); returning transcription losslessly with segment-level timestamps"
+                                "word-level alignment prep failed ({err}); returning transcription losslessly with segment-level timestamps"
                             );
                         }
                     }
@@ -457,5 +505,140 @@ impl InferenceService for CrispAsrEngine {
         {
             let _ = tx.send(EngineCmd::Shutdown);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CliArgs, Config};
+    use std::collections::HashMap;
+
+    #[cfg(unix)]
+    #[test]
+    fn vibevoice_engine_feeds_24khz_wav_to_cli_and_16khz_wav_to_forced_aligner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_crispasr = dir.path().join("fake-crispasr.sh");
+        let vv_rate_file = dir.path().join("vv_rate.txt");
+        let align_rate_file = dir.path().join("align_rate.txt");
+        let vv_args_file = dir.path().join("vv_args.txt");
+
+        let script = format!(
+            r#"#!/bin/sh
+IS_ALIGN=0
+OUT_PREFIX=""
+WAV_FILE=""
+ARGS="$*"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --align-only) IS_ALIGN=1; shift ;;
+    -of) OUT_PREFIX="$2"; shift 2 ;;
+    -f) WAV_FILE="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+RATE=$(od -An -j24 -N4 -tu4 "$WAV_FILE" | tr -d ' \n')
+if [ "$IS_ALIGN" -eq 1 ]; then
+  echo "$RATE" > "{align_rate}"
+  echo '[{{"text":"native 24k test","start":0.10,"end":1.80,"words":[{{"word":"native","start":0.10,"end":0.60}},{{"word":"24k","start":0.60,"end":1.10}},{{"word":"test","start":1.10,"end":1.80}}]}}]'
+  exit 0
+fi
+echo "$RATE" > "{vv_rate}"
+echo "$ARGS" > "{vv_args}"
+cat > "${{OUT_PREFIX}}.json" <<'EOF'
+{{"transcription":[{{"offsets":{{"from":100,"to":1800}},"speaker":"(Speaker 0)","text":"native 24k test"}}]}}
+EOF
+exit 0
+"#,
+            vv_rate = vv_rate_file.display(),
+            align_rate = align_rate_file.display(),
+            vv_args = vv_args_file.display(),
+        );
+        fs::write(&fake_crispasr, script).unwrap();
+        fs::set_permissions(&fake_crispasr, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let make_fake_gguf = |name: &str| {
+            let p = dir.path().join(name);
+            let mut data = b"GGUF".to_vec();
+            data.extend_from_slice(&3u32.to_le_bytes());
+            data.resize(64, 0);
+            fs::write(&p, data).unwrap();
+            p
+        };
+        let model_path = make_fake_gguf("vibevoice-asr-q8_0.gguf");
+        let aligner_path = make_fake_gguf("qwen3-forced-aligner-0.6b-q4_k.gguf");
+
+        let yaml = format!(
+            r#"
+server:
+  listen_addr: "127.0.0.1:0"
+  temp_dir: "{}"
+models:
+  cache_dir: "{}"
+  crispasr_bin: "{}"
+  auto_download: false
+  backend: "vibevoice"
+  model_path: "{}"
+  aligner_model_path: "{}"
+"#,
+            dir.path().join("tmp").display(),
+            dir.path().join("models").display(),
+            fake_crispasr.display(),
+            model_path.display(),
+            aligner_path.display(),
+        );
+        let cfg = Config::from_sources(&CliArgs::default(), Some(&yaml), &HashMap::new()).unwrap();
+        let mut state = WorkerRuntimeState::new(&cfg, dir.path().join("work"));
+        fs::create_dir_all(&state.temp_dir).unwrap();
+
+        let pcm24_path = dir.path().join("input_24k.f32");
+        let sample_count_24k = VIBEVOICE_SAMPLE_RATE as usize * 2; // 2.0s @ 24 kHz
+        audio::write_pcm_f32_file(&pcm24_path, &vec![0.15_f32; sample_count_24k]).unwrap();
+
+        let job = TranscribeJob {
+            audio: DecodedAudio {
+                samples: Vec::new(),
+                duration_sec: 2.0,
+                peak: 0.15,
+                is_silent: false,
+            },
+            pcm_file: Some(pcm24_path),
+            sample_rate: VIBEVOICE_SAMPLE_RATE,
+            sample_count: sample_count_24k,
+            format: ResponseFormat::DiarizedJson,
+            language: Some("en".to_owned()),
+            hotwords: vec!["VibeVoice".to_owned()],
+            cancel: Arc::new(AtomicBool::new(false)),
+            permit: None,
+            temp_guard: None,
+        };
+        let shutdown = AtomicBool::new(false);
+        let (resp, metrics) = state.handle_transcribe(job, &shutdown).unwrap();
+
+        assert_eq!(resp.segments.len(), 1);
+        assert_eq!(resp.segments[0].speaker.as_deref(), Some("spk_0"));
+        assert_eq!(resp.segments[0].words.len(), 3);
+        assert_eq!(metrics.aligned_segments, 1);
+
+        // VibeVoice CLI MUST receive 24,000 Hz WAV header and `-n` token cap:
+        assert_eq!(
+            fs::read_to_string(&vv_rate_file).unwrap().trim(),
+            "24000",
+            "VibeVoice CLI must receive 24 kHz WAV directly"
+        );
+        assert!(
+            fs::read_to_string(&vv_args_file)
+                .unwrap()
+                .contains("-n 256"),
+            "VibeVoice CLI must include conservative -n cap"
+        );
+        // Qwen3-ForcedAligner MUST still receive 16,000 Hz WAV header:
+        assert_eq!(
+            fs::read_to_string(&align_rate_file).unwrap().trim(),
+            "16000",
+            "Qwen3-ForcedAligner must still receive 16 kHz WAV"
+        );
     }
 }

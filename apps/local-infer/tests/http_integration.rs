@@ -1758,3 +1758,112 @@ models:
         "heard-local-infer must exit 0 on SIGTERM, got {exit:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_server_routes_24khz_pcm_to_vibevoice_and_16khz_pcm_to_qwen3() {
+    use heard_local_infer::audio::{TARGET_SAMPLE_RATE, VIBEVOICE_SAMPLE_RATE, write_pcm16_mono_wav};
+    use std::sync::atomic::AtomicU32;
+
+    struct RateCaptureEngine {
+        seen_rate: Arc<AtomicU32>,
+    }
+    impl InferenceService for RateCaptureEngine {
+        fn health_snapshot(&self) -> HealthEngineSnapshot {
+            HealthEngineSnapshot {
+                device: "mock".to_owned(),
+                asr_backend: "crispasr/test".to_owned(),
+                diarizer_backend: "crispasr/native".to_owned(),
+                aligner_backend: None,
+                models_loaded: false,
+            }
+        }
+        fn transcribe(
+            &self,
+            job: TranscribeJob,
+        ) -> oneshot::Receiver<Result<(TranscriptionResponse, PipelineMetrics), EngineError>> {
+            self.seen_rate.store(job.sample_rate, Ordering::SeqCst);
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok((
+                TranscriptionResponse {
+                    text: format!("rate={}", job.sample_rate),
+                    duration: job.audio.duration_sec,
+                    segments: vec![TranscriptSegment {
+                        start: 0.0,
+                        end: job.audio.duration_sec,
+                        speaker: Some("spk_0".to_owned()),
+                        text: format!("rate={}", job.sample_rate),
+                        confidence: None,
+                        words: vec![],
+                    }],
+                },
+                PipelineMetrics::default(),
+            )));
+            rx
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let wav24_path = dir.path().join("speech24k.wav");
+    let samples24: Vec<i16> = (0..24_000)
+        .map(|i| if (i / 30) % 2 == 0 { 2200 } else { -2200 })
+        .collect();
+    write_pcm16_mono_wav(&wav24_path, VIBEVOICE_SAMPLE_RATE, &samples24).unwrap();
+    let wav24_bytes = fs::read(&wav24_path).unwrap();
+
+    // 1. VibeVoice backend must decode native 24 kHz WAV directly at 24,000 Hz:
+    let vv_rate = Arc::new(AtomicU32::new(0));
+    let vv_yaml = format!(
+        "server:\n  listen_addr: \"127.0.0.1:0\"\n  temp_dir: \"{}\"\nmodels:\n  cache_dir: \"{}\"\n  backend: \"vibevoice\"\n",
+        dir.path().join("vv-tmp").display(),
+        dir.path().join("vv-models").display(),
+    );
+    let vv_cfg = Config::from_sources(&CliArgs::default(), Some(&vv_yaml), &HashMap::new()).unwrap();
+    let vv_state = AppState::new(&vv_cfg, Arc::new(RateCaptureEngine { seen_rate: Arc::clone(&vv_rate) })).unwrap();
+    let vv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vv_addr = vv_listener.local_addr().unwrap();
+    let (vv_tx, vv_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = serve_with_shutdown(vv_listener, vv_state, async move { let _ = vv_rx.await; }).await;
+    });
+
+    let (st, _, body) = post_multipart(
+        vv_addr,
+        None,
+        "speech24k.wav",
+        "audio/wav",
+        &wav24_bytes,
+        &[("model", "local-asr-diarize"), ("response_format", "diarized_json")],
+    );
+    let _ = vv_tx.send(());
+    assert_eq!(st, 200, "vibevoice 24k upload failed: {body}");
+    assert_eq!(vv_rate.load(Ordering::SeqCst), VIBEVOICE_SAMPLE_RATE);
+
+    // 2. Non-VibeVoice 16 kHz backend (e.g. qwen3) must decode at 16,000 Hz:
+    let q3_rate = Arc::new(AtomicU32::new(0));
+    let q3_yaml = format!(
+        "server:\n  listen_addr: \"127.0.0.1:0\"\n  temp_dir: \"{}\"\nmodels:\n  cache_dir: \"{}\"\n  backend: \"qwen3\"\n",
+        dir.path().join("q3-tmp").display(),
+        dir.path().join("q3-models").display(),
+    );
+    let q3_cfg = Config::from_sources(&CliArgs::default(), Some(&q3_yaml), &HashMap::new()).unwrap();
+    let q3_state = AppState::new(&q3_cfg, Arc::new(RateCaptureEngine { seen_rate: Arc::clone(&q3_rate) })).unwrap();
+    let q3_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let q3_addr = q3_listener.local_addr().unwrap();
+    let (q3_tx, q3_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = serve_with_shutdown(q3_listener, q3_state, async move { let _ = q3_rx.await; }).await;
+    });
+
+    let wav16_bytes = make_speech_wav_bytes(16_000);
+    let (st2, _, body2) = post_multipart(
+        q3_addr,
+        None,
+        "speech16k.wav",
+        "audio/wav",
+        &wav16_bytes,
+        &[("model", "local-asr-diarize"), ("response_format", "diarized_json")],
+    );
+    let _ = q3_tx.send(());
+    assert_eq!(st2, 200, "qwen3 16k upload failed: {body2}");
+    assert_eq!(q3_rate.load(Ordering::SeqCst), TARGET_SAMPLE_RATE);
+}
