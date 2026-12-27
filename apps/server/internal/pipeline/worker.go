@@ -1492,16 +1492,18 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 		return db.SessionTranscriptSnapshot{}, false, fmt.Errorf("transcript correction rerun failed on %d/%d windows", failedWindows, totalWindows)
 	}
 	if len(glossaryCounts) > 0 {
-		hits := make([]db.CorrectionGlossaryHit, 0, len(glossaryCounts))
+		rawHits := make([]db.CorrectionGlossaryHit, 0, len(glossaryCounts))
 		for pair, cnt := range glossaryCounts {
-			hits = append(hits, db.CorrectionGlossaryHit{
+			rawHits = append(rawHits, db.CorrectionGlossaryHit{
 				From:        pair.from,
 				To:          pair.to,
 				Occurrences: cnt,
 			})
 		}
-		if recErr := w.store.RecordCorrectionGlossaryHits(ctx, job.SessionID, hits, w.now()); recErr != nil {
-			w.logger.Warn("record correction glossary hits failed", "session_id", job.SessionID, "err", recErr)
+		if hits := ExtractHotwordCandidatesFromPairs(rawHits); len(hits) > 0 {
+			if recErr := w.store.RecordCorrectionGlossaryHits(ctx, job.SessionID, hits, w.now()); recErr != nil {
+				w.logger.Warn("record correction glossary hits failed", "session_id", job.SessionID, "err", recErr)
+			}
 		}
 	}
 

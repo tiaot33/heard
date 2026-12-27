@@ -170,7 +170,7 @@ func newServer(svc *service.Service, logger *slog.Logger) *sdkmcp.Server {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "search_memories",
-		Description: "Hybrid full-text (FTS5 over transcript segments plus session title, summary, and key conclusions) and semantic (in-memory cosine) search across personal voice memories with date/timezone or time range, kind, source, app, and speaker filters; excludes media_or_noise unless include_noise is true and excludes folded duplicate sessions unless include_duplicates is true (reporting hidden_noise_count and hidden_duplicate_count), returning wall-clock start_at/end_at timestamps.",
+		Description: "Hybrid full-text (FTS5 over transcript segments plus session title, summary, and key conclusions) and semantic (in-memory cosine) search across personal voice memories with date/timezone or time range, kind, source, app, and speaker filters; still returns self_participated=false sessions (exposing self_participated on each hit), excludes media_or_noise unless include_noise is true and excludes folded duplicate sessions unless include_duplicates is true (reporting hidden_noise_count and hidden_duplicate_count), returning wall-clock start_at/end_at timestamps.",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.SearchMemoriesInput) (*sdkmcp.CallToolResult, service.SearchMemoriesOutput, error) {
 		out, err := svc.SearchMemories(ctx, in)
@@ -179,7 +179,7 @@ func newServer(svc *service.Service, logger *slog.Logger) *sdkmcp.Server {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "list_sessions",
-		Description: "List voice memory sessions or fetch a chronological daily timeline (via date + timezone, defaulting to order=asc) with kind, source, app, tag filters, cursor pagination, media_or_noise folding (hidden_noise_count unless include_noise=true), and duplicate session folding (hidden_duplicate_count unless include_duplicates=true).",
+		Description: "List voice memory sessions or fetch a chronological daily timeline (via date + timezone, defaulting to order=asc) with kind, source, app, tag filters, cursor pagination, media_or_noise folding (hidden_noise_count unless include_noise=true), duplicate session folding (hidden_duplicate_count unless include_duplicates=true), and self_participated=false folding (hidden_not_participated_count unless include_not_participated=true or self_participated filter is set).",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.ListSessionsInput) (*sdkmcp.CallToolResult, service.ListSessionsOutput, error) {
 		out, err := svc.ListSessions(ctx, in)
@@ -188,7 +188,7 @@ func newServer(svc *service.Service, logger *slog.Logger) *sdkmcp.Server {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "get_session_overview",
-		Description: "Read a single session's kind, duplicate_of_session_id/duplicate_sessions folding links, summary, key conclusions, speakers with talk duration/ratio stats, total transcript pages, inline pending_drafts (up to 20 most recent), and pending_drafts_count.",
+		Description: "Read a single session's kind, self_participated flag, duplicate_of_session_id/duplicate_sessions folding links, summary, key conclusions, speakers with talk duration/ratio stats, total transcript pages, inline pending_drafts (up to 20 most recent), and pending_drafts_count.",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in getSessionOverviewArgs) (*sdkmcp.CallToolResult, service.SessionOverview, error) {
 		out, err := svc.GetSessionOverview(ctx, in.SessionID)

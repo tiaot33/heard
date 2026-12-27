@@ -79,6 +79,7 @@ type Session struct {
 	DedupDismissed       bool
 	ASRProvider          string
 	CorrectionMode       string
+	SelfParticipated     bool
 	CreatedAt            string
 	UpdatedAt            string
 }
@@ -1062,7 +1063,7 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (Session, erro
 		       started_at, ended_at, duration_ms, primary_asset_id, status,
 		       summary, key_conclusions_json, tags_json, stats_json,
 		       duplicate_of_session_id, dedup_dismissed,
-		       asr_provider, correction_mode,
+		       asr_provider, correction_mode, self_participated,
 		       created_at, updated_at
 		FROM sessions
 		WHERE id = ?
@@ -1075,7 +1076,7 @@ func getSessionTx(ctx context.Context, tx *sql.Tx, sessionID string) (Session, e
 		       started_at, ended_at, duration_ms, primary_asset_id, status,
 		       summary, key_conclusions_json, tags_json, stats_json,
 		       duplicate_of_session_id, dedup_dismissed,
-		       asr_provider, correction_mode,
+		       asr_provider, correction_mode, self_participated,
 		       created_at, updated_at
 		FROM sessions
 		WHERE id = ?
@@ -1084,10 +1085,11 @@ func getSessionTx(ctx context.Context, tx *sql.Tx, sessionID string) (Session, e
 
 func scanSession(row interface{ Scan(...any) error }) (Session, error) {
 	var (
-		sess           Session
-		clientID       sql.NullString
-		primaryAssetID sql.NullString
-		dedupDismissed int
+		sess             Session
+		clientID         sql.NullString
+		primaryAssetID   sql.NullString
+		dedupDismissed   int
+		selfParticipated int
 	)
 	err := row.Scan(
 		&sess.ID, &clientID, &sess.Title, &sess.Kind, &sess.SourceRecordingID,
@@ -1095,7 +1097,7 @@ func scanSession(row interface{ Scan(...any) error }) (Session, error) {
 		&sess.StartedAt, &sess.EndedAt, &sess.DurationMs, &primaryAssetID, &sess.Status,
 		&sess.Summary, &sess.KeyConclusionsJSON, &sess.TagsJSON, &sess.StatsJSON,
 		&sess.DuplicateOfSessionID, &dedupDismissed,
-		&sess.ASRProvider, &sess.CorrectionMode,
+		&sess.ASRProvider, &sess.CorrectionMode, &selfParticipated,
 		&sess.CreatedAt, &sess.UpdatedAt,
 	)
 	if err != nil {
@@ -1108,6 +1110,7 @@ func scanSession(row interface{ Scan(...any) error }) (Session, error) {
 		sess.PrimaryAssetID = primaryAssetID.String
 	}
 	sess.DedupDismissed = dedupDismissed != 0
+	sess.SelfParticipated = selfParticipated != 0
 	return sess, nil
 }
 
@@ -2427,6 +2430,9 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 			return ErrLeaseLost
 		}
 		if err := ClearVoiceprintAttemptsTx(ctx, tx, p.SessionID); err != nil {
+			return err
+		}
+		if _, err := RecomputeSessionSelfParticipatedTx(ctx, tx, p.SessionID, "", nowStr); err != nil {
 			return err
 		}
 		if err := ReconcileSessionDuplicatesTx(ctx, tx, p.SessionID, nowStr); err != nil {

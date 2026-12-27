@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 	audio_pruned INTEGER NOT NULL DEFAULT 0,
 	asr_provider TEXT NOT NULL DEFAULT '',
 	correction_mode TEXT NOT NULL DEFAULT '',
+	self_participated INTEGER NOT NULL DEFAULT 1,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -353,6 +354,16 @@ CREATE TABLE IF NOT EXISTS dismissed_hotword_suggestions (
 	dismissed_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS hotword_suggestions (
+	normalized_key TEXT PRIMARY KEY,
+	term TEXT NOT NULL,
+	source_variants_json TEXT NOT NULL DEFAULT '[]',
+	occurrence_count INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'ignored')),
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS pull_sync_cursors (
 	source_name TEXT PRIMARY KEY,
 	cursor TEXT NOT NULL DEFAULT '',
@@ -389,6 +400,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_time ON sessions(started_at, ended_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_client_id ON sessions(session_client_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(kind);
 CREATE INDEX IF NOT EXISTS idx_sessions_duplicate_of ON sessions(duplicate_of_session_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_self_participated ON sessions(self_participated);
 CREATE INDEX IF NOT EXISTS idx_raw_recordings_status ON raw_recordings(status);
 CREATE INDEX IF NOT EXISTS idx_raw_recordings_external ON raw_recordings(external_source, external_id);
 CREATE INDEX IF NOT EXISTS idx_audio_assets_session_id ON audio_assets(session_id);
@@ -409,6 +421,7 @@ CREATE INDEX IF NOT EXISTS idx_speaker_embeddings_unmatched ON speaker_embedding
 CREATE UNIQUE INDEX IF NOT EXISTS idx_speakers_single_self ON speakers(is_self) WHERE is_self = 1;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_active_voiceprint_session ON jobs(session_id) WHERE job_type = 'voiceprint' AND status IN ('queued', 'processing');
 CREATE INDEX IF NOT EXISTS idx_correction_glossary_to ON correction_glossary_hits(to_term, session_id);
+CREATE INDEX IF NOT EXISTS idx_hotword_suggestions_status_count ON hotword_suggestions(status, occurrence_count DESC, updated_at DESC);
 `
 
 func InitSchema(ctx context.Context, db *sql.DB) error {
@@ -471,6 +484,9 @@ func InitSchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if err := migrateLegacyVoiceprintData(ctx, conn); err != nil {
+		return err
+	}
+	if err := migrateLegacyHotwordSuggestions(ctx, conn); err != nil {
 		return err
 	}
 
@@ -553,6 +569,10 @@ func ensureSessionsColumns(ctx context.Context, conn *sql.Conn) error {
 		{
 			name: "correction_mode",
 			ddl:  `ALTER TABLE sessions ADD COLUMN correction_mode TEXT NOT NULL DEFAULT ''`,
+		},
+		{
+			name: "self_participated",
+			ddl:  `ALTER TABLE sessions ADD COLUMN self_participated INTEGER NOT NULL DEFAULT 1`,
 		},
 	}
 	for _, col := range additions {

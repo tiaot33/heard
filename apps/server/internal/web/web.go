@@ -330,20 +330,44 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		includeDuplicates = parsed
 	}
+	var includeNotParticipated bool
+	if rawNP := strings.TrimSpace(q.Get("include_not_participated")); rawNP != "" {
+		parsed, err := strconv.ParseBool(rawNP)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "include_not_participated must be a boolean")
+			return
+		}
+		includeNotParticipated = parsed
+	}
+	var selfParticipated *bool
+	if rawSP := strings.TrimSpace(q.Get("self_participated")); rawSP != "" {
+		if strings.EqualFold(rawSP, "all") {
+			includeNotParticipated = true
+		} else {
+			parsed, err := strconv.ParseBool(rawSP)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "self_participated must be a boolean or 'all'")
+				return
+			}
+			selfParticipated = new(parsed)
+		}
+	}
 	out, err := h.appSvc.ListSessions(r.Context(), service.ListSessionsInput{
-		Date:              q.Get("date"),
-		Timezone:          q.Get("timezone"),
-		Order:             q.Get("order"),
-		From:              q.Get("from"),
-		To:                q.Get("to"),
-		SourceType:        q.Get("source_type"),
-		SourceApp:         q.Get("source_app"),
-		Kind:              q.Get("kind"),
-		IncludeNoise:      includeNoise,
-		IncludeDuplicates: includeDuplicates,
-		Tag:               q.Get("tag"),
-		Limit:             limit,
-		Cursor:            q.Get("cursor"),
+		Date:                   q.Get("date"),
+		Timezone:               q.Get("timezone"),
+		Order:                  q.Get("order"),
+		From:                   q.Get("from"),
+		To:                     q.Get("to"),
+		SourceType:             q.Get("source_type"),
+		SourceApp:              q.Get("source_app"),
+		Kind:                   q.Get("kind"),
+		IncludeNoise:           includeNoise,
+		IncludeDuplicates:      includeDuplicates,
+		IncludeNotParticipated: includeNotParticipated,
+		SelfParticipated:       selfParticipated,
+		Tag:                    q.Get("tag"),
+		Limit:                  limit,
+		Cursor:                 q.Get("cursor"),
 	})
 	if err != nil {
 		h.writeServiceError(w, "list sessions", err)

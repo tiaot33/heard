@@ -656,6 +656,9 @@ func (w *Worker) runFoldedDuplicateColdStart(
 		if err := db.RecordVoiceprintAttemptTx(ctx, tx, curSess.ID, effModelID, "done", nowStr); err != nil {
 			return "", "", err
 		}
+		if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, curSess.ID, effModelID, nowStr); err != nil {
+			return "", "", err
+		}
 		if newVerified {
 			if _, err := voiceprint.RunRetroactiveMatchTx(ctx, tx, effModelID, vpCfg.Thresholds, nowStr); err != nil {
 				return "", "", err
@@ -1121,6 +1124,9 @@ func (w *Worker) runNormalSessionVoiceprint(
 		}
 
 		if err := db.RecordVoiceprintAttemptTx(ctx, tx, curSess.ID, effModelID, "done", nowStr); err != nil {
+			return "", "", err
+		}
+		if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, curSess.ID, effModelID, nowStr); err != nil {
 			return "", "", err
 		}
 		if newVerifiedInserted {

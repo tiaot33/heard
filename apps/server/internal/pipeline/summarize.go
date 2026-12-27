@@ -169,11 +169,13 @@ func BuildSummaryOutputWithContext(sess db.Session, speakers []stats.SpeakerStat
 		h := bestHints[label]
 		name := strings.TrimSpace(h.DisplayName)
 		payloadBytes, err := json.Marshal(struct {
-			SpeakerLabel string `json:"speaker_label"`
-			DisplayName  string `json:"display_name"`
+			SpeakerLabel string  `json:"speaker_label"`
+			DisplayName  string  `json:"display_name"`
+			Confidence   float64 `json:"confidence,omitzero"`
 		}{
 			SpeakerLabel: label,
 			DisplayName:  name,
+			Confidence:   h.Confidence,
 		})
 		if err != nil {
 			return SummaryOutput{}, fmt.Errorf("marshal rename_speaker draft payload: %w", err)

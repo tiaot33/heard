@@ -53,6 +53,7 @@ type Hit struct {
 	SessionID            string  `json:"session_id"`
 	Title                string  `json:"title"`
 	Kind                 string  `json:"kind,omitempty"`
+	SelfParticipated     bool    `json:"self_participated"`
 	DuplicateOfSessionID string  `json:"duplicate_of_session_id,omitempty"`
 	StartedAt            string  `json:"started_at"`
 	SourceType           string  `json:"source_type"`
@@ -368,7 +369,7 @@ func (s *Searcher) searchLexical(ctx context.Context, qr queryRower, rawQuery st
 	if useFTS {
 		sqlBuf.WriteString(`
 			SELECT
-				ts.session_id, s.title, s.kind, s.duplicate_of_session_id, s.started_at, s.source_type, s.source_app,
+				ts.session_id, s.title, s.kind, s.self_participated, s.duplicate_of_session_id, s.started_at, s.source_type, s.source_app,
 				ts.seq, ts.start_ms, ts.end_ms, ts.speaker_label, COALESCE(ss.display_name, ''),
 				COALESCE(NULLIF(ts.corrected_text, ''), ts.text)
 			FROM transcript_segments_fts
@@ -382,7 +383,7 @@ func (s *Searcher) searchLexical(ctx context.Context, qr queryRower, rawQuery st
 	} else {
 		sqlBuf.WriteString(`
 			SELECT
-				ts.session_id, s.title, s.kind, s.duplicate_of_session_id, s.started_at, s.source_type, s.source_app,
+				ts.session_id, s.title, s.kind, s.self_participated, s.duplicate_of_session_id, s.started_at, s.source_type, s.source_app,
 				ts.seq, ts.start_ms, ts.end_ms, ts.speaker_label, COALESCE(ss.display_name, ''),
 				COALESCE(NULLIF(ts.corrected_text, ''), ts.text)
 			FROM transcript_segments ts
@@ -418,16 +419,18 @@ func (s *Searcher) searchLexical(ctx context.Context, qr queryRower, rawQuery st
 	seenSessions := make(map[string]struct{})
 	for rows.Next() {
 		var (
-			h           Hit
-			segSeq      int
-			displayName string
+			h                   Hit
+			selfParticipatedInt int
+			segSeq              int
+			displayName         string
 		)
 		if err := rows.Scan(
-			&h.SessionID, &h.Title, &h.Kind, &h.DuplicateOfSessionID, &h.StartedAt, &h.SourceType, &h.SourceApp,
+			&h.SessionID, &h.Title, &h.Kind, &selfParticipatedInt, &h.DuplicateOfSessionID, &h.StartedAt, &h.SourceType, &h.SourceApp,
 			&segSeq, &h.StartMs, &h.EndMs, &h.SpeakerLabel, &displayName, &h.Snippet,
 		); err != nil {
 			return nil, fmt.Errorf("scan lexical search hit: %w", err)
 		}
+		h.SelfParticipated = selfParticipatedInt != 0
 		h.StartAt = db.ComputeWallClockRFC3339(h.StartedAt, h.StartMs)
 		h.EndAt = db.ComputeWallClockRFC3339(h.StartedAt, h.EndMs)
 		h.SegmentSeq = new(segSeq)
@@ -505,7 +508,7 @@ func (s *Searcher) searchSessionMetadataLexical(
 	if useFTS {
 		sqlBuf.WriteString(`
 			SELECT
-				s.id, s.title, s.kind, s.duplicate_of_session_id, s.started_at, s.source_type, s.source_app,
+				s.id, s.title, s.kind, s.self_participated, s.duplicate_of_session_id, s.started_at, s.source_type, s.source_app,
 				s.summary, s.key_conclusions_json
 			FROM sessions_fts
 			JOIN sessions s ON s.rowid = sessions_fts.rowid
@@ -515,7 +518,7 @@ func (s *Searcher) searchSessionMetadataLexical(
 	} else {
 		sqlBuf.WriteString(`
 			SELECT
-				s.id, s.title, s.kind, s.duplicate_of_session_id, s.started_at, s.source_type, s.source_app,
+				s.id, s.title, s.kind, s.self_participated, s.duplicate_of_session_id, s.started_at, s.source_type, s.source_app,
 				s.summary, s.key_conclusions_json
 			FROM sessions s
 			WHERE 1 = 1
@@ -547,16 +550,18 @@ func (s *Searcher) searchSessionMetadataLexical(
 	var hits []Hit
 	for rows.Next() {
 		var (
-			h                  Hit
-			summary            string
-			keyConclusionsJSON string
+			h                   Hit
+			selfParticipatedInt int
+			summary             string
+			keyConclusionsJSON  string
 		)
 		if err := rows.Scan(
-			&h.SessionID, &h.Title, &h.Kind, &h.DuplicateOfSessionID, &h.StartedAt, &h.SourceType, &h.SourceApp,
+			&h.SessionID, &h.Title, &h.Kind, &selfParticipatedInt, &h.DuplicateOfSessionID, &h.StartedAt, &h.SourceType, &h.SourceApp,
 			&summary, &keyConclusionsJSON,
 		); err != nil {
 			return nil, fmt.Errorf("scan session metadata lexical hit: %w", err)
 		}
+		h.SelfParticipated = selfParticipatedInt != 0
 		h.StartAt = db.ComputeWallClockRFC3339(h.StartedAt, 0)
 		h.EndAt = h.StartAt
 		h.Snippet = buildSessionMetadataSnippet(h.Title, summary, keyConclusionsJSON, tokens)
@@ -882,6 +887,7 @@ func (s *Searcher) searchSemanticWithSnap(
 				SessionID:            c.session.id,
 				Title:                c.session.title,
 				Kind:                 c.session.kind,
+				SelfParticipated:     c.session.selfParticipated,
 				DuplicateOfSessionID: c.session.duplicateOfSessionID,
 				StartedAt:            c.session.startedAt,
 				SourceType:           c.session.sourceType,

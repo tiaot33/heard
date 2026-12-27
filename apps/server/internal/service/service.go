@@ -196,25 +196,28 @@ func (s *Service) SearchMemories(ctx context.Context, in SearchMemoriesInput) (S
 }
 
 type ListSessionsInput struct {
-	Date              string `json:"date,omitempty" jsonschema:"Optional calendar day filter (YYYY-MM-DD) for chronological daily timeline; cannot be combined with from/to"`
-	Timezone          string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset for date (defaults to server timezone)"`
-	Order             string `json:"order,omitempty" jsonschema:"Sort order by started_at: asc or desc (defaults to asc when date is set, desc otherwise)"`
-	From              string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp filter"`
-	To                string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp filter"`
-	SourceType        string `json:"source_type,omitempty" jsonschema:"Optional source type filter"`
-	SourceApp         string `json:"source_app,omitempty" jsonschema:"Optional app filter"`
-	Kind              string `json:"kind,omitempty" jsonschema:"Optional session kind filter (meeting, conversation, voice_note, media_or_noise)"`
-	IncludeNoise      bool   `json:"include_noise,omitzero" jsonschema:"Include media_or_noise sessions when kind is omitted (folded by default)"`
-	IncludeDuplicates bool   `json:"include_duplicates,omitzero" jsonschema:"Include folded duplicate sessions (folded by default)"`
-	Tag               string `json:"tag,omitempty" jsonschema:"Optional tag filter"`
-	Limit             int    `json:"limit,omitzero" jsonschema:"Maximum sessions per page (default 20, max 100)"`
-	Cursor            string `json:"cursor,omitempty" jsonschema:"Opaque keyset pagination cursor from previous response"`
+	Date                   string `json:"date,omitempty" jsonschema:"Optional calendar day filter (YYYY-MM-DD) for chronological daily timeline; cannot be combined with from/to"`
+	Timezone               string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset for date (defaults to server timezone)"`
+	Order                  string `json:"order,omitempty" jsonschema:"Sort order by started_at: asc or desc (defaults to asc when date is set, desc otherwise)"`
+	From                   string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp filter"`
+	To                     string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp filter"`
+	SourceType             string `json:"source_type,omitempty" jsonschema:"Optional source type filter"`
+	SourceApp              string `json:"source_app,omitempty" jsonschema:"Optional app filter"`
+	Kind                   string `json:"kind,omitempty" jsonschema:"Optional session kind filter (meeting, conversation, voice_note, media_or_noise)"`
+	IncludeNoise           bool   `json:"include_noise,omitzero" jsonschema:"Include media_or_noise sessions when kind is omitted (folded by default)"`
+	IncludeDuplicates      bool   `json:"include_duplicates,omitzero" jsonschema:"Include folded duplicate sessions (folded by default)"`
+	IncludeNotParticipated bool   `json:"include_not_participated,omitzero" jsonschema:"Include sessions where self did not participate (self_participated=false, folded by default)"`
+	SelfParticipated       *bool  `json:"self_participated,omitempty" jsonschema:"Optional explicit filter on self_participated (true or false); overrides default folding"`
+	Tag                    string `json:"tag,omitempty" jsonschema:"Optional tag filter"`
+	Limit                  int    `json:"limit,omitzero" jsonschema:"Maximum sessions per page (default 20, max 100)"`
+	Cursor                 string `json:"cursor,omitempty" jsonschema:"Opaque keyset pagination cursor from previous response"`
 }
 
 type SessionSummary struct {
 	SessionID            string   `json:"session_id"`
 	Title                string   `json:"title"`
 	Kind                 string   `json:"kind"`
+	SelfParticipated     bool     `json:"self_participated"`
 	DuplicateOfSessionID string   `json:"duplicate_of_session_id,omitempty"`
 	StartedAt            string   `json:"started_at"`
 	EndedAt              string   `json:"ended_at"`
@@ -227,11 +230,12 @@ type SessionSummary struct {
 }
 
 type ListSessionsOutput struct {
-	Sessions             []SessionSummary `json:"sessions"`
-	NextCursor           string           `json:"next_cursor,omitempty"`
-	HasMore              bool             `json:"has_more"`
-	HiddenNoiseCount     int              `json:"hidden_noise_count,omitzero"`
-	HiddenDuplicateCount int              `json:"hidden_duplicate_count,omitzero"`
+	Sessions                   []SessionSummary `json:"sessions"`
+	NextCursor                 string           `json:"next_cursor,omitempty"`
+	HasMore                    bool             `json:"has_more"`
+	HiddenNoiseCount           int              `json:"hidden_noise_count,omitzero"`
+	HiddenDuplicateCount       int              `json:"hidden_duplicate_count,omitzero"`
+	HiddenNotParticipatedCount int              `json:"hidden_not_participated_count,omitzero"`
 }
 
 type sessionCursor struct {
@@ -393,11 +397,22 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	foldNotParticipated := in.SelfParticipated == nil && !in.IncludeNotParticipated
+
 	hiddenNoiseCount := 0
 	if kind == "" && !in.IncludeNoise {
 		noiseQuery := `SELECT COUNT(*) FROM sessions WHERE 1 = 1` + baseWhere.String() + ` AND kind = ?`
 		if !in.IncludeDuplicates {
 			noiseQuery += ` AND duplicate_of_session_id = ''`
+		}
+		if foldNotParticipated {
+			noiseQuery += ` AND self_participated = 1`
+		} else if in.SelfParticipated != nil {
+			if *in.SelfParticipated {
+				noiseQuery += ` AND self_participated = 1`
+			} else {
+				noiseQuery += ` AND self_participated = 0`
+			}
 		}
 		noiseArgs := append(slices.Clone(baseArgs), db.SessionKindMediaOrNoise)
 		if err := tx.QueryRowContext(ctx, noiseQuery, noiseArgs...).Scan(&hiddenNoiseCount); err != nil {
@@ -416,15 +431,43 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 			dupQuery += ` AND kind != ?`
 			dupArgs = append(dupArgs, db.SessionKindMediaOrNoise)
 		}
+		if foldNotParticipated {
+			dupQuery += ` AND self_participated = 1`
+		} else if in.SelfParticipated != nil {
+			if *in.SelfParticipated {
+				dupQuery += ` AND self_participated = 1`
+			} else {
+				dupQuery += ` AND self_participated = 0`
+			}
+		}
 		if err := tx.QueryRowContext(ctx, dupQuery, dupArgs...).Scan(&hiddenDuplicateCount); err != nil {
 			return ListSessionsOutput{}, fmt.Errorf("count hidden duplicate sessions: %w", err)
+		}
+	}
+
+	hiddenNotParticipatedCount := 0
+	if foldNotParticipated {
+		npQuery := `SELECT COUNT(*) FROM sessions WHERE 1 = 1` + baseWhere.String() + ` AND self_participated = 0`
+		npArgs := slices.Clone(baseArgs)
+		if kind != "" {
+			npQuery += ` AND kind = ?`
+			npArgs = append(npArgs, kind)
+		} else if !in.IncludeNoise {
+			npQuery += ` AND kind != ?`
+			npArgs = append(npArgs, db.SessionKindMediaOrNoise)
+		}
+		if !in.IncludeDuplicates {
+			npQuery += ` AND duplicate_of_session_id = ''`
+		}
+		if err := tx.QueryRowContext(ctx, npQuery, npArgs...).Scan(&hiddenNotParticipatedCount); err != nil {
+			return ListSessionsOutput{}, fmt.Errorf("count hidden not-participated sessions: %w", err)
 		}
 	}
 
 	var sqlBuf strings.Builder
 	args := slices.Clone(baseArgs)
 	sqlBuf.WriteString(`
-		SELECT id, title, kind, duplicate_of_session_id, started_at, ended_at, duration_ms, source_type, source_app, status, tags_json, summary
+		SELECT id, title, kind, self_participated, duplicate_of_session_id, started_at, ended_at, duration_ms, source_type, source_app, status, tags_json, summary
 		FROM sessions
 		WHERE 1 = 1
 	`)
@@ -439,6 +482,15 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 	}
 	if !in.IncludeDuplicates {
 		sqlBuf.WriteString(` AND duplicate_of_session_id = ''`)
+	}
+	if in.SelfParticipated != nil {
+		if *in.SelfParticipated {
+			sqlBuf.WriteString(` AND self_participated = 1`)
+		} else {
+			sqlBuf.WriteString(` AND self_participated = 0`)
+		}
+	} else if !in.IncludeNotParticipated {
+		sqlBuf.WriteString(` AND self_participated = 1`)
 	}
 
 	if rawCur := strings.TrimSpace(in.Cursor); rawCur != "" {
@@ -475,17 +527,19 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 	sessions := make([]SessionSummary, 0, min(limit, 32))
 	for rows.Next() {
 		var (
-			item     SessionSummary
-			tagsJSON string
-			summary  string
+			item                SessionSummary
+			selfParticipatedInt int
+			tagsJSON            string
+			summary             string
 		)
 		if err := rows.Scan(
-			&item.SessionID, &item.Title, &item.Kind, &item.DuplicateOfSessionID, &item.StartedAt, &item.EndedAt,
+			&item.SessionID, &item.Title, &item.Kind, &selfParticipatedInt, &item.DuplicateOfSessionID, &item.StartedAt, &item.EndedAt,
 			&item.DurationMs, &item.SourceType, &item.SourceApp, &item.Status,
 			&tagsJSON, &summary,
 		); err != nil {
 			return ListSessionsOutput{}, fmt.Errorf("scan session summary: %w", err)
 		}
+		item.SelfParticipated = selfParticipatedInt != 0
 		item.Tags = parseNormalizedTagsJSON(tagsJSON)
 		item.SummaryPreview = truncateRunes(strings.TrimSpace(summary), summaryPreviewMaxRunes)
 		sessions = append(sessions, item)
@@ -506,11 +560,12 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 	}
 
 	return ListSessionsOutput{
-		Sessions:             sessions,
-		NextCursor:           nextCursor,
-		HasMore:              hasMore,
-		HiddenNoiseCount:     hiddenNoiseCount,
-		HiddenDuplicateCount: hiddenDuplicateCount,
+		Sessions:                   sessions,
+		NextCursor:                 nextCursor,
+		HasMore:                    hasMore,
+		HiddenNoiseCount:           hiddenNoiseCount,
+		HiddenDuplicateCount:       hiddenDuplicateCount,
+		HiddenNotParticipatedCount: hiddenNotParticipatedCount,
 	}, nil
 }
 
@@ -552,6 +607,7 @@ type SessionOverview struct {
 	SessionID            string                `json:"session_id"`
 	Title                string                `json:"title"`
 	Kind                 string                `json:"kind"`
+	SelfParticipated     bool                  `json:"self_participated"`
 	DuplicateOfSessionID string                `json:"duplicate_of_session_id,omitempty"`
 	DedupDismissed       bool                  `json:"dedup_dismissed,omitzero"`
 	DuplicateSessions    []DuplicateSessionRef `json:"duplicate_sessions,omitempty"`
@@ -726,6 +782,7 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 		SessionID:            sess.ID,
 		Title:                sess.Title,
 		Kind:                 sess.Kind,
+		SelfParticipated:     sess.SelfParticipated,
 		DuplicateOfSessionID: sess.DuplicateOfSessionID,
 		DedupDismissed:       sess.DedupDismissed,
 		DuplicateSessions:    duplicateSessions,
@@ -2782,7 +2839,8 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 				return err
 			}
 
-			if vpSnap := s.voiceprintSnapshot(); vpSnap.enabled && vpSnap.modelID != "" {
+			vpSnap := s.voiceprintSnapshot()
+			if vpSnap.enabled && vpSnap.modelID != "" {
 				promotedModels, err := db.PromoteSpeakerEmbeddingTx(ctx, tx, d.SessionID, p.SpeakerLabel, speakerID, vpSnap.modelID, vpSnap.maxSamplesPerSpeaker())
 				if err != nil {
 					return err
@@ -2794,23 +2852,27 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 					}
 				}
 			}
+			if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, d.SessionID, vpSnap.modelID, nowStr); err != nil {
+				return err
+			}
 
 		case "update_title":
 			var p updateTitlePayload
 			if err := json.Unmarshal([]byte(d.PayloadJSON), &p); err != nil {
 				return fmt.Errorf("decode update_title payload: %w", err)
 			}
-			if strings.TrimSpace(p.Title) == "" {
+			newTitle := strings.TrimSpace(p.Title)
+			if newTitle == "" {
 				return validationErrorf("invalid update_title draft payload")
 			}
-			if loaded.baseSnapshot != "" {
-				var curTitle string
-				if err := tx.QueryRowContext(ctx, `SELECT title FROM sessions WHERE id = ?`, d.SessionID).Scan(&curTitle); err != nil {
-					if errors.Is(err, sql.ErrNoRows) {
-						return fmt.Errorf("session %q: %w", d.SessionID, ErrNotFound)
-					}
-					return fmt.Errorf("load session title for stale check: %w", err)
+			var curTitle string
+			if err := tx.QueryRowContext(ctx, `SELECT title FROM sessions WHERE id = ?`, d.SessionID).Scan(&curTitle); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("session %q: %w", d.SessionID, ErrNotFound)
 				}
+				return fmt.Errorf("load session title for stale check: %w", err)
+			}
+			if loaded.baseSnapshot != "" {
 				var base updateTitleBase
 				if err := json.Unmarshal([]byte(loaded.baseSnapshot), &base); err == nil {
 					if curTitle != base.Title {
@@ -2820,8 +2882,11 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?
-			`, strings.TrimSpace(p.Title), nowStr, d.SessionID); err != nil {
+			`, newTitle, nowStr, d.SessionID); err != nil {
 				return fmt.Errorf("apply update_title draft: %w", err)
+			}
+			if err := recordManualHotwordDiffTx(ctx, tx, d.SessionID, curTitle, newTitle, nowStr); err != nil {
+				return err
 			}
 
 		case "update_summary":
@@ -2829,17 +2894,18 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 			if err := json.Unmarshal([]byte(d.PayloadJSON), &p); err != nil {
 				return fmt.Errorf("decode update_summary payload: %w", err)
 			}
-			if strings.TrimSpace(p.Summary) == "" {
+			newSummary := strings.TrimSpace(p.Summary)
+			if newSummary == "" {
 				return validationErrorf("invalid update_summary draft payload")
 			}
-			if loaded.baseSnapshot != "" {
-				var curSummary, curKCJSON string
-				if err := tx.QueryRowContext(ctx, `SELECT summary, key_conclusions_json FROM sessions WHERE id = ?`, d.SessionID).Scan(&curSummary, &curKCJSON); err != nil {
-					if errors.Is(err, sql.ErrNoRows) {
-						return fmt.Errorf("session %q: %w", d.SessionID, ErrNotFound)
-					}
-					return fmt.Errorf("load session summary for stale check: %w", err)
+			var curSummary, curKCJSON string
+			if err := tx.QueryRowContext(ctx, `SELECT summary, key_conclusions_json FROM sessions WHERE id = ?`, d.SessionID).Scan(&curSummary, &curKCJSON); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("session %q: %w", d.SessionID, ErrNotFound)
 				}
+				return fmt.Errorf("load session summary for stale check: %w", err)
+			}
+			if loaded.baseSnapshot != "" {
 				var base updateSummaryBase
 				if err := json.Unmarshal([]byte(loaded.baseSnapshot), &base); err == nil {
 					if curSummary != base.Summary {
@@ -2861,15 +2927,18 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE sessions SET summary = ?, key_conclusions_json = ?, updated_at = ? WHERE id = ?
-				`, strings.TrimSpace(p.Summary), string(kcBytes), nowStr, d.SessionID); err != nil {
+				`, newSummary, string(kcBytes), nowStr, d.SessionID); err != nil {
 					return fmt.Errorf("apply update_summary draft with conclusions: %w", err)
 				}
 			} else {
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE sessions SET summary = ?, updated_at = ? WHERE id = ?
-				`, strings.TrimSpace(p.Summary), nowStr, d.SessionID); err != nil {
+				`, newSummary, nowStr, d.SessionID); err != nil {
 					return fmt.Errorf("apply update_summary draft: %w", err)
 				}
+			}
+			if err := recordManualHotwordDiffTx(ctx, tx, d.SessionID, curSummary, newSummary, nowStr); err != nil {
+				return err
 			}
 
 		case "update_kind":

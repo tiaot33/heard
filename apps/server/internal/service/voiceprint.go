@@ -246,13 +246,17 @@ func (s *Service) ListUnmatchedVoiceprintClusters(ctx context.Context) (Unmatche
 	}
 
 	// Exclude (session_id, speaker_label) pairs that already have a pending_review
-	// rename_speaker draft so newly generated retroactive drafts immediately leave
-	// the "needs labeling" queue and flow into the Drafts tab.
+	// voiceprint/hybrid rename_speaker draft so newly generated retroactive drafts
+	// immediately leave the "needs labeling" queue and flow into the Drafts tab.
+	// Keep LLM speaker_hints (source='pipeline') and external hints in clusters so
+	// cross-session semantic call-name recommendations can be aggregated onto the cluster.
 	pendingByKey := make(map[[2]string]bool)
 	dRows, err := s.store.Reader().QueryContext(ctx, `
 		SELECT session_id, payload_json
 		FROM edit_drafts
-		WHERE edit_type = 'rename_speaker' AND status = 'pending_review'
+		WHERE edit_type = 'rename_speaker'
+		  AND status = 'pending_review'
+		  AND source IN ('voiceprint', 'hybrid')
 	`)
 	if err != nil {
 		return UnmatchedClustersOutput{}, fmt.Errorf("query pending rename drafts for clusters: %w", err)
@@ -308,6 +312,28 @@ func (s *Service) ListUnmatchedVoiceprintClusters(ctx context.Context) (Unmatche
 	}
 
 	summary := voiceprint.ClusterUnmatchedSamples(samples, vp.cfg.Thresholds)
+	if len(summary.Clusters) > 0 {
+		refs := make([]db.ClusterMemberRef, 0, len(samples))
+		for _, cl := range summary.Clusters {
+			for _, m := range cl.Members {
+				refs = append(refs, db.ClusterMemberRef{
+					ClusterID:    cl.ClusterID,
+					SessionID:    m.SessionID,
+					SpeakerLabel: m.SpeakerLabel,
+				})
+			}
+		}
+		if hintsByCluster, hintErr := s.store.AggregateClusterNameSuggestions(ctx, refs); hintErr == nil {
+			for i := range summary.Clusters {
+				cands := hintsByCluster[summary.Clusters[i].ClusterID]
+				if len(cands) > 0 {
+					top := cands[0]
+					summary.Clusters[i].SuggestedName = &top
+					summary.Clusters[i].NameCandidates = cands
+				}
+			}
+		}
+	}
 	return UnmatchedClustersOutput{
 		Enabled:              true,
 		ModelID:              vp.modelID,
@@ -677,6 +703,19 @@ func (s *Service) MergeSpeakers(ctx context.Context, targetSpeakerID, sourceSpea
 			}
 			if err := cleanupPendingRenameDraftsForSpeakerTx(ctx, tx, rb.sessionID, rb.speakerLabel, ""); err != nil {
 				return err
+			}
+		}
+		if targetIsSelf != 0 && len(reboundList) > 0 {
+			seenReboundSess := make(map[string]struct{}, len(reboundList))
+			vpModelID := s.voiceprintModelID()
+			for _, rb := range reboundList {
+				if _, seen := seenReboundSess[rb.sessionID]; seen {
+					continue
+				}
+				seenReboundSess[rb.sessionID] = struct{}{}
+				if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, rb.sessionID, vpModelID, nowStr); err != nil {
+					return err
+				}
 			}
 		}
 

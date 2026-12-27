@@ -155,6 +155,8 @@
     hiddenNoiseCount: 0,
     includeDuplicates: false,
     hiddenDuplicateCount: 0,
+    includeNotParticipated: false,
+    hiddenNotParticipatedCount: 0,
     searchMode: false,
     searchQuery: "",
     searchResults: [],
@@ -174,6 +176,7 @@
     highlightTranscriptSeq: null,
     showAllCorrectionDiffs: false,
     transcriptDiffOverrides: {},
+    editingTranscriptSeq: null,
     editingSpeakerLabel: "",
     pendingSessionTarget: null,
     pendingDeleteSessionId: "",
@@ -876,7 +879,10 @@
     state.highlightTranscriptSeq = null;
     state.showAllCorrectionDiffs = false;
     state.transcriptDiffOverrides = {};
+    state.editingTranscriptSeq = null;
     state.editingSpeakerLabel = "";
+    state.includeNotParticipated = false;
+    state.hiddenNotParticipatedCount = 0;
     state.drafts = [];
     state.selectedDraftIds = {};
     state.speakersDirectory = [];
@@ -922,6 +928,8 @@
   function clearVisibleSessionDetail(placeholderText = DEFAULT_DETAIL_EMPTY_TEXT) {
     $("detail-edit-form").classList.add("hidden");
     $("detail-delete-confirm").classList.add("hidden");
+    const selfPartBadge = $("detail-self-participated-badge");
+    if (selfPartBadge) selfPartBadge.classList.add("hidden");
     const skipConfirm = $("detail-skip-confirm");
     if (skipConfirm) skipConfirm.classList.add("hidden");
     const dupBanner = $("detail-duplicate-banner");
@@ -1196,6 +1204,9 @@
     const noiseBadge = $("noise-count-badge");
     const dupCb = $("filter-include-duplicates");
     const dupBadge = $("duplicate-count-badge");
+    const npWrap = $("not-participated-toggle-wrap");
+    const npCb = $("filter-include-not-participated");
+    const npBadge = $("not-participated-count-badge");
 
     const filterKind = $("filter-kind") ? $("filter-kind").value.trim() : "";
     if (noiseWrap) {
@@ -1226,6 +1237,22 @@
         dupBadge.classList.add("hidden");
       }
     }
+
+    if (npWrap) {
+      npWrap.classList.toggle("hidden", state.searchMode);
+    }
+    if (npCb) {
+      npCb.checked = state.includeNotParticipated;
+    }
+    if (npBadge) {
+      if (!state.searchMode && !state.includeNotParticipated && state.hiddenNotParticipatedCount > 0) {
+        npBadge.textContent = String(state.hiddenNotParticipatedCount);
+        npBadge.classList.remove("hidden");
+      } else {
+        npBadge.textContent = "0";
+        npBadge.classList.add("hidden");
+      }
+    }
   }
 
   async function loadSessions(append = false, { silent = false } = {}) {
@@ -1250,6 +1277,7 @@
     if (kind) params.set("kind", kind);
     if (state.includeNoise) params.set("include_noise", "true");
     if (state.includeDuplicates) params.set("include_duplicates", "true");
+    if (state.includeNotParticipated) params.set("include_not_participated", "true");
     if (dateVal) {
       params.set("date", dateVal);
       params.set("timezone", getBrowserTimezone());
@@ -1268,6 +1296,7 @@
       state.sessionsHasMore = Boolean(data && data.has_more);
       state.hiddenNoiseCount = Number(data && data.hidden_noise_count) || 0;
       state.hiddenDuplicateCount = Number(data && data.hidden_duplicate_count) || 0;
+      state.hiddenNotParticipatedCount = Number(data && data.hidden_not_participated_count) || 0;
       updateFoldControls();
       renderSessionList();
     } catch (err) {
@@ -1376,15 +1405,19 @@
     } else {
       for (const hit of state.searchResults) {
         const isDuplicate = Boolean(hit.duplicate_of_session_id);
+        const isNotParticipated = hit.self_participated === false;
         const card = el(
           "button",
-          `session-item${hit.session_id === state.selectedSessionId ? " active" : ""}${hit.kind === "media_or_noise" ? " session-item-noise" : ""}${isDuplicate ? " session-item-duplicate" : ""}`
+          `session-item${hit.session_id === state.selectedSessionId ? " active" : ""}${hit.kind === "media_or_noise" ? " session-item-noise" : ""}${isDuplicate ? " session-item-duplicate" : ""}${isNotParticipated ? " session-item-not-participated" : ""}`
         );
         card.type = "button";
 
         const head = el("div", "session-item-head");
         head.appendChild(el("span", "session-item-title", hit.title || hit.session_id));
         const badges = el("div", "session-item-badges");
+        if (isNotParticipated) {
+          badges.appendChild(el("span", "badge badge-not-participated", "我未参与"));
+        }
         if (isDuplicate) {
           badges.appendChild(el("span", "badge badge-duplicate", "重复副本"));
         }
@@ -1436,15 +1469,19 @@
         }
 
         const isDuplicate = Boolean(s.duplicate_of_session_id);
+        const isNotParticipated = s.self_participated === false;
         const card = el(
           "button",
-          `session-item${s.session_id === state.selectedSessionId ? " active" : ""}${s.kind === "media_or_noise" ? " session-item-noise" : ""}${isDuplicate ? " session-item-duplicate" : ""}`
+          `session-item${s.session_id === state.selectedSessionId ? " active" : ""}${s.kind === "media_or_noise" ? " session-item-noise" : ""}${isDuplicate ? " session-item-duplicate" : ""}${isNotParticipated ? " session-item-not-participated" : ""}`
         );
         card.type = "button";
 
         const head = el("div", "session-item-head");
         head.appendChild(el("span", "session-item-title", s.title || s.session_id));
         const badges = el("div", "session-item-badges");
+        if (isNotParticipated) {
+          badges.appendChild(el("span", "badge badge-not-participated", "我未参与"));
+        }
         if (isDuplicate) {
           badges.appendChild(el("span", "badge badge-duplicate", "重复副本"));
         }
@@ -1561,6 +1598,7 @@
     state.highlightTranscriptSeq = hasFromSeq ? options.fromSeq : null;
     state.showAllCorrectionDiffs = false;
     state.transcriptDiffOverrides = {};
+    state.editingTranscriptSeq = null;
     state.editingSpeakerLabel = "";
     $("detail-edit-form").classList.add("hidden");
     $("detail-delete-confirm").classList.add("hidden");
@@ -1821,6 +1859,10 @@
     $("session-detail-content").classList.remove("hidden");
 
     $("detail-title").textContent = detail.title || detail.session_id;
+    const selfPartBadgeEl = $("detail-self-participated-badge");
+    if (selfPartBadgeEl) {
+      selfPartBadgeEl.classList.toggle("hidden", detail.self_participated !== false);
+    }
     const asrBadgeEl = $("detail-asr-badge");
     if (asrBadgeEl) {
       const asrProv = (detail.asr_provider || "").trim();
@@ -2260,7 +2302,14 @@
               ...updatedDetail,
               audio_assets: state.selectedSessionDetail.audio_assets || updatedDetail.audio_assets || [],
             };
+            const selfPartBadgeEl = $("detail-self-participated-badge");
+            if (selfPartBadgeEl) {
+              selfPartBadgeEl.classList.toggle("hidden", state.selectedSessionDetail.self_participated !== false);
+            }
             renderDetailSpeakers(state.selectedSessionDetail);
+            if (!state.searchMode) {
+              loadSessions(false, { silent: true });
+            }
             await loadTranscriptPage(targetSessionId, state.transcriptPage || 1);
             const retro = Number(res && res.retroactive_drafts_created) || 0;
             const retroSuffix = retro > 0 ? `，并生成 ${retro} 条历史追认草稿` : "";
@@ -2782,8 +2831,74 @@
         spLine.appendChild(diffBadge);
       }
 
+      const canEditSeg = Number.isInteger(entry.seq) && entry.seq >= 0 && state.selectedSessionId;
+      const isEditingSeg = canEditSeg && state.editingTranscriptSeq === entry.seq;
+      if (canEditSeg && !isEditingSeg) {
+        const editSegBtn = el("button", "transcript-edit-btn", "纠错");
+        editSegBtn.type = "button";
+        editSegBtn.title = "仅修改校对层文本（不改动原始转写），高频专词将自动推荐加入热词表";
+        editSegBtn.addEventListener("click", () => {
+          state.editingTranscriptSeq = entry.seq;
+          renderTranscriptEntries();
+        });
+        spLine.appendChild(editSegBtn);
+      }
+
       body.appendChild(spLine);
-      body.appendChild(el("div", "transcript-text", entry.text || ""));
+      if (isEditingSeg) {
+        const editForm = el("form", "transcript-edit-form");
+        const input = el("textarea", "input textarea transcript-edit-input");
+        input.rows = 2;
+        input.value = entry.text || "";
+        const actions = el("div", "toolbar");
+        const saveSegBtn = el("button", "btn btn-primary btn-sm", "保存校对");
+        saveSegBtn.type = "submit";
+        const cancelSegBtn = el("button", "btn btn-ghost btn-sm", "取消");
+        cancelSegBtn.type = "button";
+        cancelSegBtn.addEventListener("click", () => {
+          state.editingTranscriptSeq = null;
+          renderTranscriptEntries();
+        });
+        editForm.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const nextText = input.value.trim();
+          if (!nextText) {
+            showAlert("校对文本不能为空。");
+            return;
+          }
+          saveSegBtn.disabled = true;
+          cancelSegBtn.disabled = true;
+          showAlert("");
+          try {
+            const res = await apiFetch(
+              `/api/v1/sessions/${encodeURIComponent(state.selectedSessionId)}/transcript/${encodeURIComponent(String(entry.seq))}`,
+              {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ corrected_text: nextText }),
+              }
+            );
+            entry.text = (res && res.text) || nextText;
+            if (res && res.raw_text !== undefined) {
+              entry.raw_text = res.raw_text;
+            }
+            state.editingTranscriptSeq = null;
+            renderTranscriptEntries();
+            showAlert("已保存逐字稿校对（原始转写保持不变）。", "success");
+          } catch (err) {
+            saveSegBtn.disabled = false;
+            cancelSegBtn.disabled = false;
+            showAlert(`保存逐字稿校对失败：${err.message}`);
+          }
+        });
+        actions.appendChild(saveSegBtn);
+        actions.appendChild(cancelSegBtn);
+        editForm.appendChild(input);
+        editForm.appendChild(actions);
+        body.appendChild(editForm);
+      } else {
+        body.appendChild(el("div", "transcript-text", entry.text || ""));
+      }
       if (isExpanded) {
         body.appendChild(renderTranscriptDiffBox(entry.raw_text, entry.text || ""));
       }
@@ -3564,9 +3679,11 @@
     form.appendChild(saveBtn);
     form.appendChild(markSelfBtn);
 
+    let applySugBtn = null;
     const submitClusterLabel = async (payload, labelText) => {
       saveBtn.disabled = true;
       markSelfBtn.disabled = true;
+      if (applySugBtn) applySugBtn.disabled = true;
       showAlert("");
       try {
         const res = await apiFetch(
@@ -3601,8 +3718,38 @@
         showAlert(`认领未命名声音失败：${err.message}`);
         saveBtn.disabled = false;
         markSelfBtn.disabled = false;
+        if (applySugBtn) applySugBtn.disabled = false;
       }
     };
+
+    const suggested = cluster.suggested_name;
+    if (suggested && suggested.display_name) {
+      const sugBar = el("div", "cluster-suggestion-bar");
+      const sugInfo = el("div", "toolbar");
+      const hitSessions = Number(suggested.hit_sessions) || 1;
+      const confPct = Number(suggested.avg_confidence) > 0
+        ? ` · 均置信度 ${Math.round(Number(suggested.avg_confidence) * 100)}%`
+        : "";
+      sugInfo.appendChild(
+        el("span", "badge badge-semantic-rec", `语义推荐：${suggested.display_name}（${hitSessions} 场命中${confPct}）`)
+      );
+      const others = Array.isArray(cluster.name_candidates)
+        ? cluster.name_candidates.slice(1).filter((c) => c && c.display_name)
+        : [];
+      if (others.length > 0) {
+        const altText = others.map((c) => `${c.display_name}(${c.hit_sessions}场)`).join("、");
+        sugInfo.appendChild(el("span", "muted cluster-alt-candidates", `其他候选：${altText}`));
+      }
+      sugBar.appendChild(sugInfo);
+
+      applySugBtn = el("button", "btn btn-primary btn-sm cluster-apply-suggestion-btn", `一键沿用「${suggested.display_name}」`);
+      applySugBtn.type = "button";
+      applySugBtn.addEventListener("click", () => {
+        submitClusterLabel({ display_name: suggested.display_name }, suggested.display_name);
+      });
+      sugBar.appendChild(applySugBtn);
+      card.appendChild(sugBar);
+    }
 
     markSelfBtn.addEventListener("click", () => submitClusterLabel({ mark_self: true }, "我"));
     form.addEventListener("submit", async (e) => {
@@ -4073,14 +4220,19 @@
       const row = el("div", "suggestion-row");
       const info = el("div", "suggestion-info");
       info.appendChild(el("strong", "", s.term));
-      const fromList = Array.isArray(s.from_terms) && s.from_terms.length > 0
-        ? `常误识别为：${s.from_terms.join("、")} · `
+      const variants = Array.isArray(s.source_variants) && s.source_variants.length > 0
+        ? s.source_variants
+        : (Array.isArray(s.from_terms) ? s.from_terms : []);
+      const fromList = variants.length > 0
+        ? `来源错词：${variants.join("、")} · `
         : "";
-      info.appendChild(el("div", "muted suggestion-meta", `${fromList}跨 ${s.session_count || 0} 场会话 · 校对 ${s.occurrences || 0} 次`));
+      const occCount = Number(s.occurrence_count || s.session_count || 0);
+      const totalHits = Number(s.occurrences || occCount);
+      info.appendChild(el("div", "muted suggestion-meta", `${fromList}跨 ${occCount} 场会话 · 累计纠正 ${totalHits} 次`));
       row.appendChild(info);
 
       const actions = el("div", "toolbar");
-      const addBtn = el("button", "btn btn-primary btn-sm", "一键加入热词");
+      const addBtn = el("button", "btn btn-primary btn-sm", "加入热词表");
       addBtn.type = "button";
       const dismissBtn = el("button", "btn btn-ghost btn-sm", "忽略");
       dismissBtn.type = "button";
@@ -4090,10 +4242,10 @@
         dismissBtn.disabled = true;
         showAlert("");
         try {
-          const res = await apiFetch("/api/v1/hotwords", {
+          const res = await apiFetch("/api/v1/hotwords/suggestions/accept", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ terms: [s.term] }),
+            body: JSON.stringify({ term: s.term }),
           });
           state.hotwords = Array.isArray(res && res.hotwords) ? res.hotwords : state.hotwords;
           state.hotwordSuggestions = state.hotwordSuggestions.filter((x) => x.term !== s.term);
@@ -4112,7 +4264,7 @@
         dismissBtn.disabled = true;
         showAlert("");
         try {
-          await apiFetch("/api/v1/hotwords/suggestions/dismiss", {
+          await apiFetch("/api/v1/hotwords/suggestions/ignore", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ term: s.term }),
@@ -6330,6 +6482,14 @@
       updateFoldControls();
       runSessionQuery();
     });
+    const npCb = $("filter-include-not-participated");
+    if (npCb) {
+      npCb.addEventListener("change", (e) => {
+        state.includeNotParticipated = Boolean(e.target.checked);
+        updateFoldControls();
+        runSessionQuery();
+      });
+    }
     $("filter-reset-btn").addEventListener("click", () => {
       $("filter-search").value = "";
       $("filter-kind").value = "";
@@ -6342,6 +6502,8 @@
       state.hiddenNoiseCount = 0;
       state.includeDuplicates = false;
       state.hiddenDuplicateCount = 0;
+      state.includeNotParticipated = false;
+      state.hiddenNotParticipatedCount = 0;
       state.searchMode = false;
       state.searchQuery = "";
       state.searchResults = [];
