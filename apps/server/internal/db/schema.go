@@ -423,6 +423,22 @@ CREATE TABLE IF NOT EXISTS digests (
 	PRIMARY KEY (period_type, period_key)
 );
 
+CREATE TABLE IF NOT EXISTS audio_retention_rules (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	enabled INTEGER NOT NULL DEFAULT 0,
+	priority INTEGER NOT NULL DEFAULT 100,
+	older_than_days INTEGER NOT NULL DEFAULT 90,
+	kinds_json TEXT NOT NULL DEFAULT '[]',
+	source_types_json TEXT NOT NULL DEFAULT '[]',
+	only_self_not_participated INTEGER NOT NULL DEFAULT 0,
+	exclude_tags_json TEXT NOT NULL DEFAULT '["keep_audio"]',
+	expr TEXT NOT NULL DEFAULT '',
+	is_preset INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
 `
 
 const schemaIndexesSQL = `
@@ -455,6 +471,7 @@ CREATE INDEX IF NOT EXISTS idx_hotword_suggestions_status_count ON hotword_sugge
 CREATE INDEX IF NOT EXISTS idx_usage_events_created_at ON usage_events(created_at);
 CREATE INDEX IF NOT EXISTS idx_usage_events_stage_created_at ON usage_events(stage, created_at);
 CREATE INDEX IF NOT EXISTS idx_usage_events_session_id ON usage_events(session_id);
+CREATE INDEX IF NOT EXISTS idx_audio_retention_rules_priority ON audio_retention_rules(priority ASC, created_at ASC, id ASC);
 `
 
 func InitSchema(ctx context.Context, db *sql.DB) error {

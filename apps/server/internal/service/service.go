@@ -89,20 +89,23 @@ func (e *CodedError) Unwrap() error {
 }
 
 type Service struct {
-	store           *db.Store
-	searcher        *search.Searcher
-	vpMu            sync.RWMutex
-	vp              VoiceprintConfig
-	llmMu           sync.RWMutex
-	digestLLM       provider.DigestProvider
-	relistenLLM     provider.AudioRelistener
-	dataDir         string
-	ffmpegBin       string
-	storageCfg      StorageOpsConfig
-	backupMu        sync.Mutex
-	defaultLoc      *time.Location
-	runtimeStatusFn func() PipelineRuntimeStatus
-	now             func() time.Time
+	store            *db.Store
+	searcher         *search.Searcher
+	vpMu             sync.RWMutex
+	vp               VoiceprintConfig
+	llmMu            sync.RWMutex
+	digestLLM        provider.DigestProvider
+	relistenLLM      provider.AudioRelistener
+	dataDir          string
+	ffmpegBin        string
+	storageCfg       StorageOpsConfig
+	backupMu         sync.Mutex
+	retentionRunMu   sync.Mutex
+	retentionSchedMu sync.RWMutex
+	retentionSched   *RetentionScheduler
+	defaultLoc       *time.Location
+	runtimeStatusFn  func() PipelineRuntimeStatus
+	now              func() time.Time
 }
 
 // UpdateEmbedder atomically replaces the semantic search embedding provider after a runtime config hot-swap.

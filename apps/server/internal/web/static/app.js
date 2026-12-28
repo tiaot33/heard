@@ -238,6 +238,15 @@
     storageBreakdown: null,
     pendingPruneCategories: [],
     pruningStorage: false,
+    retentionConfig: null,
+    retentionRules: [],
+    retentionDryRun: null,
+    retentionDryRunLabel: "",
+    retentionEditingRuleId: "",
+    retentionBusy: false,
+    retentionExprTimer: null,
+    retentionExprSeq: 0,
+    retentionPreviewSeq: 0,
     backups: [],
     creatingBackup: false,
     pullSyncSources: [],
@@ -269,6 +278,7 @@
     rawRecordingsReqSeq: 0,
     inboxFailedReqSeq: 0,
     storageReqSeq: 0,
+    retentionReqSeq: 0,
     backupsReqSeq: 0,
     pullSyncReqSeq: 0,
     digestPeriod: "daily",
@@ -1163,6 +1173,7 @@
         loadRawRecordings(),
         loadInboxFailed(),
         loadStorageBreakdown(),
+        loadRetentionRules(),
         loadBackups(),
         loadVoiceprintStatus(),
         loadPullSyncStatus(),
@@ -6910,6 +6921,7 @@
     if (storagePruneConfirmBtn) storagePruneConfirmBtn.addEventListener("click", handleConfirmStoragePrune);
     const storagePruneCancelBtn = $("storage-prune-cancel-btn");
     if (storagePruneCancelBtn) storagePruneCancelBtn.addEventListener("click", closeStoragePruneConfirm);
+    bindRetentionEvents();
     const backupNowBtn = $("backup-now-btn");
     if (backupNowBtn) backupNowBtn.addEventListener("click", handleCreateBackup);
     const backupsRefreshBtn = $("backups-refresh-btn");
@@ -8063,6 +8075,707 @@
         const force = Boolean(state.digestData && state.digestData.cached);
         generateDigest(force);
       });
+    }
+  }
+
+  async function loadRetentionRules() {
+    if (!state.token) return;
+    const seq = ++state.retentionReqSeq;
+    try {
+      const data = await apiFetch("/api/v1/ops/retention/rules");
+      if (seq !== state.retentionReqSeq || !state.token) return;
+      state.retentionConfig = (data && data.config) || null;
+      state.retentionRules = Array.isArray(data && data.rules) ? data.rules : [];
+      renderRetentionPanel();
+    } catch (err) {
+      if (seq !== state.retentionReqSeq || !state.token) return;
+      const box = $("retention-presets-list");
+      if (box) {
+        box.replaceChildren(el("div", "draft-error", `加载保留规则失败：${err.message}`));
+      }
+    }
+  }
+
+  function renderRetentionPanel() {
+    const cfg = state.retentionConfig;
+    const badge = $("retention-status-badge");
+    const enabledToggle = $("retention-enabled-toggle");
+    const cronInput = $("retention-cron-input");
+    const tzHint = $("retention-timezone-hint");
+    const lastRunEl = $("retention-last-run-summary");
+
+    if (cfg) {
+      if (enabledToggle) enabledToggle.checked = Boolean(cfg.enabled);
+      if (cronInput && document.activeElement !== cronInput) {
+        cronInput.value = cfg.cron_expr || "0 3 * * *";
+      }
+      if (badge) {
+        badge.className = "badge " + (cfg.enabled ? "badge-ok" : "badge-muted");
+        badge.textContent = cfg.enabled
+          ? (cfg.next_run_at ? `已启用 · 下次 ${formatDateTime(cfg.next_run_at)}` : "定时已启用")
+          : "定时已关闭";
+      }
+      if (tzHint) {
+        tzHint.textContent = `时区：${cfg.timezone || "本地"} · 默认 0 3 * * *（每日 03:00）`;
+      }
+      if (lastRunEl) {
+        if (cfg.last_run_at) {
+          const trig = cfg.last_run_trigger === "scheduled" ? "定时触发" : "手动触发";
+          let summary = `最近执行：${formatDateTime(cfg.last_run_at)}（${trig}）· 清理 ${cfg.last_run_sessions || 0} 场 · 删除 ${cfg.last_run_files_deleted || 0} 文件 · 释放 ${formatBytes(cfg.last_run_bytes_freed || 0)}`;
+          if (cfg.last_run_files_skipped > 0) {
+            summary += ` · 跳过 ${cfg.last_run_files_skipped} 文件`;
+          }
+          if (cfg.last_run_error) {
+            summary += ` · 错误：${cfg.last_run_error}`;
+          }
+          lastRunEl.textContent = summary;
+          lastRunEl.classList.toggle("draft-error", Boolean(cfg.last_run_error));
+        } else {
+          lastRunEl.textContent = "尚未执行过历史录音规则清理。建议先点击「模拟预览 (Dry-Run)」核对命中范围。";
+          lastRunEl.classList.remove("draft-error");
+        }
+      }
+    }
+
+    const presetsList = $("retention-presets-list");
+    const customList = $("retention-custom-rules-list");
+    const rules = Array.isArray(state.retentionRules) ? state.retentionRules : [];
+    const presets = rules.filter((r) => Boolean(r.is_preset));
+    const customs = rules.filter((r) => !r.is_preset);
+
+    if (presetsList) {
+      presetsList.replaceChildren();
+      if (presets.length === 0) {
+        presetsList.appendChild(el("div", "muted-box", "暂无预设规则。"));
+      } else {
+        for (const r of presets) {
+          presetsList.appendChild(buildRetentionRuleRow(r, true));
+        }
+      }
+    }
+
+    if (customList) {
+      customList.replaceChildren();
+      if (customs.length === 0) {
+        customList.appendChild(el("div", "muted-box", "暂无自定义规则。点击右上角「+ 新增自定义规则」按类型、来源、未参与或 expr 表达式灵活配置。"));
+      } else {
+        for (const r of customs) {
+          customList.appendChild(buildRetentionRuleRow(r, false));
+        }
+      }
+    }
+
+    renderRetentionDryRunPanel();
+  }
+
+  function buildRetentionRuleRow(rule, isPreset) {
+    const row = el("div", "retention-rule-row");
+    row.dataset.ruleId = rule.id;
+
+    const main = el("div", "retention-rule-main");
+    const toggleLabel = el("label", "fold-toggle-label");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = Boolean(rule.enabled);
+    cb.disabled = state.retentionBusy;
+    cb.setAttribute("aria-label", `启用规则 ${rule.name}`);
+    cb.addEventListener("change", () => handleToggleRetentionRule(rule, cb.checked));
+    toggleLabel.appendChild(cb);
+    toggleLabel.appendChild(el("span", "", rule.enabled ? "已启用" : "已停用"));
+    main.appendChild(toggleLabel);
+
+    const info = el("div", "retention-rule-info");
+    const titleLine = el("div", "retention-rule-title-line");
+    titleLine.appendChild(el("strong", "", rule.name));
+    titleLine.appendChild(el("span", "badge badge-muted", `≥ ${rule.older_than_days} 天`));
+    if (!isPreset) {
+      titleLine.appendChild(el("span", "badge badge-muted", `优先级 ${rule.priority}`));
+    }
+    info.appendChild(titleLine);
+
+    const meta = el("div", "retention-rule-meta");
+    if (Array.isArray(rule.kinds) && rule.kinds.length > 0) {
+      meta.appendChild(el("span", "", `类型：${rule.kinds.map((k) => KIND_LABELS[k] || k).join(" / ")}`));
+    } else {
+      meta.appendChild(el("span", "", "类型：全部"));
+    }
+    if (Array.isArray(rule.source_types) && rule.source_types.length > 0) {
+      meta.appendChild(el("span", "", `· 来源：${rule.source_types.map((s) => SOURCE_TYPE_LABELS[s] || s).join(" / ")}`));
+    }
+    if (rule.only_self_not_participated) {
+      meta.appendChild(el("span", "badge badge-warn", "仅我未参与"));
+    }
+    const exTags = Array.isArray(rule.exclude_tags) && rule.exclude_tags.length > 0 ? rule.exclude_tags : ["keep_audio"];
+    meta.appendChild(el("span", "", `· 豁免：${exTags.join(", ")}`));
+    if (rule.expr) {
+      const exprSpan = el("span", "retention-rule-expr-pill", `expr: ${rule.expr}`);
+      exprSpan.title = rule.expr;
+      meta.appendChild(exprSpan);
+    }
+    info.appendChild(meta);
+    main.appendChild(info);
+    row.appendChild(main);
+
+    const actions = el("div", "toolbar");
+    const previewBtn = el("button", "btn btn-ghost btn-sm", "预览");
+    previewBtn.type = "button";
+    previewBtn.disabled = state.retentionBusy;
+    previewBtn.addEventListener("click", () => runRetentionDryRun({ rule_id: rule.id }, `规则「${rule.name}」模拟预览`));
+    actions.appendChild(previewBtn);
+
+    const editBtn = el("button", "btn btn-ghost btn-sm", "编辑");
+    editBtn.type = "button";
+    editBtn.disabled = state.retentionBusy;
+    editBtn.addEventListener("click", () => openRetentionRuleForm(rule));
+    actions.appendChild(editBtn);
+
+    if (!isPreset) {
+      const delBtn = el("button", "btn btn-danger btn-sm", "删除");
+      delBtn.type = "button";
+      delBtn.disabled = state.retentionBusy;
+      delBtn.addEventListener("click", () => handleDeleteRetentionRule(rule));
+      actions.appendChild(delBtn);
+    }
+    row.appendChild(actions);
+    return row;
+  }
+
+  function invalidateRetentionPreviewAndConfirm() {
+    state.retentionPreviewSeq++;
+    state.retentionExprSeq++;
+    if (state.retentionExprTimer) {
+      clearTimeout(state.retentionExprTimer);
+      state.retentionExprTimer = null;
+    }
+    closeRetentionRunConfirm();
+    state.retentionDryRun = null;
+    state.retentionDryRunLabel = "";
+    renderRetentionDryRunPanel();
+  }
+
+  async function handleToggleRetentionRule(rule, nextEnabled) {
+    if (!state.token || state.retentionBusy) return;
+    invalidateRetentionPreviewAndConfirm();
+    state.retentionBusy = true;
+    showAlert("");
+    try {
+      const payload = {
+        rule: {
+          id: rule.id,
+          name: rule.name,
+          enabled: Boolean(nextEnabled),
+          priority: Number(rule.priority) || 100,
+          older_than_days: Number(rule.older_than_days) || 90,
+          kinds: Array.isArray(rule.kinds) ? rule.kinds : [],
+          source_types: Array.isArray(rule.source_types) ? rule.source_types : [],
+          only_self_not_participated: Boolean(rule.only_self_not_participated),
+          exclude_tags: Array.isArray(rule.exclude_tags) ? rule.exclude_tags : ["keep_audio"],
+          expr: rule.expr || "",
+        },
+      };
+      const data = await apiFetch("/api/v1/ops/retention/rules", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      state.retentionConfig = (data && data.config) || state.retentionConfig;
+      state.retentionRules = Array.isArray(data && data.rules) ? data.rules : state.retentionRules;
+      invalidateRetentionPreviewAndConfirm();
+      showAlert(`规则「${rule.name}」已${nextEnabled ? "启用" : "停用"}。`, "success");
+    } catch (err) {
+      showAlert(`更新保留规则失败：${err.message}`);
+    } finally {
+      state.retentionBusy = false;
+      renderRetentionPanel();
+    }
+  }
+
+  async function handleSaveRetentionSchedule(e) {
+    e.preventDefault();
+    if (!state.token || state.retentionBusy) return;
+    invalidateRetentionPreviewAndConfirm();
+    const enabled = Boolean($("retention-enabled-toggle") && $("retention-enabled-toggle").checked);
+    const cronExpr = ($("retention-cron-input") ? $("retention-cron-input").value : "").trim();
+    state.retentionBusy = true;
+    const saveBtn = $("retention-schedule-save-btn");
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = "保存中...";
+    }
+    showAlert("");
+    try {
+      const data = await apiFetch("/api/v1/ops/retention/rules", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled, cron_expr: cronExpr }),
+      });
+      state.retentionConfig = (data && data.config) || state.retentionConfig;
+      state.retentionRules = Array.isArray(data && data.rules) ? data.rules : state.retentionRules;
+      showAlert(
+        enabled
+          ? `定时清理计划已保存并热生效（${state.retentionConfig.cron_expr}）。`
+          : "定时自动清理已关闭并热生效。",
+        "success"
+      );
+    } catch (err) {
+      showAlert(`保存定时清理计划失败：${err.message}`);
+    } finally {
+      state.retentionBusy = false;
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = "保存计划";
+      }
+      renderRetentionPanel();
+    }
+  }
+
+  function openRetentionRuleForm(rule) {
+    invalidateRetentionPreviewAndConfirm();
+    const wrap = $("retention-rule-form-wrap");
+    const title = $("retention-rule-form-title");
+    const errEl = $("retention-rule-form-error");
+    const exprStatus = $("retention-expr-status");
+    const exprDetails = $("retention-expr-details");
+    if (!wrap) return;
+
+    const isEdit = Boolean(rule && rule.id);
+    state.retentionEditingRuleId = isEdit ? rule.id : "";
+    if (title) title.textContent = isEdit ? `编辑规则：${rule.name}` : "新增自定义规则";
+    if (errEl) errEl.textContent = "";
+    if (exprStatus) {
+      exprStatus.textContent = "";
+      exprStatus.className = "retention-expr-status muted";
+    }
+
+    $("retention-rule-name").value = isEdit ? (rule.name || "") : "";
+    $("retention-rule-days").value = isEdit ? String(rule.older_than_days || 90) : "90";
+    $("retention-rule-priority").value = isEdit ? String(rule.priority || 100) : "100";
+    $("retention-rule-enabled").checked = isEdit ? Boolean(rule.enabled) : true;
+    $("retention-rule-only-unparticipated").checked = isEdit ? Boolean(rule.only_self_not_participated) : false;
+
+    const exTags = isEdit && Array.isArray(rule.exclude_tags) && rule.exclude_tags.length > 0
+      ? rule.exclude_tags
+      : ["keep_audio"];
+    $("retention-rule-exclude-tags").value = exTags.join(", ");
+
+    const selKinds = new Set(isEdit && Array.isArray(rule.kinds) ? rule.kinds : []);
+    document.querySelectorAll("[data-retention-kind]").forEach((cb) => {
+      cb.checked = selKinds.has(cb.dataset.retentionKind);
+    });
+    const selSources = new Set(isEdit && Array.isArray(rule.source_types) ? rule.source_types : []);
+    document.querySelectorAll("[data-retention-source]").forEach((cb) => {
+      cb.checked = selSources.has(cb.dataset.retentionSource);
+    });
+
+    const exprVal = isEdit ? (rule.expr || "") : "";
+    $("retention-rule-expr").value = exprVal;
+    if (exprDetails) {
+      exprDetails.open = Boolean(exprVal);
+    }
+
+    wrap.classList.remove("hidden");
+    $("retention-rule-name").focus();
+  }
+
+  function closeRetentionRuleForm() {
+    state.retentionEditingRuleId = "";
+    if (state.retentionExprTimer) {
+      clearTimeout(state.retentionExprTimer);
+      state.retentionExprTimer = null;
+    }
+    const wrap = $("retention-rule-form-wrap");
+    if (wrap) wrap.classList.add("hidden");
+  }
+
+  function readRetentionRuleFormPayload() {
+    const name = ($("retention-rule-name").value || "").trim();
+    const olderThanDays = parseInt($("retention-rule-days").value, 10);
+    const priority = parseInt($("retention-rule-priority").value, 10);
+    const enabled = Boolean($("retention-rule-enabled").checked);
+    const onlyUnpart = Boolean($("retention-rule-only-unparticipated").checked);
+    const kinds = [];
+    document.querySelectorAll("[data-retention-kind]").forEach((cb) => {
+      if (cb.checked) kinds.push(cb.dataset.retentionKind);
+    });
+    const sourceTypes = [];
+    document.querySelectorAll("[data-retention-source]").forEach((cb) => {
+      if (cb.checked) sourceTypes.push(cb.dataset.retentionSource);
+    });
+    const excludeTags = ($("retention-rule-exclude-tags").value || "")
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const expr = ($("retention-rule-expr").value || "").trim();
+
+    const rule = {
+      name: name || "草稿规则",
+      enabled,
+      priority: Number.isFinite(priority) && priority > 0 ? priority : 100,
+      older_than_days: Number.isFinite(olderThanDays) ? olderThanDays : 0,
+      kinds,
+      source_types: sourceTypes,
+      only_self_not_participated: onlyUnpart,
+      exclude_tags: excludeTags,
+      expr,
+    };
+    if (state.retentionEditingRuleId) {
+      rule.id = state.retentionEditingRuleId;
+    }
+    return { rawName: name, rule };
+  }
+
+  async function validateRetentionExprLive({ showPreviewPanel = false } = {}) {
+    if (!state.token) return;
+    const statusEl = $("retention-expr-status");
+    const { rule } = readRetentionRuleFormPayload();
+    if (!showPreviewPanel && !rule.expr) {
+      if (statusEl) {
+        statusEl.textContent = "";
+        statusEl.className = "retention-expr-status muted";
+      }
+      return;
+    }
+    const seq = ++state.retentionExprSeq;
+    if (statusEl) {
+      statusEl.textContent = "正在校验表达式...";
+      statusEl.className = "retention-expr-status muted";
+    }
+    try {
+      const res = await apiFetch("/api/v1/ops/retention/dry-run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rule }),
+      });
+      if (seq !== state.retentionExprSeq || !state.token) return;
+      if (statusEl) {
+        statusEl.textContent = `语法有效 · 预计命中 ${res.matched_sessions || 0} 条会话（约释放 ${formatBytes(res.estimated_bytes_freed || 0)}）`;
+        statusEl.className = "retention-expr-status ok";
+      }
+      if (showPreviewPanel) {
+        state.retentionDryRun = res;
+        state.retentionDryRunLabel = `草稿规则「${rule.name}」模拟预览 (Dry-Run · 不删除磁盘文件)`;
+        renderRetentionDryRunPanel();
+      }
+    } catch (err) {
+      if (seq !== state.retentionExprSeq || !state.token) return;
+      if (statusEl) {
+        statusEl.textContent = `校验失败：${err.message}`;
+        statusEl.className = "retention-expr-status err";
+      }
+    }
+  }
+
+  function scheduleRetentionExprValidate() {
+    if (state.retentionExprTimer) {
+      clearTimeout(state.retentionExprTimer);
+    }
+    state.retentionExprTimer = setTimeout(() => {
+      state.retentionExprTimer = null;
+      validateRetentionExprLive({ showPreviewPanel: false });
+    }, 350);
+  }
+
+  async function handleSaveRetentionRuleForm(e) {
+    e.preventDefault();
+    if (!state.token || state.retentionBusy) return;
+    const errEl = $("retention-rule-form-error");
+    const { rawName, rule } = readRetentionRuleFormPayload();
+    if (!rawName) {
+      if (errEl) errEl.textContent = "请填写规则名称。";
+      return;
+    }
+    if (!Number.isFinite(rule.older_than_days) || rule.older_than_days < 1) {
+      if (errEl) errEl.textContent = "最短保留天数不能小于 1 天（防止误删当天录音）。";
+      return;
+    }
+    rule.name = rawName;
+    if (errEl) errEl.textContent = "";
+
+    invalidateRetentionPreviewAndConfirm();
+    state.retentionBusy = true;
+    const saveBtn = $("retention-rule-save-btn");
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = "保存中...";
+    }
+    showAlert("");
+    try {
+      const data = await apiFetch("/api/v1/ops/retention/rules", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rule }),
+      });
+      state.retentionConfig = (data && data.config) || state.retentionConfig;
+      state.retentionRules = Array.isArray(data && data.rules) ? data.rules : state.retentionRules;
+      closeRetentionRuleForm();
+      invalidateRetentionPreviewAndConfirm();
+      showAlert(`规则「${rule.name}」已保存。`, "success");
+    } catch (err) {
+      if (errEl) errEl.textContent = err.message;
+      const statusEl = $("retention-expr-status");
+      if (statusEl && rule.expr && String(err.message || "").toLowerCase().includes("expr")) {
+        statusEl.textContent = `校验失败：${err.message}`;
+        statusEl.className = "retention-expr-status err";
+      }
+    } finally {
+      state.retentionBusy = false;
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = "保存规则";
+      }
+      renderRetentionPanel();
+    }
+  }
+
+  async function handleDeleteRetentionRule(rule) {
+    if (!state.token || state.retentionBusy || !rule || !rule.id) return;
+    invalidateRetentionPreviewAndConfirm();
+    state.retentionBusy = true;
+    showAlert("");
+    try {
+      const data = await apiFetch(`/api/v1/ops/retention/rules/${encodeURIComponent(rule.id)}`, {
+        method: "DELETE",
+      });
+      state.retentionConfig = (data && data.config) || state.retentionConfig;
+      state.retentionRules = Array.isArray(data && data.rules) ? data.rules : state.retentionRules;
+      if (state.retentionEditingRuleId === rule.id) {
+        closeRetentionRuleForm();
+      }
+      invalidateRetentionPreviewAndConfirm();
+      showAlert(`已删除规则「${rule.name}」。`, "success");
+    } catch (err) {
+      showAlert(`删除规则失败：${err.message}`);
+    } finally {
+      state.retentionBusy = false;
+      renderRetentionPanel();
+    }
+  }
+
+  async function runRetentionDryRun(body, label) {
+    if (!state.token || state.retentionBusy) return;
+    const previewSeq = ++state.retentionPreviewSeq;
+    closeRetentionRunConfirm();
+    state.retentionBusy = true;
+    const btn = $("retention-dry-run-btn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "扫描中...";
+    }
+    showAlert("");
+    try {
+      const res = await apiFetch("/api/v1/ops/retention/dry-run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      if (previewSeq !== state.retentionPreviewSeq || !state.token) return;
+      state.retentionDryRun = res;
+      state.retentionDryRunLabel = label || "全部已启用规则模拟预览 (Dry-Run · 不删除任何磁盘文件)";
+      renderRetentionDryRunPanel();
+    } catch (err) {
+      if (previewSeq !== state.retentionPreviewSeq || !state.token) return;
+      showAlert(`模拟预览失败：${err.message}`);
+    } finally {
+      state.retentionBusy = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "模拟预览 (Dry-Run)";
+      }
+      renderRetentionPanel();
+    }
+  }
+
+  function renderRetentionDryRunPanel() {
+    const panel = $("retention-dry-run-panel");
+    const titleEl = $("retention-dry-run-title");
+    const kpisEl = $("retention-dry-run-kpis");
+    const rulesEl = $("retention-dry-run-rules");
+    const samplesEl = $("retention-dry-run-samples");
+    if (!panel) return;
+    const res = state.retentionDryRun;
+    if (!res) {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.classList.remove("hidden");
+    if (titleEl) titleEl.textContent = state.retentionDryRunLabel || "模拟预览结果 (Dry-Run)";
+
+    if (kpisEl) {
+      kpisEl.replaceChildren();
+      const skip = res.skipped_guardrails || {};
+      const totalGuarded = (skip.not_done || 0) + (skip.pending_drafts || 0) + (skip.protected_tag || 0) + (skip.younger_than_min_age || 0);
+      const cards = [
+        ["预计清理会话", `${res.matched_sessions || 0} / ${res.evaluated_sessions || 0} 条`],
+        ["预计删除音频文件", `${res.estimated_files_deleted || 0} 个`],
+        ["预计释放磁盘空间", formatBytes(res.estimated_bytes_freed || 0)],
+        ["护栏保护跳过", `${totalGuarded} 条 (标签 ${skip.protected_tag || 0} · 草稿 ${skip.pending_drafts || 0} · 未完成 ${skip.not_done || 0})`],
+      ];
+      for (const [label, val] of cards) {
+        const box = el("div", "retention-kpi-box");
+        box.appendChild(el("span", "retention-kpi-label", label));
+        box.appendChild(el("span", "retention-kpi-value", val));
+        kpisEl.appendChild(box);
+      }
+    }
+
+    if (rulesEl) {
+      rulesEl.replaceChildren();
+      const matches = Array.isArray(res.rule_matches) ? res.rule_matches : [];
+      if (matches.length === 0) {
+        rulesEl.appendChild(el("span", "muted", "当前没有已启用的规则。请先启用至少一条预设或自定义规则。"));
+      } else {
+        for (const rm of matches) {
+          rulesEl.appendChild(
+            el("span", "badge badge-muted", `${rm.rule_name}：命中 ${rm.matched_sessions || 0} 场 · ${formatBytes(rm.estimated_bytes_freed || 0)}`)
+          );
+        }
+      }
+    }
+
+    if (samplesEl) {
+      samplesEl.replaceChildren();
+      const samples = Array.isArray(res.samples) ? res.samples : [];
+      if (samples.length === 0) {
+        samplesEl.appendChild(el("div", "muted-box", "没有符合条件的历史录音原声将被清理。"));
+      } else {
+        const table = el("table", "data-table");
+        const thead = el("thead");
+        const htr = el("tr");
+        for (const col of ["会话标题", "类型 / 来源", "距今天数", "原声体积", "命中规则"]) {
+          htr.appendChild(el("th", "", col));
+        }
+        thead.appendChild(htr);
+        table.appendChild(thead);
+
+        const tbody = el("tbody");
+        for (const s of samples) {
+          const tr = el("tr");
+          tr.appendChild(el("td", "", s.title || s.session_id));
+          tr.appendChild(el("td", "", `${KIND_LABELS[s.kind] || s.kind} · ${SOURCE_TYPE_LABELS[s.source_type] || s.source_type}`));
+          tr.appendChild(el("td", "", `${Number(s.age_days || 0).toFixed(1)} 天`));
+          tr.appendChild(el("td", "", `${formatBytes(s.audio_bytes || 0)}${s.shared_audio_file ? " (共享文件)" : ""}`));
+          tr.appendChild(el("td", "", s.matched_rule_name || s.matched_rule_id));
+          tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+        samplesEl.appendChild(table);
+      }
+    }
+  }
+
+  async function openRetentionRunConfirm() {
+    const confirmBar = $("retention-run-confirm");
+    const confirmText = $("retention-run-confirm-text");
+    if (!confirmBar || !confirmText || !state.token || state.retentionBusy) return;
+    const enabledCount = (state.retentionRules || []).filter((r) => r.enabled).length;
+    if (enabledCount === 0) {
+      showAlert("当前没有任何已启用的清理规则，请先启用至少一条规则。");
+      return;
+    }
+    const previewSeq = ++state.retentionPreviewSeq;
+    let hint = `当前共有 ${enabledCount} 条已启用规则。`;
+    try {
+      const preview = await apiFetch("/api/v1/ops/retention/dry-run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (previewSeq !== state.retentionPreviewSeq || !state.token) return;
+      state.retentionDryRun = preview;
+      state.retentionDryRunLabel = "执行前自动预览 (Dry-Run · 尚未删盘)";
+      renderRetentionDryRunPanel();
+      hint = `预计清理 ${preview.matched_sessions || 0} 条会话原声（删除 ${preview.estimated_files_deleted || 0} 个音频文件，释放约 ${formatBytes(preview.estimated_bytes_freed || 0)}）。`;
+    } catch {
+      if (previewSeq !== state.retentionPreviewSeq || !state.token) return;
+      // Fall back to generic count hint if pre-check fails.
+    }
+    if (previewSeq !== state.retentionPreviewSeq || !state.token) return;
+    confirmText.textContent = `确认立即执行历史录音原声清理？${hint} 删除后原声文件无法恢复，但逐字稿、AI 摘要、声纹底库与混合检索将 100% 保留。`;
+    confirmBar.classList.remove("hidden");
+  }
+
+  function closeRetentionRunConfirm() {
+    const confirmBar = $("retention-run-confirm");
+    if (confirmBar) confirmBar.classList.add("hidden");
+  }
+
+  async function handleConfirmRetentionRun() {
+    if (!state.token || state.retentionBusy) return;
+    state.retentionBusy = true;
+    const confirmBtn = $("retention-run-confirm-btn");
+    if (confirmBtn) {
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = "清理中...";
+    }
+    showAlert("");
+    try {
+      const res = await apiFetch("/api/v1/ops/retention/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      closeRetentionRunConfirm();
+      state.retentionDryRun = null;
+      if (res && res.config) {
+        state.retentionConfig = res.config;
+      }
+      showAlert(
+        `历史录音清理完成：已清理 ${res.sessions_pruned || 0} 条会话原声，删除 ${res.files_deleted || 0} 个文件，释放 ${formatBytes(res.bytes_freed || 0)}（逐字稿、摘要与检索已完整保留）。`,
+        "success"
+      );
+      await Promise.all([loadRetentionRules(), loadStorageBreakdown()]);
+    } catch (err) {
+      showAlert(`执行历史录音清理失败：${err.message}`);
+    } finally {
+      state.retentionBusy = false;
+      if (confirmBtn) {
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = "确认立即清理原声";
+      }
+      renderRetentionPanel();
+    }
+  }
+
+  function bindRetentionEvents() {
+    const refreshBtn = $("retention-refresh-btn");
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", () => {
+        invalidateRetentionPreviewAndConfirm();
+        loadRetentionRules();
+      });
+    }
+    const dryRunBtn = $("retention-dry-run-btn");
+    if (dryRunBtn) dryRunBtn.addEventListener("click", () => runRetentionDryRun({}, "全部已启用规则模拟预览 (Dry-Run · 不删除任何磁盘文件)"));
+    const runNowBtn = $("retention-run-now-btn");
+    if (runNowBtn) runNowBtn.addEventListener("click", openRetentionRunConfirm);
+    const runConfirmBtn = $("retention-run-confirm-btn");
+    if (runConfirmBtn) runConfirmBtn.addEventListener("click", handleConfirmRetentionRun);
+    const runCancelBtn = $("retention-run-cancel-btn");
+    if (runCancelBtn) runCancelBtn.addEventListener("click", closeRetentionRunConfirm);
+    const dryRunCloseBtn = $("retention-dry-run-close-btn");
+    if (dryRunCloseBtn) {
+      dryRunCloseBtn.addEventListener("click", () => {
+        state.retentionDryRun = null;
+        renderRetentionDryRunPanel();
+      });
+    }
+    const schedForm = $("retention-schedule-form");
+    if (schedForm) schedForm.addEventListener("submit", handleSaveRetentionSchedule);
+
+    const addRuleBtn = $("retention-add-rule-btn");
+    if (addRuleBtn) addRuleBtn.addEventListener("click", () => openRetentionRuleForm(null));
+    const ruleForm = $("retention-rule-form");
+    if (ruleForm) ruleForm.addEventListener("submit", handleSaveRetentionRuleForm);
+    const cancelBtn = $("retention-rule-cancel-btn");
+    if (cancelBtn) cancelBtn.addEventListener("click", closeRetentionRuleForm);
+    const cancelTopBtn = $("retention-rule-cancel-top-btn");
+    if (cancelTopBtn) cancelTopBtn.addEventListener("click", closeRetentionRuleForm);
+
+    const exprInput = $("retention-rule-expr");
+    if (exprInput) exprInput.addEventListener("input", scheduleRetentionExprValidate);
+    const exprValidateBtn = $("retention-expr-validate-btn");
+    if (exprValidateBtn) {
+      exprValidateBtn.addEventListener("click", () => validateRetentionExprLive({ showPreviewPanel: true }));
     }
   }
 

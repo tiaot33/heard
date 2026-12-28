@@ -1021,6 +1021,154 @@
               <div id="backups-list" class="backups-list"></div>
             </div>
           </div>
+
+          <div id="retention-ops-card" class="card retention-card">
+            <div class="card-head-row">
+              <div class="toolbar">
+                <h3>历史录音定时清理</h3>
+                <span id="retention-status-badge" class="badge badge-muted">未启用</span>
+              </div>
+              <div class="toolbar">
+                <button id="retention-refresh-btn" class="btn btn-ghost btn-sm" type="button">刷新规则</button>
+                <button id="retention-dry-run-btn" class="btn btn-ghost btn-sm" type="button">模拟预览 (Dry-Run)</button>
+                <button id="retention-run-now-btn" class="btn btn-danger btn-sm" type="button">立即执行</button>
+              </div>
+            </div>
+            <p class="muted retention-guardrail-note">
+              仅清理命中规则的归档原声文件，100% 保留逐字稿、AI 摘要、声纹底库与检索。系统始终硬性保护带 <code>keep_audio</code> 标签、处理中、存在待审草稿及未满 1 天的会话。
+            </p>
+
+            <form id="retention-schedule-form" class="retention-schedule-bar" autocomplete="off">
+              <label class="fold-toggle-label">
+                <input id="retention-enabled-toggle" type="checkbox">
+                <span>启用定时清理</span>
+              </label>
+              <label class="retention-cron-field">
+                <span>Cron 计划 (5 位)</span>
+                <input id="retention-cron-input" class="input mono-input" type="text" value="0 3 * * *" placeholder="0 3 * * *" spellcheck="false">
+              </label>
+              <button id="retention-schedule-save-btn" class="btn btn-primary btn-sm" type="submit">保存计划</button>
+              <span id="retention-timezone-hint" class="muted retention-meta-text"></span>
+            </form>
+            <div id="retention-last-run-summary" class="retention-last-run muted"></div>
+
+            <div id="retention-run-confirm" class="confirm-bar hidden">
+              <span id="retention-run-confirm-text"></span>
+              <div class="toolbar">
+                <button id="retention-run-confirm-btn" class="btn btn-danger btn-sm" type="button">确认立即清理原声</button>
+                <button id="retention-run-cancel-btn" class="btn btn-ghost btn-sm" type="button">取消</button>
+              </div>
+            </div>
+
+            <div id="retention-dry-run-panel" class="retention-dry-run-panel hidden">
+              <div class="card-head-row">
+                <strong id="retention-dry-run-title">模拟预览结果 (Dry-Run · 不删除任何磁盘文件)</strong>
+                <button id="retention-dry-run-close-btn" class="btn btn-ghost btn-sm" type="button">收起</button>
+              </div>
+              <div id="retention-dry-run-kpis" class="retention-kpi-row"></div>
+              <div id="retention-dry-run-rules" class="retention-rule-matches"></div>
+              <div id="retention-dry-run-samples" class="retention-samples-wrap"></div>
+            </div>
+
+            <div class="retention-block">
+              <div class="card-head-row">
+                <h4>开箱即用预设开关</h4>
+                <span class="badge badge-ok">默认保护 keep_audio</span>
+              </div>
+              <div id="retention-presets-list" class="retention-rules-list"></div>
+            </div>
+
+            <div class="retention-block">
+              <div class="card-head-row">
+                <h4>自定义保留规则</h4>
+                <button id="retention-add-rule-btn" class="btn btn-primary btn-sm" type="button">+ 新增自定义规则</button>
+              </div>
+              <div id="retention-custom-rules-list" class="retention-rules-list"></div>
+            </div>
+
+            <div id="retention-rule-form-wrap" class="inline-edit-box hidden">
+              <div class="card-head-row">
+                <strong id="retention-rule-form-title">新增自定义规则</strong>
+                <button id="retention-rule-cancel-top-btn" class="btn btn-ghost btn-sm" type="button">取消</button>
+              </div>
+              <form id="retention-rule-form" autocomplete="off">
+                <div class="inline-edit-grid inline-edit-grid-3">
+                  <label class="field">
+                    <span>规则名称</span>
+                    <input id="retention-rule-name" class="input" type="text" placeholder="例如：60 天前长录音豆原声清理" required>
+                  </label>
+                  <label class="field">
+                    <span>超过天数 (≥ 1 天)</span>
+                    <input id="retention-rule-days" class="input" type="number" min="1" max="36500" step="1" value="90" required>
+                  </label>
+                  <label class="field">
+                    <span>优先级 (越小越先匹配)</span>
+                    <input id="retention-rule-priority" class="input" type="number" min="1" max="9999" step="1" value="100" required>
+                  </label>
+                </div>
+
+                <div class="retention-checks-grid">
+                  <div class="field">
+                    <span>会话类型（不选表示全部类型）</span>
+                    <div class="retention-chip-group">
+                      <label class="fold-toggle-label"><input type="checkbox" data-retention-kind="conversation"><span>对话</span></label>
+                      <label class="fold-toggle-label"><input type="checkbox" data-retention-kind="meeting"><span>会议</span></label>
+                      <label class="fold-toggle-label"><input type="checkbox" data-retention-kind="voice_note"><span>语音备忘</span></label>
+                      <label class="fold-toggle-label"><input type="checkbox" data-retention-kind="media_or_noise"><span>媒体/杂音</span></label>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <span>录音来源（不选表示全部来源）</span>
+                    <div class="retention-chip-group">
+                      <label class="fold-toggle-label"><input type="checkbox" data-retention-source="desktop_macos"><span>macOS 电脑</span></label>
+                      <label class="fold-toggle-label"><input type="checkbox" data-retention-source="desktop_windows"><span>Windows 电脑</span></label>
+                      <label class="fold-toggle-label"><input type="checkbox" data-retention-source="offline_bean"><span>离线录音豆</span></label>
+                      <label class="fold-toggle-label"><input type="checkbox" data-retention-source="phone_memo"><span>手机备忘录</span></label>
+                      <label class="fold-toggle-label"><input type="checkbox" data-retention-source="phone_call"><span>手机通话</span></label>
+                      <label class="fold-toggle-label"><input type="checkbox" data-retention-source="manual_import"><span>手动导入</span></label>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="inline-edit-grid">
+                  <label class="field">
+                    <span>豁免标签（逗号分隔，始终强制包含 keep_audio）</span>
+                    <input id="retention-rule-exclude-tags" class="input" type="text" value="keep_audio" placeholder="keep_audio, 重要">
+                  </label>
+                  <div class="field retention-toggle-stack">
+                    <label class="fold-toggle-label">
+                      <input id="retention-rule-only-unparticipated" type="checkbox">
+                      <span>仅匹配我未参与的会话 (self_participated = false)</span>
+                    </label>
+                    <label class="fold-toggle-label">
+                      <input id="retention-rule-enabled" type="checkbox" checked>
+                      <span>保存后立即启用此规则</span>
+                    </label>
+                  </div>
+                </div>
+
+                <details id="retention-expr-details" class="retention-expr-details">
+                  <summary>高级条件表达式 (expr，可选，返回 bool)</summary>
+                  <div class="retention-expr-body">
+                    <textarea id="retention-rule-expr" class="input textarea mono-input" rows="3" placeholder='例如：duration_min < 15 && audio_size_mb > 5 && !("vip" in tags)' spellcheck="false"></textarea>
+                    <div class="muted retention-expr-vars">
+                      只读变量：<code>age_days</code> · <code>kind</code> · <code>source_type</code> · <code>duration_min</code> · <code>self_talk_sec</code> · <code>self_participated</code> · <code>tags</code> · <code>has_pending_drafts</code> · <code>audio_size_mb</code>
+                    </div>
+                    <div class="toolbar">
+                      <button id="retention-expr-validate-btn" class="btn btn-ghost btn-sm" type="button">校验并预览此规则</button>
+                      <span id="retention-expr-status" class="retention-expr-status muted"></span>
+                    </div>
+                  </div>
+                </details>
+
+                <div class="toolbar retention-form-footer">
+                  <button id="retention-rule-save-btn" class="btn btn-primary btn-sm" type="submit">保存规则</button>
+                  <button id="retention-rule-cancel-btn" class="btn btn-ghost btn-sm" type="button">取消</button>
+                  <span id="retention-rule-form-error" class="draft-error"></span>
+                </div>
+              </form>
+            </div>
+          </div>
         </div>
 
         <div class="ops-section">
