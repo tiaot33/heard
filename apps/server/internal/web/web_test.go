@@ -56,9 +56,12 @@ func newTestFixture(t *testing.T) *testFixture {
 		t.Fatalf("service.New: %v", err)
 	}
 
-	now := time.Now().UTC()
-	st := now.Add(-2 * time.Hour).Format(time.RFC3339)
-	et := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	// Anchor the 1h fixture at now (not now-2h) so [st, et] always overlaps the
+	// current UTC calendar day/week/month, including Monday 00:00-02:00 UTC and
+	// midnight rollovers.
+	now := time.Now().UTC().Truncate(time.Second)
+	st := now.Format(time.RFC3339)
+	et := now.Add(time.Hour).Format(time.RFC3339)
 
 	primaryData := make([]byte, 256)
 	for i := range len(primaryData) {
@@ -91,7 +94,7 @@ func newTestFixture(t *testing.T) *testFixture {
 		VALUES
 			('sess-1', '架构评审', 'desktop_macos', 'feishu', ?, ?, 3600000, 'asset-primary', 'done', '讨论极薄 Web 管理台方案。', '["采用 embed.FS"]', '["架构","web"]', ?, ?),
 			('sess-2', '客户沟通', 'phone_memo', '', ?, ?, 1800000, 'asset-other', 'done', '另一场会议。', '[]', '["客户"]', ?, ?)
-	`, st, et, et, et, st, et, et, et); err != nil {
+	`, st, et, st, st, st, et, st, st); err != nil {
 		t.Fatalf("seed sessions: %v", err)
 	}
 
@@ -101,9 +104,9 @@ func newTestFixture(t *testing.T) *testFixture {
 			('asset-secondary', 'sess-1', 1, 1, 'primary', 'offline_bean', '', 'mono_mixed', 16000, 'm4a', ?, ?, 3600000, ?, ?, 'archive/2026/12/backup.m4a', 'bean.m4a', '{}', ?),
 			('asset-primary', 'sess-1', 0, 1, 'primary', 'desktop_macos', 'feishu', 'dual_me_remote', 48000, 'wav', ?, ?, 3600000, ?, ?, 'archive/2026/12/primary.wav', 'meeting.wav', '{}', ?),
 			('asset-other', 'sess-2', 0, 1, 'primary', 'phone_memo', '', 'mono_mixed', 16000, 'ogg_opus', ?, ?, 1800000, ?, ?, 'archive/2026/12/other.ogg', 'memo.ogg', '{}', ?)
-	`, st, et, hex.EncodeToString(bHash[:]), len(backupData), et,
-		st, et, hex.EncodeToString(pHash[:]), len(primaryData), et,
-		st, et, hex.EncodeToString(oHash[:]), len("OTHER-SESSION-AUDIO"), et); err != nil {
+	`, st, et, hex.EncodeToString(bHash[:]), len(backupData), st,
+		st, et, hex.EncodeToString(pHash[:]), len(primaryData), st,
+		st, et, hex.EncodeToString(oHash[:]), len("OTHER-SESSION-AUDIO"), st); err != nil {
 		t.Fatalf("seed audio_assets: %v", err)
 	}
 
@@ -112,7 +115,7 @@ func newTestFixture(t *testing.T) *testFixture {
 		VALUES
 			('sess-1', '[我]', '我', 1800000, 4, 0.5, ?),
 			('sess-1', 'spk_1', '', 1800000, 4, 0.5, ?)
-	`, et, et); err != nil {
+	`, st, st); err != nil {
 		t.Fatalf("seed speakers: %v", err)
 	}
 
@@ -121,7 +124,7 @@ func newTestFixture(t *testing.T) *testFixture {
 		VALUES
 			('sess-1', 0, '[我]', 'left', 0, 4000, '我们先过一下极薄 Web 管理台的设计。', 0.98, ?),
 			('sess-1', 1, 'spk_1', 'right', 5000, 9500, '我是李四，同意只保留四个核心页面。', 0.96, ?)
-	`, et, et); err != nil {
+	`, st, st); err != nil {
 		t.Fatalf("seed segments: %v", err)
 	}
 
