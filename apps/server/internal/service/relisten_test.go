@@ -490,3 +490,115 @@ func TestRelistenAudioExcerptCrossChunkStitch(t *testing.T) {
 		t.Fatalf("unexpected cross-chunk result: magic=%q out=%+v", gotMagic, out)
 	}
 }
+
+func TestRelistenAudioExcerptOverlappingChunksDedupAndCap(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+
+	// Part 1: Planner unit test for exact Codex P2 case:
+	// two 60s chunks overlapping by 1s (02:00:00Z + 02:00:59Z), request [0, 60000).
+	c0Rel := "archive/2026/12/ov-0.wav"
+	c1Rel := "archive/2026/12/ov-1.wav"
+	for _, rel := range []string{c0Rel, c1Rel} {
+		abs := filepath.Join(dataDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(abs, makeSineWAV(16000, 4000, 440), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	sess60 := db.Session{ID: "sess-ov-60", StartedAt: "2026-12-28T02:00:00Z"}
+	assets60 := []db.AudioAsset{
+		{ID: "a-0", SessionID: "sess-ov-60", ChunkIndex: 0, StartedAt: "2026-12-28T02:00:00Z", DurationMs: 60000, StoragePath: c0Rel},
+		{ID: "a-1", SessionID: "sess-ov-60", ChunkIndex: 1, StartedAt: "2026-12-28T02:00:59Z", DurationMs: 60000, StoragePath: c1Rel},
+	}
+	plans60, err := planRelistenAudioSlices(sess60, assets60, map[string]bool{}, dataDir, 0, 60000)
+	if err != nil {
+		t.Fatalf("planRelistenAudioSlices(0..60000): %v", err)
+	}
+	var total60 int64
+	for _, p := range plans60 {
+		total60 += p.fileEndMs - p.fileStartMs
+	}
+	if len(plans60) != 1 || total60 != 60000 {
+		t.Fatalf("expected 1 deduplicated slice totaling 60000ms (never 61000ms), got %d slices totaling %dms: %+v", len(plans60), total60, plans60)
+	}
+
+	// Part 2: End-to-end with real ffmpeg across two 4s chunks overlapping by 1s ([0..4000) and [3000..7000)).
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	wav0 := makeSineWAV(16000, 4000, 330)
+	wav1 := makeSineWAV(16000, 4000, 660)
+	_ = os.WriteFile(filepath.Join(dataDir, filepath.FromSlash(c0Rel)), wav0, 0o600)
+	_ = os.WriteFile(filepath.Join(dataDir, filepath.FromSlash(c1Rel)), wav1, 0o600)
+
+	t0 := "2026-12-28T02:00:00Z"
+	t1 := "2026-12-28T02:00:03Z"
+	t2 := "2026-12-28T02:00:07Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (
+			id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at
+		) VALUES ('sess-ov-e2e', '重叠切片会议', 'meeting', 'desktop_macos', ?, ?, 7000, 'done', ?, ?)
+	`, t0, t2, t2, t2); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (
+			id, session_id, chunk_index, is_final_chunk, role, source_type, channel_layout,
+			sample_rate_hz, codec, started_at, ended_at, duration_ms,
+			sha256, byte_size, storage_path, meta_json, created_at
+		) VALUES
+			('ov-0', 'sess-ov-e2e', 0, 0, 'primary', 'desktop_macos', 'mono_mixed', 16000, 'wav', ?, '2026-12-28T02:00:04Z', 4000, 'sha-ov0', ?, ?, '{}', ?),
+			('ov-1', 'sess-ov-e2e', 1, 1, 'primary', 'desktop_macos', 'mono_mixed', 16000, 'wav', ?, ?, 4000, 'sha-ov1', ?, ?, '{}', ?)
+	`, t0, len(wav0), c0Rel, t2, t1, t2, len(wav1), c1Rel, t2); err != nil {
+		t.Fatalf("seed overlapping chunks: %v", err)
+	}
+
+	mockGateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model": "gemini-2.5-flash",
+			"usage": {"prompt_tokens": 200, "completion_tokens": 40},
+			"choices": [{"message": {"content": "{\"excerpt_transcript\":\"去重后无重复拼接\",\"answer\":\"准确核实。\",\"confidence\":\"high\",\"notes\":\"清晰\"}"}}]
+		}`))
+	}))
+	defer mockGateway.Close()
+
+	llmClient, err := provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
+		BaseURL: mockGateway.URL,
+		APIKey:  "dummy-key",
+		Model:   "gemini-2.5-flash",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM: %v", err)
+	}
+	svc, err := New(store, nil, WithDataDir(dataDir), WithFFmpegBin("ffmpeg"), WithLLM(llmClient, llmClient))
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	// Request [1000, 6000) across overlapping [0..4000) and [3000..7000):
+	// must deduplicate [3000..4000) so actual audio_duration_ms is 5000ms (NOT 6000ms).
+	out, err := svc.RelistenAudioExcerpt(ctx, RelistenAudioExcerptInput{
+		SessionID: "sess-ov-e2e",
+		StartMs:   1000,
+		EndMs:     6000,
+		Question:  "重叠区间是否去重？",
+	})
+	if err != nil {
+		t.Fatalf("RelistenAudioExcerpt overlapping: %v", err)
+	}
+	if out.AudioDurationMs != 5000 {
+		t.Fatalf("AudioDurationMs = %d, want 5000 (overlap must be deduplicated)", out.AudioDurationMs)
+	}
+}

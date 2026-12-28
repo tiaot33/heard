@@ -7947,16 +7947,17 @@
     const period = state.digestPeriod || "daily";
     const seq = ++state.digestReqSeq;
     state.digestLoading = true;
+    state.digestGenerating = false;
     setDigestAlert("");
     updateDigestControlsUI();
     try {
       const qs = new URLSearchParams({ period, date });
       const data = await apiFetch(`/api/v1/digests?${qs.toString()}`);
-      if (seq !== state.digestReqSeq) return;
+      if (seq !== state.digestReqSeq || state.digestPeriod !== period || state.digestDate !== date) return;
       state.digestData = data;
       renderDigest();
     } catch (err) {
-      if (seq !== state.digestReqSeq) return;
+      if (seq !== state.digestReqSeq || state.digestPeriod !== period || state.digestDate !== date) return;
       setDigestAlert(`加载简报失败：${err.message || err}`);
     } finally {
       if (seq === state.digestReqSeq) {
@@ -7970,6 +7971,7 @@
     if (!state.token || state.digestGenerating) return;
     const date = ensureDigestDate();
     const period = state.digestPeriod || "daily";
+    const seq = ++state.digestReqSeq;
     state.digestGenerating = true;
     setDigestAlert("");
     updateDigestControlsUI();
@@ -7979,6 +7981,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ period, date, force }),
       });
+      if (seq !== state.digestReqSeq || state.digestPeriod !== period || state.digestDate !== date) return;
       state.digestData = data;
       renderDigest();
       if (data.cached && !data.from_cache) {
@@ -7989,10 +7992,13 @@
         setDigestAlert(data.empty_reason, "warn");
       }
     } catch (err) {
+      if (seq !== state.digestReqSeq || state.digestPeriod !== period || state.digestDate !== date) return;
       setDigestAlert(`生成简报失败：${err.message || err}`);
     } finally {
-      state.digestGenerating = false;
-      updateDigestControlsUI();
+      if (seq === state.digestReqSeq) {
+        state.digestGenerating = false;
+        updateDigestControlsUI();
+      }
     }
   }
 

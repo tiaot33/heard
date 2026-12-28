@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -245,6 +246,13 @@ func computeSessionAssetStartMs(sessionStartedAt, assetStartedAt string) int64 {
 	return max(int64(0), assetStart.Sub(sessStart).Milliseconds())
 }
 
+type assetTimelineEntry struct {
+	asset        db.AudioAsset
+	assetStartMs int64
+	assetDurMs   int64
+	assetEndMs   int64
+}
+
 func planRelistenAudioSlices(
 	sess db.Session,
 	assets []db.AudioAsset,
@@ -253,13 +261,13 @@ func planRelistenAudioSlices(
 	reqStartMs, reqEndMs int64,
 ) ([]assetSlicePlan, error) {
 	var (
-		plans           []assetSlicePlan
-		prevStartMs     int64
-		prevEndMs       int64
-		maxKnownEndMs   int64
-		hasKnownEnd     bool
+		prevStartMs   int64
+		prevEndMs     int64
+		maxKnownEndMs int64
+		hasKnownEnd   bool
 	)
 
+	timeline := make([]assetTimelineEntry, 0, len(assets))
 	for i, a := range assets {
 		assetStartMs := computeSessionAssetStartMs(sess.StartedAt, a.StartedAt)
 		// Defensive fallback if consecutive multi-chunk assets share an identical started_at.
@@ -281,12 +289,38 @@ func planRelistenAudioSlices(
 
 		prevStartMs = assetStartMs
 		prevEndMs = assetEndMs
+		timeline = append(timeline, assetTimelineEntry{
+			asset:        a,
+			assetStartMs: assetStartMs,
+			assetDurMs:   assetDurMs,
+			assetEndMs:   assetEndMs,
+		})
+	}
 
-		// Determine overlap between [reqStartMs, reqEndMs) and this asset's session range.
-		overlapStart := max(reqStartMs, assetStartMs)
+	slices.SortFunc(timeline, func(a, b assetTimelineEntry) int {
+		if c := cmp.Compare(a.assetStartMs, b.assetStartMs); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.asset.ChunkIndex, b.asset.ChunkIndex); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.asset.ID, b.asset.ID)
+	})
+
+	var (
+		plans          []assetSlicePlan
+		coveredUntilMs = reqStartMs
+		plannedTotalMs int64
+	)
+
+	for _, entry := range timeline {
+		a := entry.asset
+		// Advance cursor monotonically so overlapping multi-chunk intervals are never
+		// duplicated or pushed over the 60s hard duration cap.
+		overlapStart := max(coveredUntilMs, entry.assetStartMs)
 		overlapEnd := reqEndMs
-		if assetDurMs > 0 {
-			overlapEnd = min(reqEndMs, assetEndMs)
+		if entry.assetDurMs > 0 {
+			overlapEnd = min(reqEndMs, entry.assetEndMs)
 		}
 		if overlapEnd <= overlapStart {
 			continue
@@ -301,8 +335,8 @@ func planRelistenAudioSlices(
 		}
 
 		baseFileOffsetMs := max(int64(0), a.SourceOffsetMs)
-		fileStartMs := baseFileOffsetMs + (overlapStart - assetStartMs)
-		fileEndMs := baseFileOffsetMs + (overlapEnd - assetStartMs)
+		fileStartMs := baseFileOffsetMs + (overlapStart - entry.assetStartMs)
+		fileEndMs := baseFileOffsetMs + (overlapEnd - entry.assetStartMs)
 		if a.SourceEndMs > a.SourceOffsetMs {
 			if fileStartMs >= a.SourceEndMs {
 				continue
@@ -313,12 +347,27 @@ func planRelistenAudioSlices(
 			continue
 		}
 
+		sliceDurMs := fileEndMs - fileStartMs
+		if plannedTotalMs+sliceDurMs > MaxRelistenDurationMs {
+			remain := MaxRelistenDurationMs - plannedTotalMs
+			if remain <= 0 {
+				break
+			}
+			fileEndMs = fileStartMs + remain
+			sliceDurMs = remain
+		}
+
 		plans = append(plans, assetSlicePlan{
 			asset:       a,
 			diskPath:    diskPath,
 			fileStartMs: fileStartMs,
 			fileEndMs:   fileEndMs,
 		})
+		plannedTotalMs += sliceDurMs
+		coveredUntilMs = overlapStart + sliceDurMs
+		if coveredUntilMs >= reqEndMs || plannedTotalMs >= MaxRelistenDurationMs {
+			break
+		}
 	}
 
 	if len(plans) == 0 {
@@ -327,10 +376,20 @@ func planRelistenAudioSlices(
 		}
 		return nil, errAudioPruned(sess.ID)
 	}
+	if plannedTotalMs > MaxRelistenDurationMs {
+		return nil, validationErrorf("planned excerpt duration (%d ms) exceeds maximum allowed limit of %d ms (60 seconds)", plannedTotalMs, MaxRelistenDurationMs)
+	}
 	return plans, nil
 }
 
 func extractRelistenOggOpus(ctx context.Context, ffmpegBin string, plans []assetSlicePlan) ([]byte, int64, error) {
+	var plannedTotalMs int64
+	for _, p := range plans {
+		plannedTotalMs += max(int64(0), p.fileEndMs-p.fileStartMs)
+	}
+	if plannedTotalMs > MaxRelistenDurationMs {
+		return nil, 0, validationErrorf("planned excerpt duration (%d ms) exceeds maximum allowed limit of %d ms (60 seconds)", plannedTotalMs, MaxRelistenDurationMs)
+	}
 	tmpDir, err := os.MkdirTemp("", "heard-relisten-*")
 	if err != nil {
 		return nil, 0, fmt.Errorf("create relisten temp dir: %w", err)
