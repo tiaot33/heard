@@ -45,14 +45,17 @@ func TestStreamableHTTPMCPBearerAuthAnd5StepFlowPlusDraftAPI(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	now := time.Now().UTC()
-	st := now.Add(-2 * time.Hour).Format(time.RFC3339)
-	et := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	// Anchor the 1h fixture at now (not now-2h) so [st, et] always overlaps the
+	// current UTC calendar day/week/month, including Monday 00:00-02:00 UTC and
+	// midnight rollovers.
+	now := time.Now().UTC().Truncate(time.Second)
+	st := now.Format(time.RFC3339)
+	et := now.Add(time.Hour).Format(time.RFC3339)
 
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, summary, tags_json, created_at, updated_at)
 		VALUES ('sess-http-1', '商务评审', 'desktop_macos', 'tencent_meeting', ?, ?, 3600000, 'done', '讨论报价与交付。', '["报价"]', ?, ?)
-	`, st, et, et, et); err != nil {
+	`, st, et, st, st); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
 	if _, err := store.Writer().ExecContext(ctx, `
@@ -60,7 +63,7 @@ func TestStreamableHTTPMCPBearerAuthAnd5StepFlowPlusDraftAPI(t *testing.T) {
 		VALUES
 			('sess-http-1', '[我]', '我', 600000, 3, 0.5, ?),
 			('sess-http-1', 'spk_1', '', 600000, 3, 0.5, ?)
-	`, et, et); err != nil {
+	`, st, st); err != nil {
 		t.Fatalf("seed speakers: %v", err)
 	}
 	if _, err := store.Writer().ExecContext(ctx, `
@@ -68,7 +71,7 @@ func TestStreamableHTTPMCPBearerAuthAnd5StepFlowPlusDraftAPI(t *testing.T) {
 		VALUES
 			('sess-http-1', 0, '[我]', 'left', 0, 4000, '请确认最终报价方案。', 0.96, ?),
 			('sess-http-1', 1, 'spk_1', 'right', 5000, 9000, '我是张三，报价方案已确认。', 0.95, ?)
-	`, et, et); err != nil {
+	`, st, st); err != nil {
 		t.Fatalf("seed segments: %v", err)
 	}
 

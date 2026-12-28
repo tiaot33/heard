@@ -79,9 +79,12 @@ func setupMCPFixture(t *testing.T) mcpFixture {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	now := time.Now().UTC()
-	st := now.Add(-2 * time.Hour).Format(time.RFC3339)
-	et := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	// Anchor the 1h fixture at now (not now-2h) so [st, et] always overlaps the
+	// current UTC calendar day/week/month, including Monday 00:00-02:00 UTC and
+	// midnight rollovers.
+	now := time.Now().UTC().Truncate(time.Second)
+	st := now.Format(time.RFC3339)
+	et := now.Add(time.Hour).Format(time.RFC3339)
 
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO sessions (
@@ -94,7 +97,7 @@ func setupMCPFixture(t *testing.T) mcpFixture {
 			'{"total_audio_duration_ms":3600000,"total_spoken_ms":2000000,"self_talk_ms":800000,"self_talk_ratio":0.4,"remote_talk_ms":1200000,"speaker_count":2,"turn_count":10,"segment_count":2}',
 			?, ?
 		)
-	`, st, et, et, et); err != nil {
+	`, st, et, st, st); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
 	if _, err := store.Writer().ExecContext(ctx, `
@@ -102,7 +105,7 @@ func setupMCPFixture(t *testing.T) mcpFixture {
 		VALUES
 			('sess-mcp-1', '[我]', '我', 800000, 5, 0.4, ?),
 			('sess-mcp-1', 'spk_1', '', 1200000, 5, 0.6, ?)
-	`, et, et); err != nil {
+	`, st, st); err != nil {
 		t.Fatalf("seed speakers: %v", err)
 	}
 	if _, err := store.Writer().ExecContext(ctx, `
@@ -110,14 +113,14 @@ func setupMCPFixture(t *testing.T) mcpFixture {
 		VALUES
 			('sess-mcp-1', 0, '[我]', 'left', 1000, 5000, '今天我们核对一下最终报价方案和交付排期。', 0.96, ?),
 			('sess-mcp-1', 1, 'spk_1', 'right', 6000, 14000, '你好，我是张三，这次报价控制在十二万元以内。', 0.95, ?)
-	`, et, et); err != nil {
+	`, st, st); err != nil {
 		t.Fatalf("seed segments: %v", err)
 	}
 	blob := pipeline.EncodeFloat32Blob([]float32{1, 0, 0, 0})
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
 		VALUES ('chunk-mcp-1', 'sess-mcp-1', 0, 1000, 14000, '["[我]","spk_1"]', '[我]: 今天我们核对一下最终报价方案和交付排期。\nspk_1: 你好，我是张三，这次报价控制在十二万元以内。', 'test-emb', 4, ?, ?)
-	`, blob, et); err != nil {
+	`, blob, st); err != nil {
 		t.Fatalf("seed chunk: %v", err)
 	}
 
