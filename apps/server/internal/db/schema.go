@@ -413,6 +413,16 @@ CREATE TABLE IF NOT EXISTS usage_events (
 	estimated_cost_usd REAL NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS digests (
+	period_type TEXT NOT NULL CHECK (period_type IN ('daily', 'weekly')),
+	period_key TEXT NOT NULL,
+	content_json TEXT NOT NULL,
+	session_count INTEGER NOT NULL DEFAULT 0,
+	generated_at TEXT NOT NULL,
+	source_max_updated_at TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (period_type, period_key)
+);
+
 `
 
 const schemaIndexesSQL = `

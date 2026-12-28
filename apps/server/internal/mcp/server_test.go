@@ -221,6 +221,7 @@ func TestMCPStreamableHTTPAllToolsAndSecurity(t *testing.T) {
 		"list_speakers",
 		"manage_hotwords",
 		"propose_edit",
+		"relisten_audio_excerpt",
 		"search_memories",
 	}
 	if !slices.Equal(names, wantNames) {
@@ -233,6 +234,7 @@ func TestMCPStreamableHTTPAllToolsAndSecurity(t *testing.T) {
 		"get_voice_stats",
 		"list_sessions",
 		"list_speakers",
+		"relisten_audio_excerpt",
 		"search_memories",
 	} {
 		if !readOnlyByTool[roTool] {

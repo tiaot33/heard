@@ -2080,6 +2080,149 @@ body {
   font-size: 12px;
 }
 
+/* Digests view (#92) */
+.digest-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.digest-date-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.digest-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding: 12px 16px;
+}
+
+.digest-meta-left,
+.digest-meta-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.digest-period-label {
+  font-weight: 600;
+  font-size: 15px;
+}
+
+.digest-empty {
+  text-align: center;
+  padding: 28px 20px;
+}
+
+.digest-content {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.digest-overview-card h3,
+.digest-grid .card h3 {
+  margin-top: 0;
+  margin-bottom: 10px;
+  font-size: 15px;
+}
+
+.digest-overview-text {
+  margin: 0;
+  line-height: 1.65;
+  color: var(--text);
+}
+
+.digest-item-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.digest-item {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+
+.digest-item-text {
+  line-height: 1.55;
+}
+
+.digest-item-empty {
+  padding: 8px 2px;
+}
+
+.digest-session-refs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.digest-session-chip {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--primary);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.digest-session-chip:hover {
+  border-color: var(--primary);
+  background: #eef5ff;
+}
+
+.digest-speakers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.digest-speaker-row {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+
+.digest-speaker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.digest-speaker-name-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.digest-speaker-name {
+  font-weight: 600;
+}
+
 @media (max-width: 900px) {
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
