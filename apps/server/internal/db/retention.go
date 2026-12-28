@@ -500,6 +500,7 @@ type RetentionCandidate struct {
 	DurationMs       int64
 	SelfParticipated bool
 	Tags             []string
+	TagsJSON         string
 	StatsJSON        string
 	SelfTalkMs       int64
 	PendingDrafts    int
@@ -564,6 +565,7 @@ func (s *Store) LoadRetentionCandidates(ctx context.Context) (RetentionCandidate
 		}
 		c.SelfParticipated = selfPartInt != 0
 		c.HasActiveJob = hasActiveJobInt != 0
+		c.TagsJSON = tagsJSON
 		c.Tags = decodeStringSliceJSON(tagsJSON)
 		c.SelfTalkMs = extractSelfTalkMs(c.StatsJSON, selfSpeakerMs)
 		indexByID[c.SessionID] = len(snap.Candidates)
@@ -665,15 +667,48 @@ func HasAnyTagFold(tags []string, blocked []string) bool {
 	return false
 }
 
+// RetentionSessionGuard carries per-session exclusion tags and an optional
+// evaluated-state fingerprint so PruneSessionIDsAudioWithUnlink can atomically
+// skip any session whose rule-relevant fields changed between snapshot evaluation
+// and the final SQLite write transaction (even when updated_at is unchanged).
+type RetentionSessionGuard struct {
+	ExcludedTags     []string
+	HasSnapshot      bool
+	Kind             string
+	SourceType       string
+	SelfParticipated bool
+	StartedAt        string
+	EndedAt          string
+	DurationMs       int64
+	SelfTalkMs       int64
+	TagsJSON         string
+}
+
+func retentionAgeAtLeastOneDay(now time.Time, endedAt, startedAt string) bool {
+	raw := strings.TrimSpace(endedAt)
+	if raw == "" {
+		raw = strings.TrimSpace(startedAt)
+	}
+	if raw == "" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return false
+	}
+	return now.UTC().Sub(t.UTC()) >= 24*time.Hour
+}
+
 // PruneSessionIDsAudioWithUnlink atomically re-verifies all hard anti-accidental-deletion
-// guardrails inside SQLite's immediate write transaction (status='done', audio_pruned=0,
-// no active jobs, no pending_review drafts, no keep_audio or per-session excluded tag)
-// and reuses pruneSessionIDsAudioWithUnlinkTx to unlink exclusive audio files safely
+// guardrails AND mutable rule-evaluation fields inside SQLite's immediate write transaction
+// (status='done', audio_pruned=0, age>=1d, no active jobs, no pending_review drafts, no
+// keep_audio or per-session excluded tag, and unchanged self_participated/kind/source_type/
+// timestamps/duration/self_talk_ms/tags) before unlinking exclusive audio files safely
 // while keeping all text transcripts, summaries, search chunks, and voiceprints intact.
 func (s *Store) PruneSessionIDsAudioWithUnlink(
 	ctx context.Context,
 	sessionIDs []string,
-	excludedTagsBySession map[string][]string,
+	guardsBySession map[string]RetentionSessionGuard,
 	now time.Time,
 	unlinkFn func(storagePath string) (deleted bool, bytesFreed int64, err error),
 ) (PruneDBResult, error) {
@@ -683,7 +718,8 @@ func (s *Store) PruneSessionIDsAudioWithUnlink(
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	nowStr := FormatTimestamp(now.UTC())
+	nowUTC := now.UTC()
+	nowStr := FormatTimestamp(nowUTC)
 
 	cleaned := make([]string, 0, len(sessionIDs))
 	seen := make(map[string]bool, len(sessionIDs))
@@ -707,17 +743,37 @@ func (s *Store) PruneSessionIDsAudioWithUnlink(
 			var (
 				status          string
 				audioPruned     int
+				kind            string
+				sourceType      string
+				selfPartInt     int
+				startedAt       string
+				endedAt         string
+				durationMs      int64
 				tagsJSON        string
+				statsJSON       string
 				pendingDrafts   int
 				hasActiveJobInt int
+				selfSpeakerMs   int64
 			)
 			err := tx.QueryRowContext(ctx, `
-				SELECT s.status, s.audio_pruned, s.tags_json,
+				SELECT s.status, s.audio_pruned, s.kind, s.source_type, s.self_participated,
+				       s.started_at, s.ended_at, s.duration_ms, s.tags_json, s.stats_json,
 				       (SELECT COUNT(*) FROM edit_drafts d WHERE d.session_id = s.id AND d.status = 'pending_review'),
-				       EXISTS(SELECT 1 FROM jobs j WHERE j.session_id = s.id AND j.status IN ('queued', 'processing'))
+				       EXISTS(SELECT 1 FROM jobs j WHERE j.session_id = s.id AND j.status IN ('queued', 'processing')),
+				       COALESCE((
+				           SELECT SUM(ss.talk_duration_ms)
+				           FROM session_speakers ss
+				           LEFT JOIN speakers sp ON sp.id = ss.speaker_id
+				           WHERE ss.session_id = s.id
+				             AND (ss.speaker_label = ? OR sp.is_self = 1)
+				       ), 0)
 				FROM sessions s
 				WHERE s.id = ?
-			`, sid).Scan(&status, &audioPruned, &tagsJSON, &pendingDrafts, &hasActiveJobInt)
+			`, SelfSpeakerLabel, sid).Scan(
+				&status, &audioPruned, &kind, &sourceType, &selfPartInt,
+				&startedAt, &endedAt, &durationMs, &tagsJSON, &statsJSON,
+				&pendingDrafts, &hasActiveJobInt, &selfSpeakerMs,
+			)
 			if err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					continue
@@ -728,13 +784,33 @@ func (s *Store) PruneSessionIDsAudioWithUnlink(
 			if audioPruned != 0 || status != "done" || hasActiveJobInt != 0 || pendingDrafts > 0 {
 				continue
 			}
+			if !retentionAgeAtLeastOneDay(nowUTC, endedAt, startedAt) {
+				continue
+			}
 			tags := decodeStringSliceJSON(tagsJSON)
 			blocked := []string{ProtectedAudioTag}
-			if extra := excludedTagsBySession[sid]; len(extra) > 0 {
-				blocked = append(blocked, extra...)
+			guard := guardsBySession[sid]
+			if len(guard.ExcludedTags) > 0 {
+				blocked = append(blocked, guard.ExcludedTags...)
 			}
 			if HasAnyTagFold(tags, blocked) {
 				continue
+			}
+			// Conservatively skip if any rule-evaluable field mutated since snapshot read
+			// (e.g. AssignSessionSpeaker marking [我] updates self_participated without touching updated_at).
+			if guard.HasSnapshot {
+				curSelfPart := selfPartInt != 0
+				curSelfTalkMs := extractSelfTalkMs(statsJSON, selfSpeakerMs)
+				if kind != guard.Kind ||
+					sourceType != guard.SourceType ||
+					curSelfPart != guard.SelfParticipated ||
+					startedAt != guard.StartedAt ||
+					endedAt != guard.EndedAt ||
+					durationMs != guard.DurationMs ||
+					curSelfTalkMs != guard.SelfTalkMs ||
+					tagsJSON != guard.TagsJSON {
+					continue
+				}
 			}
 			verifiedIDs = append(verifiedIDs, sid)
 		}

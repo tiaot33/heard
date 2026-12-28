@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/expr-lang/expr"
+	"github.com/expr-lang/expr/ast"
 	"github.com/expr-lang/expr/vm"
 	"github.com/robfig/cron/v3"
 
@@ -194,8 +195,70 @@ func ValidateRetentionCronExpr(raw string) (string, cron.Schedule, error) {
 	return normalized, sched, nil
 }
 
+var errRetentionExprArithmetic = errors.New("retention expr arithmetic error")
+
+const safeDivFuncName = "__safe_div"
+
+type checkedDivPatcher struct{}
+
+func (checkedDivPatcher) Visit(node *ast.Node) {
+	bin, ok := (*node).(*ast.BinaryNode)
+	if !ok || bin.Operator != "/" {
+		return
+	}
+	ast.Patch(node, &ast.CallNode{
+		Callee:    &ast.IdentifierNode{Value: safeDivFuncName},
+		Arguments: []ast.Node{bin.Left, bin.Right},
+	})
+}
+
+func toFiniteFloat64(v any) (float64, bool) {
+	var f float64
+	switch x := v.(type) {
+	case float64:
+		f = x
+	case float32:
+		f = float64(x)
+	case int:
+		f = float64(x)
+	case int64:
+		f = float64(x)
+	case int32:
+		f = float64(x)
+	case uint:
+		f = float64(x)
+	case uint64:
+		f = float64(x)
+	default:
+		return 0, false
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
+func safeRetentionDiv(params ...any) (any, error) {
+	if len(params) != 2 {
+		return nil, errRetentionExprArithmetic
+	}
+	a, okA := toFiniteFloat64(params[0])
+	b, okB := toFiniteFloat64(params[1])
+	if !okA || !okB || b == 0 {
+		return nil, fmt.Errorf("division by zero or non-finite operand: %w", errRetentionExprArithmetic)
+	}
+	q := a / b
+	if math.IsNaN(q) || math.IsInf(q, 0) {
+		return nil, fmt.Errorf("non-finite division result: %w", errRetentionExprArithmetic)
+	}
+	return q, nil
+}
+
 // CompileRetentionExpr compiles and type-checks an optional expr-lang/expr rule
 // against the read-only RetentionExprEnv sandbox and requires a bool return value.
+// Division operators are rewritten via AST patcher into a checked helper so zero
+// division (e.g. duration_min / self_talk_sec when self_talk_sec == 0, or constant
+// 1 / 0) never produces +Inf/NaN and fails safe to non-matching.
 func CompileRetentionExpr(raw string) (*vm.Program, error) {
 	src := strings.TrimSpace(raw)
 	if src == "" {
@@ -204,12 +267,21 @@ func CompileRetentionExpr(raw string) (*vm.Program, error) {
 	if len(src) > maxRetentionExprBytes {
 		return nil, validationErrorf("expr exceeds maximum length of %d bytes", maxRetentionExprBytes)
 	}
-	opts := make([]expr.Option, 0, 4+len(allowedRetentionExprBuiltins))
+	opts := make([]expr.Option, 0, 6+len(allowedRetentionExprBuiltins))
 	opts = append(opts,
 		expr.Env(RetentionExprEnv{}),
 		expr.AsBool(),
 		expr.MaxNodes(maxRetentionExprNodes),
 		expr.DisableAllBuiltins(),
+		expr.Patch(checkedDivPatcher{}),
+		expr.Function(
+			safeDivFuncName,
+			safeRetentionDiv,
+			new(func(float64, float64) (float64, error)),
+			new(func(int, int) (float64, error)),
+			new(func(int, float64) (float64, error)),
+			new(func(float64, int) (float64, error)),
+		),
 	)
 	for _, name := range allowedRetentionExprBuiltins {
 		opts = append(opts, expr.EnableBuiltin(name))
@@ -490,9 +562,9 @@ type compiledRetentionRule struct {
 }
 
 type retentionEvaluation struct {
-	output                RetentionDryRunOutput
-	matchedSessionIDs     []string
-	excludedTagsBySession map[string][]string
+	output            RetentionDryRunOutput
+	matchedSessionIDs []string
+	guardsBySession   map[string]db.RetentionSessionGuard
 }
 
 func compileRulesForEvaluation(rules []db.RetentionRule, includeDisabled bool) ([]compiledRetentionRule, error) {
@@ -585,7 +657,7 @@ func (s *Service) evaluateRetentionRules(
 	}
 	matchedEntries := make([]matchedEntry, 0)
 	matchedSet := make(map[string]bool)
-	excludedTagsBySession := make(map[string][]string)
+	guardsBySession := make(map[string]db.RetentionSessionGuard)
 
 	for _, c := range snap.Candidates {
 		// Hard anti-accidental-deletion guardrails — CANNOT be bypassed by any rule or expr.
@@ -655,7 +727,18 @@ func (s *Service) evaluateRetentionRules(
 				uniquePath: uniquePath,
 			})
 			matchedSet[c.SessionID] = true
-			excludedTagsBySession[c.SessionID] = cr.rule.ExcludeTags
+			guardsBySession[c.SessionID] = db.RetentionSessionGuard{
+				ExcludedTags:     cr.rule.ExcludeTags,
+				HasSnapshot:      true,
+				Kind:             c.Kind,
+				SourceType:       c.SourceType,
+				SelfParticipated: c.SelfParticipated,
+				StartedAt:        c.StartedAt,
+				EndedAt:          c.EndedAt,
+				DurationMs:       c.DurationMs,
+				SelfTalkMs:       c.SelfTalkMs,
+				TagsJSON:         c.TagsJSON,
+			}
 			if idx, ok := ruleIdxByID[cr.rule.ID]; ok {
 				out.RuleMatches[idx].MatchedSessions++
 			}
@@ -730,9 +813,9 @@ func (s *Service) evaluateRetentionRules(
 	}
 
 	return retentionEvaluation{
-		output:                out,
-		matchedSessionIDs:     matchedIDs,
-		excludedTagsBySession: excludedTagsBySession,
+		output:            out,
+		matchedSessionIDs: matchedIDs,
+		guardsBySession:   guardsBySession,
 	}, nil
 }
 
@@ -780,7 +863,10 @@ func matchCompiledRetentionRule(
 	if cr.prog != nil {
 		res, runErr := expr.Run(cr.prog, env)
 		if runErr != nil {
-			return false, false, validationErrorf("evaluate retention expr for rule %q: %v", r.Name, runErr)
+			// Fail-safe on runtime arithmetic/evaluation errors (e.g. division or modulo by zero
+			// on a session with self_talk_sec == 0): conservatively treat as non-matching instead
+			// of producing +Inf or aborting cleanup of other valid sessions.
+			return false, false, nil
 		}
 		ok, isBool := res.(bool)
 		if !isBool {
@@ -908,7 +994,7 @@ func (s *Service) RunRetention(ctx context.Context, archiveDir, trigger string) 
 		pruneRes, err = s.store.PruneSessionIDsAudioWithUnlink(
 			ctx,
 			eval.matchedSessionIDs,
-			eval.excludedTagsBySession,
+			eval.guardsBySession,
 			now,
 			unlinkFn,
 		)

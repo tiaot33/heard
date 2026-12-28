@@ -436,6 +436,256 @@ func TestRetentionSchedulerHotReloadTimezoneAndReentrancy(t *testing.T) {
 	}
 }
 
+func TestRetentionExprDivisionByZeroFailSafeAndShortCircuit(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	archiveDir := filepath.Join(tmpDir, "archive")
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 28, 3, 0, 0, 0, time.UTC)
+	svc, err := New(store, nil, WithStorageOps(StorageOpsConfig{ArchiveDir: archiveDir}))
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+	svc.now = func() time.Time { return now }
+
+	// Type-checking still rejects non-numeric division at compile time.
+	if _, err := CompileRetentionExpr(`"a" / "b" > 0`); err == nil {
+		t.Fatal("expected compile error for string division")
+	}
+
+	writeAudio := func(relPath string) string {
+		t.Helper()
+		full := filepath.Join(archiveDir, strings.TrimPrefix(relPath, "archive/"))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(full, make([]byte, 1024), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		return full
+	}
+	seed := func(id string, durMs, selfTalkMs int64, relPath string) {
+		t.Helper()
+		ts := db.FormatTimestamp(now.AddDate(0, 0, -40))
+		statsRaw := `{"self_talk_ms":` + formatInt64(selfTalkMs) + `}`
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions (
+				id, title, kind, source_type, started_at, ended_at, duration_ms,
+				primary_asset_id, status, tags_json, stats_json, self_participated, created_at, updated_at
+			) VALUES (?, ?, 'conversation', 'offline_bean', ?, ?, ?, ?, 'done', '[]', ?, 0, ?, ?)
+		`, id, id, ts, ts, durMs, "asset-"+id, statsRaw, ts, ts); err != nil {
+			t.Fatalf("insert session %s: %v", id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO audio_assets (
+				id, session_id, role, source_type, channel_layout,
+				started_at, ended_at, duration_ms, sha256, byte_size,
+				storage_path, meta_json, created_at
+			) VALUES (?, ?, 'primary', 'offline_bean', 'mono_mixed', ?, ?, ?, ?, 1024, ?, '{}', ?)
+		`, "asset-"+id, id, ts, ts, durMs, "sha-"+id, relPath, ts); err != nil {
+			t.Fatalf("insert asset %s: %v", id, err)
+		}
+	}
+
+	pZero := writeAudio("archive/2026/11/zero-self.ogg")
+	seed("s-zero-self", 30*60*1000, 0, "archive/2026/11/zero-self.ogg") // duration_min=30, self_talk_sec=0
+	pRatio := writeAudio("archive/2026/11/high-ratio.ogg")
+	seed("s-high-ratio", 30*60*1000, 10*1000, "archive/2026/11/high-ratio.ogg") // duration_min=30, self_talk_sec=10 -> ratio=3 > 2
+
+	// 1. Direct division by zero (duration_min / self_talk_sec > 2): must NOT match s-zero-self (+Inf blocked), MUST match s-high-ratio.
+	dr, err := svc.DryRunRetention(ctx, archiveDir, RetentionDryRunRequest{
+		Rule: &RetentionRuleInput{
+			Name:          "Ratio rule",
+			Enabled:       true,
+			OlderThanDays: 30,
+			Expr:          `duration_min / self_talk_sec > 2`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("DryRun ratio rule: %v", err)
+	}
+	if dr.MatchedSessions != 1 || dr.Samples[0].SessionID != "s-high-ratio" {
+		t.Fatalf("division by zero must fail-safe to false; got matched=%d samples=%+v", dr.MatchedSessions, dr.Samples)
+	}
+
+	// 2. Negated division by zero: !(duration_min / self_talk_sec > 2) must STILL fail-safe to false on s-zero-self!
+	drNeg, err := svc.DryRunRetention(ctx, archiveDir, RetentionDryRunRequest{
+		Rule: &RetentionRuleInput{
+			Name:          "Negated ratio rule",
+			Enabled:       true,
+			OlderThanDays: 30,
+			Expr:          `!(duration_min / self_talk_sec > 2)`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("DryRun negated ratio rule: %v", err)
+	}
+	if drNeg.MatchedSessions != 0 {
+		t.Fatalf("negated division by zero must fail-safe to false; got samples=%+v", drNeg.Samples)
+	}
+
+	// 3. Constant division by zero (1 / 0 > 0 and 1.0 / 0.0 > 0) must never fold to +Inf > 0 == true,
+	//    and constant integer modulo by zero is rejected at compile time while dynamic % 0 fails safe.
+	if _, err := CompileRetentionExpr(`1 % 0 == 0`); err == nil {
+		t.Fatal("expected compile error for constant integer modulo by zero")
+	}
+	for _, constExpr := range []string{`1 / 0 > 0`, `1.0 / 0.0 > 0`, `int(duration_min) % int(self_talk_sec) == 0`} {
+		drConst, err := svc.DryRunRetention(ctx, archiveDir, RetentionDryRunRequest{
+			Rule: &RetentionRuleInput{
+				Name:          "Zero div/mod",
+				Enabled:       true,
+				OlderThanDays: 30,
+				Expr:          constExpr,
+			},
+		})
+		if err != nil {
+			t.Fatalf("DryRun expr %q: %v", constExpr, err)
+		}
+		if constExpr != `int(duration_min) % int(self_talk_sec) == 0` && drConst.MatchedSessions != 0 {
+			t.Fatalf("const expr %q must fail-safe to 0 matches, got %d", constExpr, drConst.MatchedSessions)
+		}
+		if constExpr == `int(duration_min) % int(self_talk_sec) == 0` {
+			for _, sm := range drConst.Samples {
+				if sm.SessionID == "s-zero-self" {
+					t.Fatalf("dynamic modulo by zero must fail-safe to false on s-zero-self")
+				}
+			}
+		}
+	}
+
+	// 4. Short-circuit guard works cleanly and real Run deletes ONLY s-high-ratio, preserving s-zero-self.
+	if _, err := svc.UpdateRetention(ctx, UpdateRetentionRequest{
+		Rule: &RetentionRuleInput{
+			Name:          "Short-circuit ratio",
+			Enabled:       true,
+			OlderThanDays: 30,
+			Expr:          `self_talk_sec > 0 && duration_min / self_talk_sec > 2`,
+		},
+	}); err != nil {
+		t.Fatalf("save short-circuit rule: %v", err)
+	}
+	runRes, err := svc.RunRetention(ctx, archiveDir, "manual")
+	if err != nil {
+		t.Fatalf("RunRetention short-circuit: %v", err)
+	}
+	if runRes.SessionsPruned != 1 || runRes.FilesDeleted != 1 {
+		t.Fatalf("expected 1 pruned session, got %+v", runRes)
+	}
+	if _, err := os.Stat(pZero); err != nil {
+		t.Fatalf("s-zero-self audio must be preserved: %v", err)
+	}
+	if _, err := os.Stat(pRatio); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("s-high-ratio audio must be deleted, err=%v", err)
+	}
+}
+
+func TestRetentionSkipsSessionMarkedSelfParticipatedConcurrently(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	archiveDir := filepath.Join(tmpDir, "archive")
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 28, 3, 0, 0, 0, time.UTC)
+	svc, err := New(store, nil, WithStorageOps(StorageOpsConfig{ArchiveDir: archiveDir}))
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+	svc.now = func() time.Time { return now }
+
+	relPath := "archive/2026/11/race-self.ogg"
+	fullPath := filepath.Join(archiveDir, "2026/11/race-self.ogg")
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(fullPath, make([]byte, 2048), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	oldTS := db.FormatTimestamp(now.AddDate(0, 0, -45))
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (
+			id, title, kind, source_type, started_at, ended_at, duration_ms,
+			primary_asset_id, status, tags_json, stats_json, self_participated, created_at, updated_at
+		) VALUES ('s-race', 'Race Session', 'conversation', 'offline_bean', ?, ?, 120000, 'a-race', 'done', '[]', '{}', 0, ?, ?)
+	`, oldTS, oldTS, oldTS, oldTS); err != nil {
+		t.Fatalf("insert session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (
+			id, session_id, role, source_type, channel_layout,
+			started_at, ended_at, duration_ms, sha256, byte_size,
+			storage_path, meta_json, created_at
+		) VALUES ('a-race', 's-race', 'primary', 'offline_bean', 'mono_mixed', ?, ?, 120000, 'sha-race', 2048, ?, '{}', ?)
+	`, oldTS, oldTS, relPath, oldTS); err != nil {
+		t.Fatalf("insert asset: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO session_speakers (session_id, speaker_label, talk_duration_ms, turn_count, talk_ratio, updated_at)
+		VALUES ('s-race', 'spk_0', 30000, 3, 0.5, ?)
+	`, oldTS); err != nil {
+		t.Fatalf("insert session_speaker: %v", err)
+	}
+
+	// Step 1: Evaluate rules while self_participated = 0 (matches only_self_not_participated rule).
+	compiled, err := compileRulesForEvaluation([]db.RetentionRule{{
+		ID:                      "r-unpart",
+		Name:                    "30d unpart",
+		Enabled:                 true,
+		Priority:                10,
+		OlderThanDays:           30,
+		OnlySelfNotParticipated: true,
+		ExcludeTags:             []string{db.ProtectedAudioTag},
+	}}, false)
+	if err != nil {
+		t.Fatalf("compileRulesForEvaluation: %v", err)
+	}
+	eval, err := svc.evaluateRetentionRules(ctx, compiled, archiveDir, 10)
+	if err != nil {
+		t.Fatalf("evaluateRetentionRules: %v", err)
+	}
+	if len(eval.matchedSessionIDs) != 1 || eval.matchedSessionIDs[0] != "s-race" {
+		t.Fatalf("expected s-race matched initially, got %v", eval.matchedSessionIDs)
+	}
+
+	// Step 2: Concurrently before final write tx, owner marks spk_0 as [我] (updates self_participated=1 without changing sessions.updated_at).
+	if _, err := svc.AssignSessionSpeaker(ctx, "s-race", "spk_0", AssignSpeakerInput{MarkSelf: true}); err != nil {
+		t.Fatalf("AssignSessionSpeaker(MarkSelf: true): %v", err)
+	}
+
+	// Step 3: Final write tx must detect the self_participated change and skip pruning!
+	pruneRes, err := store.PruneSessionIDsAudioWithUnlink(
+		ctx,
+		eval.matchedSessionIDs,
+		eval.guardsBySession,
+		now,
+		func(storagePath string) (bool, int64, error) {
+			return removeConfinedArchiveFileWithSize(archiveDir, storagePath)
+		},
+	)
+	if err != nil {
+		t.Fatalf("PruneSessionIDsAudioWithUnlink: %v", err)
+	}
+	if pruneRes.SessionsPruned != 0 || pruneRes.FilesDeleted != 0 {
+		t.Fatalf("expected concurrent MarkSelf session to be skipped, got %+v", pruneRes)
+	}
+	if _, err := os.Stat(fullPath); err != nil {
+		t.Fatalf("audio file must remain on disk after MarkSelf race: %v", err)
+	}
+	flags, err := store.GetSessionQualityFlags(ctx, "s-race")
+	if err != nil || flags.AudioPruned {
+		t.Fatalf("session must stay audio_pruned=false, got %+v err=%v", flags, err)
+	}
+}
+
 func formatInt64(v int64) string {
 	if v == 0 {
 		return "0"

@@ -246,6 +246,7 @@
     retentionBusy: false,
     retentionExprTimer: null,
     retentionExprSeq: 0,
+    retentionPreviewSeq: 0,
     backups: [],
     creatingBackup: false,
     pullSyncSources: [],
@@ -8239,8 +8240,17 @@
     return row;
   }
 
+  function invalidateRetentionPreviewAndConfirm() {
+    state.retentionPreviewSeq++;
+    closeRetentionRunConfirm();
+    state.retentionDryRun = null;
+    state.retentionDryRunLabel = "";
+    renderRetentionDryRunPanel();
+  }
+
   async function handleToggleRetentionRule(rule, nextEnabled) {
     if (!state.token || state.retentionBusy) return;
+    invalidateRetentionPreviewAndConfirm();
     state.retentionBusy = true;
     showAlert("");
     try {
@@ -8277,6 +8287,7 @@
   async function handleSaveRetentionSchedule(e) {
     e.preventDefault();
     if (!state.token || state.retentionBusy) return;
+    invalidateRetentionPreviewAndConfirm();
     const enabled = Boolean($("retention-enabled-toggle") && $("retention-enabled-toggle").checked);
     const cronExpr = ($("retention-cron-input") ? $("retention-cron-input").value : "").trim();
     state.retentionBusy = true;
@@ -8313,6 +8324,7 @@
   }
 
   function openRetentionRuleForm(rule) {
+    invalidateRetentionPreviewAndConfirm();
     const wrap = $("retention-rule-form-wrap");
     const title = $("retention-rule-form-title");
     const errEl = $("retention-rule-form-error");
@@ -8473,6 +8485,7 @@
     rule.name = rawName;
     if (errEl) errEl.textContent = "";
 
+    invalidateRetentionPreviewAndConfirm();
     state.retentionBusy = true;
     const saveBtn = $("retention-rule-save-btn");
     if (saveBtn) {
@@ -8509,6 +8522,7 @@
 
   async function handleDeleteRetentionRule(rule) {
     if (!state.token || state.retentionBusy || !rule || !rule.id) return;
+    invalidateRetentionPreviewAndConfirm();
     state.retentionBusy = true;
     showAlert("");
     try {
@@ -8531,6 +8545,8 @@
 
   async function runRetentionDryRun(body, label) {
     if (!state.token || state.retentionBusy) return;
+    const previewSeq = ++state.retentionPreviewSeq;
+    closeRetentionRunConfirm();
     state.retentionBusy = true;
     const btn = $("retention-dry-run-btn");
     if (btn) {
@@ -8544,10 +8560,12 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body || {}),
       });
+      if (previewSeq !== state.retentionPreviewSeq || !state.token) return;
       state.retentionDryRun = res;
       state.retentionDryRunLabel = label || "全部已启用规则模拟预览 (Dry-Run · 不删除任何磁盘文件)";
       renderRetentionDryRunPanel();
     } catch (err) {
+      if (previewSeq !== state.retentionPreviewSeq || !state.token) return;
       showAlert(`模拟预览失败：${err.message}`);
     } finally {
       state.retentionBusy = false;
@@ -8646,6 +8664,7 @@
       showAlert("当前没有任何已启用的清理规则，请先启用至少一条规则。");
       return;
     }
+    const previewSeq = ++state.retentionPreviewSeq;
     let hint = `当前共有 ${enabledCount} 条已启用规则。`;
     try {
       const preview = await apiFetch("/api/v1/ops/retention/dry-run", {
@@ -8653,13 +8672,16 @@
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
+      if (previewSeq !== state.retentionPreviewSeq || !state.token) return;
       state.retentionDryRun = preview;
       state.retentionDryRunLabel = "执行前自动预览 (Dry-Run · 尚未删盘)";
       renderRetentionDryRunPanel();
       hint = `预计清理 ${preview.matched_sessions || 0} 条会话原声（删除 ${preview.estimated_files_deleted || 0} 个音频文件，释放约 ${formatBytes(preview.estimated_bytes_freed || 0)}）。`;
     } catch {
+      if (previewSeq !== state.retentionPreviewSeq || !state.token) return;
       // Fall back to generic count hint if pre-check fails.
     }
+    if (previewSeq !== state.retentionPreviewSeq || !state.token) return;
     confirmText.textContent = `确认立即执行历史录音原声清理？${hint} 删除后原声文件无法恢复，但逐字稿、AI 摘要、声纹底库与混合检索将 100% 保留。`;
     confirmBar.classList.remove("hidden");
   }
@@ -8708,7 +8730,12 @@
 
   function bindRetentionEvents() {
     const refreshBtn = $("retention-refresh-btn");
-    if (refreshBtn) refreshBtn.addEventListener("click", () => loadRetentionRules());
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", () => {
+        invalidateRetentionPreviewAndConfirm();
+        loadRetentionRules();
+      });
+    }
     const dryRunBtn = $("retention-dry-run-btn");
     if (dryRunBtn) dryRunBtn.addEventListener("click", () => runRetentionDryRun({}, "全部已启用规则模拟预览 (Dry-Run · 不删除任何磁盘文件)"));
     const runNowBtn = $("retention-run-now-btn");

@@ -177,7 +177,9 @@ func TestPruneSessionIDsAudioWithUnlinkGuardrailsAndSharedFiles(t *testing.T) {
 	res, err := store.PruneSessionIDsAudioWithUnlink(
 		ctx,
 		[]string{"s-ok", "s-keep", "s-custom-tag", "s-draft", "s-processing", "s-shared-a", "s-shared-b"},
-		map[string][]string{"s-custom-tag": {"legal_hold"}},
+		map[string]RetentionSessionGuard{
+			"s-custom-tag": {ExcludedTags: []string{"legal_hold"}},
+		},
 		now,
 		func(storagePath string) (bool, int64, error) {
 			unlinked[storagePath]++
@@ -220,5 +222,87 @@ func TestPruneSessionIDsAudioWithUnlinkGuardrailsAndSharedFiles(t *testing.T) {
 	}
 	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM speaker_embeddings WHERE id = 'emb-1' AND verified = 1`).Scan(&embCount); err != nil || embCount != 1 {
 		t.Fatalf("speaker_embeddings count = %d (err=%v), want 1", embCount, err)
+	}
+}
+
+func TestPruneSessionIDsAudioWithUnlinkSnapshotFingerprintGuard(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "heard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 28, 3, 0, 0, 0, time.UTC)
+	oldTS := FormatTimestamp(now.AddDate(0, 0, -45))
+	freshTS := FormatTimestamp(now.Add(-6 * time.Hour))
+
+	seed := func(id, kind, ts string, selfPart int, relPath string) {
+		t.Helper()
+		_, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions (
+				id, title, kind, source_type, started_at, ended_at, duration_ms,
+				primary_asset_id, status, tags_json, stats_json, self_participated, created_at, updated_at
+			) VALUES (?, ?, ?, 'offline_bean', ?, ?, 60000, ?, 'done', '[]', '{}', ?, ?, ?)
+		`, id, id, kind, ts, ts, "asset-"+id, selfPart, ts, ts)
+		if err != nil {
+			t.Fatalf("insert session %s: %v", id, err)
+		}
+		_, err = store.Writer().ExecContext(ctx, `
+			INSERT INTO audio_assets (
+				id, session_id, role, source_type, channel_layout,
+				started_at, ended_at, duration_ms, sha256, byte_size,
+				storage_path, meta_json, created_at
+			) VALUES (?, ?, 'primary', 'offline_bean', 'mono_mixed', ?, ?, 60000, ?, 1024, ?, '{}', ?)
+		`, "asset-"+id, id, ts, ts, "sha-"+id, relPath, ts)
+		if err != nil {
+			t.Fatalf("insert asset %s: %v", id, err)
+		}
+	}
+
+	seed("s-flipped-self", SessionKindConversation, oldTS, 0, "archive/2026/11/self.ogg")
+	seed("s-flipped-kind", SessionKindConversation, oldTS, 0, "archive/2026/11/kind.ogg")
+	seed("s-young", SessionKindConversation, freshTS, 0, "archive/2026/12/young.ogg")
+	seed("s-unchanged", SessionKindConversation, oldTS, 0, "archive/2026/11/ok.ogg")
+
+	guards := map[string]RetentionSessionGuard{
+		"s-flipped-self": {
+			HasSnapshot: true, Kind: SessionKindConversation, SourceType: "offline_bean",
+			SelfParticipated: false, StartedAt: oldTS, EndedAt: oldTS, DurationMs: 60000, TagsJSON: "[]",
+		},
+		"s-flipped-kind": {
+			HasSnapshot: true, Kind: SessionKindConversation, SourceType: "offline_bean",
+			SelfParticipated: false, StartedAt: oldTS, EndedAt: oldTS, DurationMs: 60000, TagsJSON: "[]",
+		},
+		"s-unchanged": {
+			HasSnapshot: true, Kind: SessionKindConversation, SourceType: "offline_bean",
+			SelfParticipated: false, StartedAt: oldTS, EndedAt: oldTS, DurationMs: 60000, TagsJSON: "[]",
+		},
+	}
+
+	// Mutate self_participated WITHOUT touching updated_at, and mutate kind on another session.
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET self_participated = 1 WHERE id = 's-flipped-self'`); err != nil {
+		t.Fatalf("flip self_participated: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET kind = 'meeting' WHERE id = 's-flipped-kind'`); err != nil {
+		t.Fatalf("flip kind: %v", err)
+	}
+
+	var unlinked []string
+	res, err := store.PruneSessionIDsAudioWithUnlink(
+		ctx,
+		[]string{"s-flipped-self", "s-flipped-kind", "s-young", "s-unchanged"},
+		guards,
+		now,
+		func(storagePath string) (bool, int64, error) {
+			unlinked = append(unlinked, storagePath)
+			return true, 1024, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("PruneSessionIDsAudioWithUnlink: %v", err)
+	}
+	if res.SessionsPruned != 1 || len(unlinked) != 1 || unlinked[0] != "archive/2026/11/ok.ogg" {
+		t.Fatalf("expected only s-unchanged pruned, got res=%+v unlinked=%v", res, unlinked)
 	}
 }
