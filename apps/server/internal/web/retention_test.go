@@ -253,6 +253,21 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(getEl("retention-run-confirm").classList.contains("hidden"), true, "stale in-flight confirm preview must NOT re-open confirm bar");
   assert.equal(getEl("retention-dry-run-panel").classList.contains("hidden"), true, "stale in-flight preview must NOT re-open dry-run panel");
+
+  // 4. In-flight draft expr validation ("校验并预览此规则") must also be invalidated when rules mutate/refresh!
+  deferredDryRunResolve = "defer";
+  getEl("retention-rule-name").value = "Draft";
+  getEl("retention-rule-days").value = "30";
+  getEl("retention-rule-priority").value = "100";
+  getEl("retention-rule-expr").value = "age_days >= 30";
+  const pendingDraftPreview = getEl("retention-expr-validate-btn").listeners.click[0]();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(typeof deferredDryRunResolve, "function", "draft expr preview should be in-flight");
+  getEl("retention-refresh-btn").listeners.click[0]();
+  deferredDryRunResolve();
+  await pendingDraftPreview;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(getEl("retention-dry-run-panel").classList.contains("hidden"), true, "stale in-flight draft expr preview must NOT resurrect dry-run panel");
   console.log("RETENTION_WEB_VM_OK");
 })().catch((e) => { console.error(e); process.exit(1); });
 `

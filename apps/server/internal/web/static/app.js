@@ -8242,6 +8242,11 @@
 
   function invalidateRetentionPreviewAndConfirm() {
     state.retentionPreviewSeq++;
+    state.retentionExprSeq++;
+    if (state.retentionExprTimer) {
+      clearTimeout(state.retentionExprTimer);
+      state.retentionExprTimer = null;
+    }
     closeRetentionRunConfirm();
     state.retentionDryRun = null;
     state.retentionDryRunLabel = "";
@@ -8275,6 +8280,7 @@
       });
       state.retentionConfig = (data && data.config) || state.retentionConfig;
       state.retentionRules = Array.isArray(data && data.rules) ? data.rules : state.retentionRules;
+      invalidateRetentionPreviewAndConfirm();
       showAlert(`规则「${rule.name}」已${nextEnabled ? "启用" : "停用"}。`, "success");
     } catch (err) {
       showAlert(`更新保留规则失败：${err.message}`);
@@ -8502,6 +8508,7 @@
       state.retentionConfig = (data && data.config) || state.retentionConfig;
       state.retentionRules = Array.isArray(data && data.rules) ? data.rules : state.retentionRules;
       closeRetentionRuleForm();
+      invalidateRetentionPreviewAndConfirm();
       showAlert(`规则「${rule.name}」已保存。`, "success");
     } catch (err) {
       if (errEl) errEl.textContent = err.message;
@@ -8534,6 +8541,7 @@
       if (state.retentionEditingRuleId === rule.id) {
         closeRetentionRuleForm();
       }
+      invalidateRetentionPreviewAndConfirm();
       showAlert(`已删除规则「${rule.name}」。`, "success");
     } catch (err) {
       showAlert(`删除规则失败：${err.message}`);
@@ -8658,7 +8666,7 @@
   async function openRetentionRunConfirm() {
     const confirmBar = $("retention-run-confirm");
     const confirmText = $("retention-run-confirm-text");
-    if (!confirmBar || !confirmText || !state.token) return;
+    if (!confirmBar || !confirmText || !state.token || state.retentionBusy) return;
     const enabledCount = (state.retentionRules || []).filter((r) => r.enabled).length;
     if (enabledCount === 0) {
       showAlert("当前没有任何已启用的清理规则，请先启用至少一条规则。");

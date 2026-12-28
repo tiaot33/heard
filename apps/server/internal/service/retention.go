@@ -256,9 +256,11 @@ func safeRetentionDiv(params ...any) (any, error) {
 
 // CompileRetentionExpr compiles and type-checks an optional expr-lang/expr rule
 // against the read-only RetentionExprEnv sandbox and requires a bool return value.
-// Division operators are rewritten via AST patcher into a checked helper so zero
-// division (e.g. duration_min / self_talk_sec when self_talk_sec == 0, or constant
-// 1 / 0) never produces +Inf/NaN and fails safe to non-matching.
+// It runs a strict pre-check pass first (without checkedDivPatcher or __safe_div
+// and with Optimize(false)) so typos, unknown variables, disallowed builtins, and
+// direct __safe_div calls inside division operands are always rejected at compile
+// time; then it compiles the executable program with checkedDivPatcher so zero
+// division (including constant 1 / 0) fails safe to non-matching instead of +Inf.
 func CompileRetentionExpr(raw string) (*vm.Program, error) {
 	src := strings.TrimSpace(raw)
 	if src == "" {
@@ -267,12 +269,23 @@ func CompileRetentionExpr(raw string) (*vm.Program, error) {
 	if len(src) > maxRetentionExprBytes {
 		return nil, validationErrorf("expr exceeds maximum length of %d bytes", maxRetentionExprBytes)
 	}
-	opts := make([]expr.Option, 0, 6+len(allowedRetentionExprBuiltins))
-	opts = append(opts,
+	baseOpts := make([]expr.Option, 0, 5+len(allowedRetentionExprBuiltins))
+	baseOpts = append(baseOpts,
 		expr.Env(RetentionExprEnv{}),
 		expr.AsBool(),
 		expr.MaxNodes(maxRetentionExprNodes),
 		expr.DisableAllBuiltins(),
+	)
+	for _, name := range allowedRetentionExprBuiltins {
+		baseOpts = append(baseOpts, expr.EnableBuiltin(name))
+	}
+
+	checkOpts := append(slices.Clone(baseOpts), expr.Optimize(false))
+	if _, err := expr.Compile(src, checkOpts...); err != nil {
+		return nil, validationErrorf("invalid retention expr: %v", err)
+	}
+
+	execOpts := append(slices.Clone(baseOpts),
 		expr.Patch(checkedDivPatcher{}),
 		expr.Function(
 			safeDivFuncName,
@@ -283,10 +296,7 @@ func CompileRetentionExpr(raw string) (*vm.Program, error) {
 			new(func(float64, int) (float64, error)),
 		),
 	)
-	for _, name := range allowedRetentionExprBuiltins {
-		opts = append(opts, expr.EnableBuiltin(name))
-	}
-	prog, err := expr.Compile(src, opts...)
+	prog, err := expr.Compile(src, execOpts...)
 	if err != nil {
 		return nil, validationErrorf("invalid retention expr: %v", err)
 	}

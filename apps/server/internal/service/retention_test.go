@@ -453,9 +453,19 @@ func TestRetentionExprDivisionByZeroFailSafeAndShortCircuit(t *testing.T) {
 	}
 	svc.now = func() time.Time { return now }
 
-	// Type-checking still rejects non-numeric division at compile time.
-	if _, err := CompileRetentionExpr(`"a" / "b" > 0`); err == nil {
-		t.Fatal("expected compile error for string division")
+	// Type-checking still rejects non-numeric division, unknown variables, disallowed builtins,
+	// and direct __safe_div calls inside division operands at compile time.
+	for _, badDivExpr := range []string{
+		`"a" / "b" > 0`,
+		`duration_min / self_talk_secs > 2`,
+		`unknown_var / 2 > 0`,
+		`fromJSON("{}") / 1 > 0`,
+		`__safe_div(1, 2) > 0`,
+		`__safe_div(fromJSON("{}"), 1) > 0`,
+	} {
+		if _, err := CompileRetentionExpr(badDivExpr); err == nil {
+			t.Fatalf("expected compile error for %q, got nil", badDivExpr)
+		}
 	}
 
 	writeAudio := func(relPath string) string {
