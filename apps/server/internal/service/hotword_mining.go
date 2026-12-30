@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
 )
 
@@ -190,7 +191,28 @@ func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, s
 			for i, ch := range chunksToEmbed {
 				texts[i] = ch.text
 			}
-			if embRes, embErr := embedder.Embed(embCtx, texts); embErr == nil && len(embRes.Vectors) == len(chunksToEmbed) {
+			embStart := time.Now()
+			embRes, embErr := embedder.Embed(embCtx, texts)
+			provName, modelName := resolveProviderIdentity(embedder)
+			status, errCode := provider.ClassifyUsageError(embErr)
+			latencyMs := embRes.Usage.LatencyMs
+			if latencyMs <= 0 {
+				latencyMs = time.Since(embStart).Milliseconds()
+			}
+			s.RecordUsageEvent(ctx, db.UsageEvent{
+				SessionID:       sessionID,
+				Stage:           db.UsageStageEmbedding,
+				Provider:        cmp.Or(embRes.Usage.Provider, provName, "openai_compat"),
+				Model:           cmp.Or(embRes.Usage.Model, embRes.Model, modelName),
+				InputTokens:     embRes.Usage.InputTokens,
+				OutputTokens:    embRes.Usage.OutputTokens,
+				ReasoningTokens: embRes.Usage.ReasoningTokens,
+				CachedTokens:    embRes.Usage.CachedTokens,
+				LatencyMs:       latencyMs,
+				Status:          status,
+				ErrorCode:       errCode,
+			})
+			if embErr == nil && len(embRes.Vectors) == len(chunksToEmbed) {
 				_ = s.store.WriteTx(ctx, func(tx *sql.Tx) error {
 					for i, ch := range chunksToEmbed {
 						vec := embRes.Vectors[i]

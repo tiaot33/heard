@@ -2,7 +2,10 @@ package service
 
 import (
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -328,5 +331,228 @@ func TestUpdateUsageBudgetWakesDeferredJobsWhenOneLimitRelaxed(t *testing.T) {
 	}
 	if job.LeaseUntil != "" {
 		t.Fatalf("expected deferred job lease_until cleared, got %q", job.LeaseUntil)
+	}
+}
+
+func TestUsageCloudLocalSeparationUnpricedAndRecalculate(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	// Mock models.dev/api.json with ETag support + a reseller provider that sorts
+	// earlier alphabetically to verify first-party "openai" takes precedence.
+	var fetchHits atomic.Int32
+	const mockETag = `"models-dev-v1"`
+	const mockCatalogJSON = `{
+		"aaa-reseller": {
+			"models": {
+				"openai/gpt-6.1-terra": {"cost": {"input": 99.0, "output": 99.0}}
+			}
+		},
+		"openai": {
+			"models": {
+				"gpt-6.1-terra": {"cost": {"input": 1.0, "cache_read": 0.05, "output": 5.0}},
+				"text-embedding-3-small": {"cost": {"input": 0.02}}
+			}
+		},
+		"google": {
+			"models": {
+				"gemini-3-flash-preview": {"cost": {"input": 0.5, "cache_read": 0.05, "input_audio": 1.0, "output": 3.0}}
+			}
+		}
+	}`
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetchHits.Add(1)
+		if r.Header.Get("If-None-Match") == mockETag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", mockETag)
+		_, _ = w.Write([]byte(mockCatalogJSON))
+	}))
+	defer ts.Close()
+
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	svc, err := New(store, nil, WithModelsDevPricing(ts.URL, ts.Client()))
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+	svc.now = func() time.Time { return now }
+
+	// Seed a legacy $0 gpt-6.1-terra event (not hardcoded in DefaultUsagePricingSettings),
+	// a genuinely unpriced custom cloud model, and a slow local_infer call.
+	if _, err := store.InsertUsageEvent(ctx, db.UsageEvent{
+		CreatedAt:        db.FormatTimestamp(now),
+		Stage:            db.UsageStageTextCorrect,
+		Provider:         "openai_compat",
+		Model:            "gpt-6.1-terra",
+		InputTokens:      100_000,
+		OutputTokens:     4_000,
+		ReasoningTokens:  2_000,
+		LatencyMs:        4_200,
+		Status:           db.UsageStatusOK,
+		EstimatedCostUSD: 0,
+	}); err != nil {
+		t.Fatalf("insert legacy gpt-6.1-terra event: %v", err)
+	}
+	svc.RecordUsageEvent(ctx, db.UsageEvent{
+		Stage:        db.UsageStageSummarize,
+		Provider:     "openai_compat",
+		Model:        "my-private-gateway-llm",
+		InputTokens:  50_000,
+		OutputTokens: 2_000,
+		LatencyMs:    3_000,
+		Status:       db.UsageStatusOK,
+	})
+	svc.RecordUsageEvent(ctx, db.UsageEvent{
+		Stage:           db.UsageStageASR,
+		Provider:        "local_infer",
+		Model:           "heard-local-infer",
+		AudioDurationMs: 600_000,
+		LatencyMs:       120_000,
+		Status:          db.UsageStatusOK,
+	})
+
+	// Before models.dev sync: cloud/local separation works and gpt-6.1-terra is NOT hardcoded.
+	repBefore, err := svc.GetOpsUsage(ctx, "7d")
+	if err != nil {
+		t.Fatalf("GetOpsUsage before sync: %v", err)
+	}
+	if repBefore.CloudKPI.Calls != 2 || repBefore.LocalKPI.Calls != 1 {
+		t.Fatalf("expected cloud=2 local=1, got cloud=%+v local=%+v", repBefore.CloudKPI, repBefore.LocalKPI)
+	}
+	if repBefore.CloudKPI.AvgLatencyMs != 3600 {
+		t.Fatalf("expected pure cloud avg latency 3600ms (unpolluted by 120s local_infer), got %d", repBefore.CloudKPI.AvgLatencyMs)
+	}
+	if repBefore.LocalKPI.AudioDurationMs != 600_000 || repBefore.LocalKPI.AvgLatencyMs != 120_000 {
+		t.Fatalf("unexpected local KPI: %+v", repBefore.LocalKPI)
+	}
+	if len(repBefore.RecentCloudCalls) != 2 {
+		t.Fatalf("expected 2 recent cloud calls (excluding local_infer), got %d", len(repBefore.RecentCloudCalls))
+	}
+	for _, ev := range repBefore.RecentCloudCalls {
+		if ev.Provider == "local_infer" {
+			t.Fatalf("local_infer leaked into RecentCloudCalls: %+v", ev)
+		}
+	}
+	if len(repBefore.CloudSlowestCalls) != 2 {
+		t.Fatalf("expected 2 cloud slowest calls, got %d", len(repBefore.CloudSlowestCalls))
+	}
+	if len(repBefore.ByModel) != 3 || repBefore.ByModel[2].Provider != "local_infer" {
+		t.Fatalf("expected local_infer sorted after cloud models, got %+v", repBefore.ByModel)
+	}
+	if len(repBefore.UnpricedModels) != 2 {
+		t.Fatalf("expected both gpt-6.1-terra and my-private-gateway-llm unpriced before models.dev sync, got %+v", repBefore.UnpricedModels)
+	}
+	if repBefore.Pricing.Catalog.Synced {
+		t.Fatalf("expected catalog not synced yet")
+	}
+
+	// Sync live pricing from models.dev with recalculate_unpriced=true:
+	// canonical "openai" wins ($1/1M in + $5/1M out => $0.10 + $0.03 = $0.13), NOT aaa-reseller ($99).
+	syncRes, err := svc.SyncModelsDevPricing(ctx, true)
+	if err != nil {
+		t.Fatalf("SyncModelsDevPricing: %v", err)
+	}
+	if !syncRes.Catalog.Synced || syncRes.Catalog.ModelCount != 3 || syncRes.NotModified {
+		t.Fatalf("unexpected first sync result: %+v", syncRes)
+	}
+	if syncRes.RecalculatedCount != 1 || math.Abs(syncRes.RecalculatedTotalUSD-0.13) > 1e-6 {
+		t.Fatalf("expected gpt-6.1-terra backfilled to $0.13 via models.dev, got %+v", syncRes)
+	}
+
+	// Verify second sync hits ETag 304 Not Modified.
+	syncRes2, err := svc.SyncModelsDevPricing(ctx, false)
+	if err != nil {
+		t.Fatalf("SyncModelsDevPricing (304): %v", err)
+	}
+	if !syncRes2.NotModified || syncRes2.Catalog.ModelCount != 3 || fetchHits.Load() != 2 {
+		t.Fatalf("expected ETag 304 on second sync, got res=%+v hits=%d", syncRes2, fetchHits.Load())
+	}
+
+	// Verify alias/prefix matching in models.dev catalog (preview alias + dated snapshot).
+	cache := svc.loadModelsDevCache(ctx)
+	if cache == nil {
+		t.Fatalf("expected non-nil models.dev cache")
+	}
+	if r, prov, ok := MatchModelsDevEntry(cache.Models, "google/gemini-3-flash"); !ok || prov != "google" || r.InputPer1MUSD != 0.5 || r.AudioInputPer1MUSD != 1.0 {
+		t.Fatalf("expected preview alias match for google/gemini-3-flash, got rule=%+v prov=%q ok=%v", r, prov, ok)
+	}
+	if r, prov, ok := MatchModelsDevEntry(cache.Models, "gpt-6.1-terra-2026-08-01"); !ok || prov != "openai" || r.OutputPer1MUSD != 5.0 {
+		t.Fatalf("expected prefix match for dated gpt-6.1-terra, got rule=%+v prov=%q ok=%v", r, prov, ok)
+	}
+
+	repSynced, err := svc.GetOpsUsage(ctx, "7d")
+	if err != nil {
+		t.Fatalf("GetOpsUsage after models.dev sync: %v", err)
+	}
+	if len(repSynced.UnpricedModels) != 1 || repSynced.UnpricedModels[0].Model != "my-private-gateway-llm" {
+		t.Fatalf("expected only my-private-gateway-llm unpriced after models.dev sync, got %+v", repSynced.UnpricedModels)
+	}
+	var foundTerra bool
+	for _, m := range repSynced.ByModel {
+		if m.Model == "gpt-6.1-terra" {
+			foundTerra = true
+			if m.PricingStatus != "priced" || m.PricingSource != "models.dev" {
+				t.Fatalf("expected gpt-6.1-terra pricing_source=models.dev, got %+v", m)
+			}
+		}
+	}
+	if !foundTerra {
+		t.Fatalf("gpt-6.1-terra missing from ByModel: %+v", repSynced.ByModel)
+	}
+
+	// Custom user override takes precedence over models.dev, while preserving already-billed historical snapshot ($0.13)
+	// and backfilling only previously $0 my-private-gateway-llm ($0.14).
+	updatedView, err := svc.UpdateUsagePricing(ctx, UpdateUsagePricingRequest{
+		USDToCNY:            7.20,
+		DisplayCurrency:     "USD",
+		RecalculateUnpriced: true,
+		Models: []db.ModelPricingRule{
+			{Provider: "openai_compat", Model: "gpt-6.1-terra", InputPer1MUSD: 9.0, OutputPer1MUSD: 25.0},
+			{Provider: "openai_compat", Model: "my-private-gateway-llm", InputPer1MUSD: 2.0, OutputPer1MUSD: 20.0},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateUsagePricing(recalculate_unpriced): %v", err)
+	}
+	if updatedView.RecalculatedCount != 1 {
+		t.Fatalf("expected RecalculatedCount=1 (only previously $0 custom model), got %d", updatedView.RecalculatedCount)
+	}
+	repAfter, err := svc.GetOpsUsage(ctx, "7d")
+	if err != nil {
+		t.Fatalf("GetOpsUsage after custom override: %v", err)
+	}
+	// $0.13 (preserved gpt-6.1-terra) + $0.10 (50k*$2) + $0.04 (2k*$20) = $0.27
+	if math.Abs(repAfter.CloudKPI.RangeCostUSD-0.27) > 1e-6 {
+		t.Fatalf("expected RangeCostUSD=$0.27 (immutability preserved for already-billed row), got %.6f", repAfter.CloudKPI.RangeCostUSD)
+	}
+	if len(repAfter.UnpricedModels) != 0 || repAfter.RecalculableZeroCost.Count != 0 {
+		t.Fatalf("expected zero unpriced/recalculable after backfill, got unpriced=%+v recalc=%+v", repAfter.UnpricedModels, repAfter.RecalculableZeroCost)
+	}
+	for _, m := range repAfter.ByModel {
+		if m.Model == "gpt-6.1-terra" && m.PricingSource != "custom" {
+			t.Fatalf("expected custom override to take priority over models.dev, got %+v", m)
+		}
+	}
+
+	// New call to gpt-6.1-terra now uses custom override ($9/1M in -> $0.90 for 100k in), not models.dev ($1/1M).
+	svc.RecordUsageEvent(ctx, db.UsageEvent{
+		Stage:       db.UsageStageSummarize,
+		Provider:    "openai_compat",
+		Model:       "gpt-6.1-terra",
+		InputTokens: 100_000,
+		Status:      db.UsageStatusOK,
+	})
+	repCustomCall, err := svc.GetOpsUsage(ctx, "7d")
+	if err != nil {
+		t.Fatalf("GetOpsUsage after custom call: %v", err)
+	}
+	if math.Abs(repCustomCall.CloudKPI.RangeCostUSD-1.17) > 1e-6 {
+		t.Fatalf("expected new call billed at custom rate (+$0.90 => $1.17), got %.6f", repCustomCall.CloudKPI.RangeCostUSD)
 	}
 }

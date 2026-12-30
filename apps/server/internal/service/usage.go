@@ -13,19 +13,21 @@ import (
 )
 
 const (
-	DefaultUSDToCNY        = 7.20
-	DefaultDisplayCurrency = "CNY"
-	maxUsageIssueRows      = 15
-	maxPricingModelRules   = 100
+	DefaultUSDToCNY          = 7.20
+	DefaultDisplayCurrency   = "CNY"
+	maxUsageIssueRows        = 15
+	maxRecentCloudUsageRows  = 25
+	maxPricingModelRules     = 100
 )
 
 func round6(v float64) float64 {
 	return math.Round(v*1e6) / 1e6
 }
 
-// DefaultUsagePricingSettings returns built-in model unit pricing defaults
-// (e.g. Seed-ASR 2.0 at ¥0.80/h == $0.111111/h at 7.20 CNY/USD, plus common
-// multimodal/LLM/embedding models and zero-cost local_infer).
+// DefaultUsagePricingSettings returns built-in non-LLM defaults (per-hour ASR
+// providers not covered by models.dev plus zero-cost local_infer). Cloud LLM and
+// embedding model prices are resolved dynamically from the synced models.dev
+// catalog unless explicitly overridden in Models here.
 func DefaultUsagePricingSettings() db.UsagePricingSettings {
 	return db.UsagePricingSettings{
 		USDToCNY:        DefaultUSDToCNY,
@@ -64,64 +66,63 @@ func DefaultUsagePricingSettings() db.UsagePricingSettings {
 				OutputPer1MUSD:     10.00,
 				AudioPerHourUSD:    0.36,
 			},
-			{
-				Provider:            "openai_compat",
-				Model:               "gemini-2.5-flash",
-				DisplayName:         "Gemini 2.5 Flash",
-				InputPer1MUSD:       0.30,
-				CachedInputPer1MUSD: 0.075,
-				AudioInputPer1MUSD:  1.00,
-				OutputPer1MUSD:      2.50,
-			},
-			{
-				Provider:            "openai_compat",
-				Model:               "gemini-2.5-pro",
-				DisplayName:         "Gemini 2.5 Pro",
-				InputPer1MUSD:       1.25,
-				CachedInputPer1MUSD: 0.3125,
-				AudioInputPer1MUSD:  1.25,
-				OutputPer1MUSD:      10.00,
-			},
-			{
-				Provider:            "openai_compat",
-				Model:               "gpt-4o-mini",
-				DisplayName:         "GPT-4o mini",
-				InputPer1MUSD:       0.15,
-				CachedInputPer1MUSD: 0.075,
-				AudioInputPer1MUSD:  10.00,
-				OutputPer1MUSD:      0.60,
-			},
-			{
-				Provider:            "openai_compat",
-				Model:               "gpt-4o",
-				DisplayName:         "GPT-4o",
-				InputPer1MUSD:       2.50,
-				CachedInputPer1MUSD: 1.25,
-				AudioInputPer1MUSD:  40.00,
-				OutputPer1MUSD:      10.00,
-			},
-			{
-				Provider:            "openai_compat",
-				Model:               "deepseek-chat",
-				DisplayName:         "DeepSeek Chat",
-				InputPer1MUSD:       0.27,
-				CachedInputPer1MUSD: 0.07,
-				OutputPer1MUSD:      1.10,
-			},
-			{
-				Provider:      "openai_compat",
-				Model:         "text-embedding-3-small",
-				DisplayName:   "text-embedding-3-small",
-				InputPer1MUSD: 0.02,
-			},
-			{
-				Provider:      "openai_compat",
-				Model:         "text-embedding-3-large",
-				DisplayName:   "text-embedding-3-large",
-				InputPer1MUSD: 0.13,
-			},
 		},
 	}
+}
+
+// offlineFallbackPricingRules provides a tiny deterministic fallback ONLY when
+// the live models.dev catalog has never been synced yet (e.g. air-gapped VPS or
+// offline unit tests). Once models.dev has synced at least once, live catalog
+// pricing replaces this fallback completely.
+var offlineFallbackPricingRules = []db.ModelPricingRule{
+	{
+		Provider:            "openai_compat",
+		Model:               "gemini-2.5-flash",
+		DisplayName:         "Gemini 2.5 Flash",
+		InputPer1MUSD:       0.30,
+		CachedInputPer1MUSD: 0.075,
+		AudioInputPer1MUSD:  1.00,
+		OutputPer1MUSD:      2.50,
+	},
+	{
+		Provider:            "openai_compat",
+		Model:               "gemini-2.5-pro",
+		DisplayName:         "Gemini 2.5 Pro",
+		InputPer1MUSD:       1.25,
+		CachedInputPer1MUSD: 0.3125,
+		AudioInputPer1MUSD:  1.25,
+		OutputPer1MUSD:      10.00,
+	},
+	{
+		Provider:            "openai_compat",
+		Model:               "gpt-4o-mini",
+		DisplayName:         "GPT-4o mini",
+		InputPer1MUSD:       0.15,
+		CachedInputPer1MUSD: 0.075,
+		AudioInputPer1MUSD:  10.00,
+		OutputPer1MUSD:      0.60,
+	},
+	{
+		Provider:            "openai_compat",
+		Model:               "gpt-4o",
+		DisplayName:         "GPT-4o",
+		InputPer1MUSD:       2.50,
+		CachedInputPer1MUSD: 1.25,
+		AudioInputPer1MUSD:  40.00,
+		OutputPer1MUSD:      10.00,
+	},
+	{
+		Provider:      "openai_compat",
+		Model:         "text-embedding-3-small",
+		DisplayName:   "text-embedding-3-small",
+		InputPer1MUSD: 0.02,
+	},
+	{
+		Provider:      "openai_compat",
+		Model:         "text-embedding-3-large",
+		DisplayName:   "text-embedding-3-large",
+		InputPer1MUSD: 0.13,
+	},
 }
 
 func normalizeModelTail(model string) string {
@@ -202,24 +203,59 @@ func MatchPricingRule(rules []db.ModelPricingRule, providerName, modelName strin
 	return db.ModelPricingRule{}, false
 }
 
+func resolvePricingRuleWithCatalog(
+	customRules []db.ModelPricingRule,
+	catalog map[string]db.ModelsDevPriceEntry,
+	providerName, modelName string,
+) (rule db.ModelPricingRule, source string, ok bool) {
+	if strings.EqualFold(strings.TrimSpace(providerName), "local_infer") {
+		return db.ModelPricingRule{Provider: "local_infer", Model: "*", Free: true}, "local", true
+	}
+	if r, matched := MatchPricingRule(customRules, providerName, modelName); matched {
+		if r.Free {
+			return r, "custom", true
+		}
+		return r, "custom", true
+	}
+	if len(catalog) > 0 {
+		if r, _, matched := MatchModelsDevEntry(catalog, modelName); matched {
+			return r, "models.dev", true
+		}
+		return db.ModelPricingRule{}, "", false
+	}
+	if r, matched := MatchPricingRule(offlineFallbackPricingRules, providerName, modelName); matched {
+		return r, "fallback", true
+	}
+	return db.ModelPricingRule{}, "", false
+}
+
 // EstimateUsageEventCostUSD calculates the point-in-time USD cost snapshot for a
-// usage event using the provided pricing settings. Local inference always
-// estimates to $0. Non-ok events still account for any real upstream tokens
-// already consumed (e.g. partial multi-batch embeddings or HTTP 200 responses
-// rejected by JSON schema validation), while duration-billed audio is only
-// charged on status="ok" so rejected 429/5xx ASR attempts remain $0.
+// usage event using the provided pricing settings (plus offline fallback rules).
 func EstimateUsageEventCostUSD(settings db.UsagePricingSettings, ev db.UsageEvent) float64 {
+	return EstimateUsageEventCostUSDWithCatalog(settings, nil, ev)
+}
+
+// EstimateUsageEventCostUSDWithCatalog calculates the USD cost snapshot for a
+// usage event, checking custom/ASR rules first and then the synced models.dev
+// catalog. Local inference always estimates to $0. Non-ok events still account
+// for any real upstream tokens already consumed, while duration-billed audio is
+// only charged on status="ok" so rejected 429/5xx ASR attempts remain $0.
+func EstimateUsageEventCostUSDWithCatalog(
+	settings db.UsagePricingSettings,
+	catalog map[string]db.ModelsDevPriceEntry,
+	ev db.UsageEvent,
+) float64 {
 	if strings.EqualFold(strings.TrimSpace(ev.Provider), "local_infer") {
 		return 0
 	}
-	rule, ok := MatchPricingRule(settings.Models, ev.Provider, ev.Model)
+	rule, _, ok := resolvePricingRuleWithCatalog(settings.Models, catalog, ev.Provider, ev.Model)
 	if !ok || rule.Free {
 		return 0
 	}
 
 	isOK := db.NormalizeUsageStatus(ev.Status) == db.UsageStatusOK
 	hasTokenUsage := ev.InputTokens > 0 || ev.AudioInputTokens > 0 || ev.OutputTokens > 0 || ev.ReasoningTokens > 0
-	hasTokenPricing := rule.InputPer1MUSD > 0 || rule.AudioInputPer1MUSD > 0 || rule.OutputPer1MUSD > 0 || rule.CachedInputPer1MUSD > 0
+	hasTokenPricing := rule.InputPer1MUSD > 0 || rule.AudioInputPer1MUSD > 0 || rule.OutputPer1MUSD > 0 || rule.ReasoningPer1MUSD > 0 || rule.CachedInputPer1MUSD > 0
 
 	var cost float64
 	if hasTokenUsage && hasTokenPricing {
@@ -244,11 +280,15 @@ func computeTokenCostUSD(rule db.ModelPricingRule, ev db.UsageEvent) float64 {
 	if audioRate <= 0 {
 		audioRate = rule.InputPer1MUSD
 	}
-	outputTotal := max(int64(0), ev.OutputTokens) + max(int64(0), ev.ReasoningTokens)
+	reasoningRate := rule.ReasoningPer1MUSD
+	if reasoningRate <= 0 {
+		reasoningRate = rule.OutputPer1MUSD
+	}
 	return (float64(uncached)/1e6)*rule.InputPer1MUSD +
 		(float64(cached)/1e6)*cachedRate +
 		(float64(max(int64(0), ev.AudioInputTokens))/1e6)*audioRate +
-		(float64(outputTotal)/1e6)*rule.OutputPer1MUSD
+		(float64(max(int64(0), ev.OutputTokens))/1e6)*rule.OutputPer1MUSD +
+		(float64(max(int64(0), ev.ReasoningTokens))/1e6)*reasoningRate
 }
 
 func (s *Service) effectiveUsagePricing(ctx context.Context) (db.UsagePricingSettings, string, error) {
@@ -318,7 +358,11 @@ func (s *Service) RecordUsageEvent(ctx context.Context, ev db.UsageEvent) {
 		if err != nil {
 			pricing = DefaultUsagePricingSettings()
 		}
-		ev.EstimatedCostUSD = EstimateUsageEventCostUSD(pricing, ev)
+		var catalog map[string]db.ModelsDevPriceEntry
+		if c := s.loadModelsDevCache(writeCtx); c != nil {
+			catalog = c.Models
+		}
+		ev.EstimatedCostUSD = EstimateUsageEventCostUSDWithCatalog(pricing, catalog, ev)
 	}
 	if _, err := s.store.InsertUsageEvent(writeCtx, ev); err != nil {
 		slog.Warn("record usage event failed (non-blocking)",
@@ -399,16 +443,58 @@ func (s *Service) CheckPaidCloudBudget(ctx context.Context, stage, providerName 
 }
 
 type UsagePricingView struct {
-	USDToCNY        float64               `json:"usd_to_cny"`
-	DisplayCurrency string                `json:"display_currency"`
-	Models          []db.ModelPricingRule `json:"models"`
-	UpdatedAt       string                `json:"updated_at,omitempty"`
+	USDToCNY          float64                `json:"usd_to_cny"`
+	DisplayCurrency   string                 `json:"display_currency"`
+	Models            []db.ModelPricingRule  `json:"models"`
+	UpdatedAt         string                 `json:"updated_at,omitempty"`
+	RecalculatedCount int64                  `json:"recalculated_count,omitzero"`
+	Catalog           ModelsDevCatalogStatus `json:"catalog"`
 }
 
 type UpdateUsagePricingRequest struct {
-	USDToCNY        float64               `json:"usd_to_cny"`
-	DisplayCurrency string                `json:"display_currency"`
-	Models          []db.ModelPricingRule `json:"models"`
+	USDToCNY            float64               `json:"usd_to_cny"`
+	DisplayCurrency     string                `json:"display_currency"`
+	Models              []db.ModelPricingRule `json:"models"`
+	RecalculateUnpriced bool                  `json:"recalculate_unpriced,omitzero"`
+}
+
+type RecalculateUsageRequest struct {
+	Scope string `json:"scope,omitempty"` // "unpriced" (default) or "all"
+}
+
+type RecalculateUsageResult struct {
+	Scope    string  `json:"scope"`
+	Scanned  int64   `json:"scanned"`
+	Updated  int64   `json:"updated"`
+	DeltaUSD float64 `json:"delta_usd"`
+	TotalUSD float64 `json:"total_usd"`
+}
+
+func pricingStatusForModel(
+	rules []db.ModelPricingRule,
+	catalog map[string]db.ModelsDevPriceEntry,
+	providerName, modelName string,
+) (status, source string) {
+	if strings.EqualFold(strings.TrimSpace(providerName), "local_infer") {
+		return "free", "local"
+	}
+	rule, src, ok := resolvePricingRuleWithCatalog(rules, catalog, providerName, modelName)
+	if !ok {
+		return "unpriced", ""
+	}
+	if rule.Free {
+		return "free", src
+	}
+	hasRate := rule.InputPer1MUSD > 0 ||
+		rule.CachedInputPer1MUSD > 0 ||
+		rule.AudioInputPer1MUSD > 0 ||
+		rule.OutputPer1MUSD > 0 ||
+		rule.ReasoningPer1MUSD > 0 ||
+		rule.AudioPerHourUSD > 0
+	if !hasRate {
+		return "unpriced", ""
+	}
+	return "priced", src
 }
 
 func (s *Service) GetUsagePricing(ctx context.Context) (UsagePricingView, error) {
@@ -421,6 +507,7 @@ func (s *Service) GetUsagePricing(ctx context.Context) (UsagePricingView, error)
 		DisplayCurrency: pricing.DisplayCurrency,
 		Models:          pricing.Models,
 		UpdatedAt:       updatedAt,
+		Catalog:         s.ModelsDevCatalogStatus(ctx),
 	}, nil
 }
 
@@ -468,6 +555,7 @@ func (s *Service) UpdateUsagePricing(ctx context.Context, req UpdateUsagePricing
 			"cached_input_per_1m_usd": m.CachedInputPer1MUSD,
 			"audio_input_per_1m_usd":  m.AudioInputPer1MUSD,
 			"output_per_1m_usd":       m.OutputPer1MUSD,
+			"reasoning_per_1m_usd":    m.ReasoningPer1MUSD,
 			"audio_per_hour_usd":      m.AudioPerHourUSD,
 		} {
 			if err := validateNonNegFinite(fmt.Sprintf("models[%d].%s", i, label), val); err != nil {
@@ -483,6 +571,7 @@ func (s *Service) UpdateUsagePricing(ctx context.Context, req UpdateUsagePricing
 			CachedInputPer1MUSD: m.CachedInputPer1MUSD,
 			AudioInputPer1MUSD:  m.AudioInputPer1MUSD,
 			OutputPer1MUSD:      m.OutputPer1MUSD,
+			ReasoningPer1MUSD:   m.ReasoningPer1MUSD,
 			AudioPerHourUSD:     m.AudioPerHourUSD,
 			Free:                m.Free || prov == "local_infer",
 		})
@@ -497,11 +586,76 @@ func (s *Service) UpdateUsagePricing(ctx context.Context, req UpdateUsagePricing
 	if err != nil {
 		return UsagePricingView{}, err
 	}
+	var recalcCount int64
+	if req.RecalculateUnpriced {
+		if res, recalcErr := s.recalculateUsageCostsWithSettings(ctx, "unpriced", settings); recalcErr == nil {
+			recalcCount = res.Updated
+		}
+	}
 	return UsagePricingView{
-		USDToCNY:        settings.USDToCNY,
-		DisplayCurrency: settings.DisplayCurrency,
-		Models:          settings.Models,
-		UpdatedAt:       updatedAt,
+		USDToCNY:          settings.USDToCNY,
+		DisplayCurrency:   settings.DisplayCurrency,
+		Models:            settings.Models,
+		UpdatedAt:         updatedAt,
+		RecalculatedCount: recalcCount,
+		Catalog:           s.ModelsDevCatalogStatus(ctx),
+	}, nil
+}
+
+// RecalculateUsageCosts re-evaluates historical usage_events against the active
+// pricing table and synced models.dev catalog. Scope "unpriced" (default) only
+// backfills previously $0 paid cloud rows so already-billed historical snapshots
+// remain untouched; scope "all" restates every row using current rates.
+func (s *Service) RecalculateUsageCosts(ctx context.Context, scope string) (RecalculateUsageResult, error) {
+	pricing, _, err := s.effectiveUsagePricing(ctx)
+	if err != nil {
+		return RecalculateUsageResult{}, err
+	}
+	return s.recalculateUsageCostsWithSettings(ctx, scope, pricing)
+}
+
+func (s *Service) recalculateUsageCostsWithSettings(ctx context.Context, scope string, pricing db.UsagePricingSettings) (RecalculateUsageResult, error) {
+	normScope := strings.ToLower(strings.TrimSpace(scope))
+	if normScope == "" {
+		normScope = "unpriced"
+	}
+	if normScope != "unpriced" && normScope != "all" {
+		return RecalculateUsageResult{}, validationErrorf("invalid scope %q (expected unpriced or all)", scope)
+	}
+	onlyZero := normScope == "unpriced"
+	events, err := s.store.ListUsageEventsForRecalc(ctx, onlyZero)
+	if err != nil {
+		return RecalculateUsageResult{}, err
+	}
+	var catalog map[string]db.ModelsDevPriceEntry
+	if c := s.loadModelsDevCache(ctx); c != nil {
+		catalog = c.Models
+	}
+	updates := make(map[string]float64)
+	var deltaUSD, totalUSD float64
+	for _, ev := range events {
+		nextCost := EstimateUsageEventCostUSDWithCatalog(pricing, catalog, ev)
+		if onlyZero && nextCost <= 0 {
+			continue
+		}
+		if math.Abs(nextCost-ev.EstimatedCostUSD) <= 1e-9 {
+			totalUSD += ev.EstimatedCostUSD
+			continue
+		}
+		updates[ev.ID] = nextCost
+		deltaUSD += nextCost - ev.EstimatedCostUSD
+		totalUSD += nextCost
+	}
+	updated, err := s.store.UpdateUsageEventCostsBatch(ctx, updates)
+	if err != nil {
+		return RecalculateUsageResult{}, err
+	}
+	return RecalculateUsageResult{
+		Scope:    normScope,
+		Scanned:  int64(len(events)),
+		Updated:  updated,
+		DeltaUSD: deltaUSD,
+		TotalUSD: totalUSD,
 	}, nil
 }
 
@@ -686,66 +840,144 @@ type OpsUsageKPI struct {
 	AvgLatencyMs      int64   `json:"avg_latency_ms"`
 }
 
+type CloudUsageKPI struct {
+	TodayCostUSD          float64 `json:"today_cost_usd"`
+	WeekCostUSD           float64 `json:"week_cost_usd"`
+	MonthCostUSD          float64 `json:"month_cost_usd"`
+	RangeCostUSD          float64 `json:"range_cost_usd"`
+	Calls                 int64   `json:"calls"`
+	OKCalls               int64   `json:"ok_calls"`
+	ErrorCalls            int64   `json:"error_calls"`
+	SuccessRate           float64 `json:"success_rate"`
+	AvgLatencyMs          int64   `json:"avg_latency_ms"`
+	TotalTokens           int64   `json:"total_tokens"`
+	InputTokens           int64   `json:"input_tokens"`
+	AudioInputTokens      int64   `json:"audio_input_tokens"`
+	OutputTokens          int64   `json:"output_tokens"`
+	ReasoningTokens       int64   `json:"reasoning_tokens"`
+	CachedTokens          int64   `json:"cached_tokens"`
+	CloudASRDurationMs    int64   `json:"cloud_asr_duration_ms"`
+	AudioRefineDurationMs int64   `json:"audio_refine_duration_ms"`
+	UnpricedCalls         int64   `json:"unpriced_calls"`
+	UnpricedTokens        int64   `json:"unpriced_tokens"`
+}
+
+type LocalUsageKPI struct {
+	Calls           int64   `json:"calls"`
+	OKCalls         int64   `json:"ok_calls"`
+	ErrorCalls      int64   `json:"error_calls"`
+	SuccessRate     float64 `json:"success_rate"`
+	AvgLatencyMs    int64   `json:"avg_latency_ms"`
+	AudioDurationMs int64   `json:"audio_duration_ms"`
+}
+
+type UnpricedModelSummary struct {
+	Provider        string               `json:"provider"`
+	Model           string               `json:"model"`
+	Calls           int64                `json:"calls"`
+	TotalTokens     int64                `json:"total_tokens"`
+	AudioDurationMs int64                `json:"audio_duration_ms"`
+	SuggestedRule   *db.ModelPricingRule `json:"suggested_rule,omitempty"`
+}
+
+type RecalculableZeroCostInfo struct {
+	Count        int64   `json:"count"`
+	EstimatedUSD float64 `json:"estimated_usd"`
+}
+
 type UsageBreakdownItem struct {
-	Stage            string  `json:"stage,omitempty"`
-	Provider         string  `json:"provider,omitempty"`
-	Model            string  `json:"model,omitempty"`
-	Calls            int64   `json:"calls"`
-	OKCalls          int64   `json:"ok_calls"`
-	ErrorCalls       int64   `json:"error_calls"`
-	ErrorRate        float64 `json:"error_rate"`
-	AudioDurationMs  int64   `json:"audio_duration_ms"`
-	InputTokens      int64   `json:"input_tokens"`
-	AudioInputTokens int64   `json:"audio_input_tokens"`
-	OutputTokens     int64   `json:"output_tokens"`
-	ReasoningTokens  int64   `json:"reasoning_tokens"`
-	CachedTokens     int64   `json:"cached_tokens"`
-	TotalTokens      int64   `json:"total_tokens"`
-	AvgLatencyMs     int64   `json:"avg_latency_ms"`
-	EstimatedCostUSD float64 `json:"estimated_cost_usd"`
+	Stage              string  `json:"stage,omitempty"`
+	Provider           string  `json:"provider,omitempty"`
+	Model              string  `json:"model,omitempty"`
+	IsLocal            bool    `json:"is_local,omitzero"`
+	CloudCalls         int64   `json:"cloud_calls,omitzero"`
+	LocalCalls         int64   `json:"local_calls,omitzero"`
+	PricingStatus      string  `json:"pricing_status,omitempty"`
+	PricingSource      string  `json:"pricing_source,omitempty"`
+	ZeroCostCloudCalls int64   `json:"zero_cost_cloud_calls,omitzero"`
+	Calls              int64   `json:"calls"`
+	OKCalls            int64   `json:"ok_calls"`
+	ErrorCalls         int64   `json:"error_calls"`
+	ErrorRate          float64 `json:"error_rate"`
+	AudioDurationMs    int64   `json:"audio_duration_ms"`
+	InputTokens        int64   `json:"input_tokens"`
+	AudioInputTokens   int64   `json:"audio_input_tokens"`
+	OutputTokens       int64   `json:"output_tokens"`
+	ReasoningTokens    int64   `json:"reasoning_tokens"`
+	CachedTokens       int64   `json:"cached_tokens"`
+	TotalTokens        int64   `json:"total_tokens"`
+	AvgLatencyMs       int64   `json:"avg_latency_ms"`
+	EstimatedCostUSD   float64 `json:"estimated_cost_usd"`
 }
 
 type OpsUsageReport struct {
-	Range          string               `json:"range"`
-	Timezone       string               `json:"timezone"`
-	From           string               `json:"from,omitempty"`
-	To             string               `json:"to,omitempty"`
-	Currency       string               `json:"currency"`
-	USDToCNY       float64              `json:"usd_to_cny"`
-	KPI            OpsUsageKPI          `json:"kpi"`
-	ByStage        []UsageBreakdownItem `json:"by_stage"`
-	ByModel        []UsageBreakdownItem `json:"by_model"`
-	Daily          []db.UsageDailyPoint `json:"daily"`
-	RecentFailures []db.UsageEvent      `json:"recent_failures"`
-	SlowestCalls   []db.UsageEvent      `json:"slowest_calls"`
-	Budget         UsageBudgetStatus    `json:"budget"`
-	Pricing        UsagePricingView     `json:"pricing"`
+	Range                string                   `json:"range"`
+	Timezone             string                   `json:"timezone"`
+	From                 string                   `json:"from,omitempty"`
+	To                   string                   `json:"to,omitempty"`
+	Currency             string                   `json:"currency"`
+	USDToCNY             float64                  `json:"usd_to_cny"`
+	KPI                  OpsUsageKPI              `json:"kpi"`
+	CloudKPI             CloudUsageKPI            `json:"cloud_kpi"`
+	LocalKPI             LocalUsageKPI            `json:"local_kpi"`
+	ByStage              []UsageBreakdownItem     `json:"by_stage"`
+	ByModel              []UsageBreakdownItem     `json:"by_model"`
+	UnpricedModels       []UnpricedModelSummary   `json:"unpriced_models"`
+	RecalculableZeroCost RecalculableZeroCostInfo `json:"recalculable_zero_cost"`
+	Daily                []db.UsageDailyPoint     `json:"daily"`
+	RecentCloudCalls     []db.UsageEvent          `json:"recent_cloud_calls"`
+	RecentFailures       []db.UsageEvent          `json:"recent_failures"`
+	SlowestCalls         []db.UsageEvent          `json:"slowest_calls"`
+	CloudSlowestCalls    []db.UsageEvent          `json:"cloud_slowest_calls"`
+	Budget               UsageBudgetStatus        `json:"budget"`
+	Pricing              UsagePricingView         `json:"pricing"`
 }
 
-func toBreakdownItems(rows []db.UsageBreakdownRow) []UsageBreakdownItem {
+func toBreakdownItems(
+	rows []db.UsageBreakdownRow,
+	pricingRules []db.ModelPricingRule,
+	catalog map[string]db.ModelsDevPriceEntry,
+	isModelTable bool,
+) []UsageBreakdownItem {
 	out := make([]UsageBreakdownItem, len(rows))
 	for i, r := range rows {
 		var errRate float64
 		if r.Calls > 0 {
 			errRate = float64(r.ErrorCalls) / float64(r.Calls)
 		}
+		isLocal := isModelTable && strings.EqualFold(strings.TrimSpace(r.Provider), "local_infer")
+		if !isModelTable && r.LocalCalls > 0 && r.CloudCalls == 0 {
+			isLocal = true
+		}
+		var pStatus, pSource string
+		if isModelTable {
+			pStatus, pSource = pricingStatusForModel(pricingRules, catalog, r.Provider, r.Model)
+		} else if isLocal {
+			pStatus, pSource = "free", "local"
+		}
 		out[i] = UsageBreakdownItem{
-			Stage:            r.Stage,
-			Provider:         r.Provider,
-			Model:            r.Model,
-			Calls:            r.Calls,
-			OKCalls:          r.OKCalls,
-			ErrorCalls:       r.ErrorCalls,
-			ErrorRate:        errRate,
-			AudioDurationMs:  r.AudioDurationMs,
-			InputTokens:      r.InputTokens,
-			AudioInputTokens: r.AudioInputTokens,
-			OutputTokens:     r.OutputTokens,
-			ReasoningTokens:  r.ReasoningTokens,
-			CachedTokens:     r.CachedTokens,
-			TotalTokens:      r.InputTokens + r.AudioInputTokens + r.OutputTokens + r.ReasoningTokens,
-			AvgLatencyMs:     r.AvgLatencyMs,
-			EstimatedCostUSD: r.EstimatedCostUSD,
+			Stage:              r.Stage,
+			Provider:           r.Provider,
+			Model:              r.Model,
+			IsLocal:            isLocal,
+			CloudCalls:         r.CloudCalls,
+			LocalCalls:         r.LocalCalls,
+			PricingStatus:      pStatus,
+			PricingSource:      pSource,
+			ZeroCostCloudCalls: r.ZeroCostCloudCalls,
+			Calls:              r.Calls,
+			OKCalls:            r.OKCalls,
+			ErrorCalls:         r.ErrorCalls,
+			ErrorRate:          errRate,
+			AudioDurationMs:    r.AudioDurationMs,
+			InputTokens:        r.InputTokens,
+			AudioInputTokens:   r.AudioInputTokens,
+			OutputTokens:       r.OutputTokens,
+			ReasoningTokens:    r.ReasoningTokens,
+			CachedTokens:       r.CachedTokens,
+			TotalTokens:        r.InputTokens + r.AudioInputTokens + r.OutputTokens + r.ReasoningTokens,
+			AvgLatencyMs:       r.AvgLatencyMs,
+			EstimatedCostUSD:   r.EstimatedCostUSD,
 		}
 	}
 	return out
@@ -849,6 +1081,14 @@ func (s *Service) GetOpsUsage(ctx context.Context, rangeName string) (OpsUsageRe
 	if err != nil {
 		return OpsUsageReport{}, err
 	}
+	cloudSlowest, err := s.store.ListSlowestCloudUsageEvents(ctx, fromStr, toStr, maxUsageIssueRows)
+	if err != nil {
+		return OpsUsageReport{}, err
+	}
+	recentCloud, err := s.store.ListRecentCloudUsageEvents(ctx, fromStr, toStr, maxRecentCloudUsageRows)
+	if err != nil {
+		return OpsUsageReport{}, err
+	}
 
 	pricingView, err := s.GetUsagePricing(ctx)
 	if err != nil {
@@ -859,11 +1099,63 @@ func (s *Service) GetOpsUsage(ctx context.Context, rangeName string) (OpsUsageRe
 		return OpsUsageReport{}, err
 	}
 
-	var successRate float64
+	var catalog map[string]db.ModelsDevPriceEntry
+	if c := s.loadModelsDevCache(ctx); c != nil {
+		catalog = c.Models
+	}
+
+	byModelItems := toBreakdownItems(byModelRows, pricingView.Models, catalog, true)
+	byStageItems := toBreakdownItems(byStageRows, pricingView.Models, catalog, false)
+
+	unpricedModels := make([]UnpricedModelSummary, 0)
+	var unpricedCalls, unpricedTokens int64
+	for _, m := range byModelItems {
+		if !m.IsLocal && m.PricingStatus == "unpriced" {
+			item := UnpricedModelSummary{
+				Provider:        m.Provider,
+				Model:           m.Model,
+				Calls:           m.Calls,
+				TotalTokens:     m.TotalTokens,
+				AudioDurationMs: m.AudioDurationMs,
+			}
+			if sug, _, ok := MatchModelsDevEntry(catalog, m.Model); ok {
+				cp := sug
+				item.SuggestedRule = &cp
+			}
+			unpricedModels = append(unpricedModels, item)
+			unpricedCalls += m.Calls
+			unpricedTokens += m.TotalTokens
+		}
+	}
+
+	var recalcInfo RecalculableZeroCostInfo
+	if zeroEvents, zErr := s.store.ListUsageEventsForRecalc(ctx, true); zErr == nil && len(zeroEvents) > 0 {
+		pricingSettings := db.UsagePricingSettings{
+			USDToCNY:        pricingView.USDToCNY,
+			DisplayCurrency: pricingView.DisplayCurrency,
+			Models:          pricingView.Models,
+		}
+		for _, ev := range zeroEvents {
+			if est := EstimateUsageEventCostUSDWithCatalog(pricingSettings, catalog, ev); est > 0 {
+				recalcInfo.Count++
+				recalcInfo.EstimatedUSD += est
+			}
+		}
+	}
+
+	var successRate, cloudSuccessRate, localSuccessRate float64
 	if rangeAgg.Calls > 0 {
 		successRate = float64(rangeAgg.OKCalls) / float64(rangeAgg.Calls)
 	}
+	if rangeAgg.CloudCalls > 0 {
+		cloudSuccessRate = float64(rangeAgg.CloudOKCalls) / float64(rangeAgg.CloudCalls)
+	}
+	if rangeAgg.LocalCalls > 0 {
+		localSuccessRate = float64(rangeAgg.LocalOKCalls) / float64(rangeAgg.LocalCalls)
+	}
 
+	totalTokens := rangeAgg.InputTokens + rangeAgg.AudioInputTokens + rangeAgg.OutputTokens + rangeAgg.ReasoningTokens
+	cloudTotalTokens := rangeAgg.CloudInputTokens + rangeAgg.CloudAudioInputTokens + rangeAgg.CloudOutputTokens + rangeAgg.CloudReasoningTokens
 	return OpsUsageReport{
 		Range:    normRange,
 		Timezone: cmp.Or(s.defaultLocation().String(), "UTC"),
@@ -882,7 +1174,7 @@ func (s *Service) GetOpsUsage(ctx context.Context, rangeName string) (OpsUsageRe
 			SuccessRate:      successRate,
 			AudioDurationMs:  rangeAgg.AudioDurationMs,
 			CloudASRMs:       rangeAgg.CloudASRMs,
-			TotalTokens:      rangeAgg.InputTokens + rangeAgg.AudioInputTokens + rangeAgg.OutputTokens + rangeAgg.ReasoningTokens,
+			TotalTokens:      totalTokens,
 			InputTokens:      rangeAgg.InputTokens,
 			AudioInputTokens: rangeAgg.AudioInputTokens,
 			OutputTokens:     rangeAgg.OutputTokens,
@@ -890,13 +1182,46 @@ func (s *Service) GetOpsUsage(ctx context.Context, rangeName string) (OpsUsageRe
 			CachedTokens:     rangeAgg.CachedTokens,
 			AvgLatencyMs:     rangeAgg.AvgLatencyMs,
 		},
-		ByStage:        toBreakdownItems(byStageRows),
-		ByModel:        toBreakdownItems(byModelRows),
-		Daily:          dailySeries,
-		RecentFailures: failures,
-		SlowestCalls:   slowest,
-		Budget:         budgetSt,
-		Pricing:        pricingView,
+		CloudKPI: CloudUsageKPI{
+			TodayCostUSD:          todayAgg.EstimatedCostUSD,
+			WeekCostUSD:           weekAgg.EstimatedCostUSD,
+			MonthCostUSD:          monthAgg.EstimatedCostUSD,
+			RangeCostUSD:          rangeAgg.EstimatedCostUSD,
+			Calls:                 rangeAgg.CloudCalls,
+			OKCalls:               rangeAgg.CloudOKCalls,
+			ErrorCalls:            rangeAgg.CloudErrorCalls,
+			SuccessRate:           cloudSuccessRate,
+			AvgLatencyMs:          rangeAgg.CloudAvgLatencyMs,
+			TotalTokens:           cloudTotalTokens,
+			InputTokens:           rangeAgg.CloudInputTokens,
+			AudioInputTokens:      rangeAgg.CloudAudioInputTokens,
+			OutputTokens:          rangeAgg.CloudOutputTokens,
+			ReasoningTokens:       rangeAgg.CloudReasoningTokens,
+			CachedTokens:          rangeAgg.CloudCachedTokens,
+			CloudASRDurationMs:    rangeAgg.CloudASRMs,
+			AudioRefineDurationMs: rangeAgg.CloudAudioRefineMs,
+			UnpricedCalls:         unpricedCalls,
+			UnpricedTokens:        unpricedTokens,
+		},
+		LocalKPI: LocalUsageKPI{
+			Calls:           rangeAgg.LocalCalls,
+			OKCalls:         rangeAgg.LocalOKCalls,
+			ErrorCalls:      rangeAgg.LocalErrorCalls,
+			SuccessRate:     localSuccessRate,
+			AvgLatencyMs:    rangeAgg.LocalAvgLatencyMs,
+			AudioDurationMs: rangeAgg.LocalAudioDurationMs,
+		},
+		ByStage:              byStageItems,
+		ByModel:              byModelItems,
+		UnpricedModels:       unpricedModels,
+		RecalculableZeroCost: recalcInfo,
+		Daily:                dailySeries,
+		RecentCloudCalls:     recentCloud,
+		RecentFailures:       failures,
+		SlowestCalls:         slowest,
+		CloudSlowestCalls:    cloudSlowest,
+		Budget:               budgetSt,
+		Pricing:              pricingView,
 	}, nil
 }
 

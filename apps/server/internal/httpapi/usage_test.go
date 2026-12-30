@@ -28,7 +28,19 @@ func TestOpsUsageAndBudgetEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ingest.NewService: %v", err)
 	}
-	appSvc, err := service.New(store, nil)
+	modelsDevServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const etag = `"httpapi-test-v1"`
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", etag)
+		_, _ = w.Write([]byte(`{"openai":{"models":{"gpt-6.1-terra":{"cost":{"input":1.0,"cache_read":0.05,"output":5.0}}}}}`))
+	}))
+	defer modelsDevServer.Close()
+
+	appSvc, err := service.New(store, nil, service.WithModelsDevPricing(modelsDevServer.URL, modelsDevServer.Client()))
 	if err != nil {
 		t.Fatalf("service.New: %v", err)
 	}
@@ -239,5 +251,73 @@ func TestOpsUsageAndBudgetEndpoints(t *testing.T) {
 	}
 	if !relaxed.Tripped || relaxed.WokenJobs != 1 || wakes.Load() != prevWakes+1 {
 		t.Fatalf("expected partial relaxation to wake deferred job and trigger jobsWakeFn, got status=%+v wakes=%d", relaxed, wakes.Load())
+	}
+
+	// Recalculate endpoint: auth gate, invalid scope, and zero-cost backfill.
+	if rec := doReq(http.MethodPost, "/api/v1/ops/usage/recalculate", map[string]any{}, false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth on recalculate, got %d", rec.Code)
+	}
+	if rec := doReq(http.MethodPost, "/api/v1/ops/usage/recalculate", map[string]any{"scope": "bogus"}, true); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid recalculate scope, got %d", rec.Code)
+	}
+	if _, err := store.InsertUsageEvent(ctx, db.UsageEvent{
+		Stage:            db.UsageStageSummarize,
+		Provider:         "openai_compat",
+		Model:            "custom-model",
+		InputTokens:      1_000_000,
+		OutputTokens:     1_000_000,
+		Status:           db.UsageStatusOK,
+		EstimatedCostUSD: 0,
+	}); err != nil {
+		t.Fatalf("insert zero-cost custom-model event: %v", err)
+	}
+	rec = doReq(http.MethodPost, "/api/v1/ops/usage/recalculate", map[string]any{"scope": "unpriced"}, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST recalculate: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var recalcRes service.RecalculateUsageResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &recalcRes); err != nil {
+		t.Fatalf("unmarshal recalculate result: %v", err)
+	}
+	if recalcRes.Updated != 1 || recalcRes.TotalUSD < 1.99 {
+		t.Fatalf("unexpected recalculate response: %+v", recalcRes)
+	}
+
+	// models.dev pricing sync endpoint: auth gate, live sync + zero-cost backfill, and ETag 304 on repeat.
+	if rec := doReq(http.MethodPost, "/api/v1/ops/usage/pricing/sync", map[string]any{}, false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth on pricing sync, got %d", rec.Code)
+	}
+	if _, err := store.InsertUsageEvent(ctx, db.UsageEvent{
+		Stage:            db.UsageStageSummarize,
+		Provider:         "openai_compat",
+		Model:            "gpt-6.1-terra",
+		InputTokens:      100_000,
+		OutputTokens:     2_000,
+		Status:           db.UsageStatusOK,
+		EstimatedCostUSD: 0,
+	}); err != nil {
+		t.Fatalf("insert zero-cost gpt-6.1-terra event: %v", err)
+	}
+	rec = doReq(http.MethodPost, "/api/v1/ops/usage/pricing/sync", map[string]any{"recalculate_unpriced": true}, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST pricing sync: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var syncRes service.SyncUsagePricingResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &syncRes); err != nil {
+		t.Fatalf("unmarshal pricing sync result: %v", err)
+	}
+	if !syncRes.Catalog.Synced || syncRes.Catalog.ModelCount != 1 || syncRes.NotModified || syncRes.RecalculatedCount != 1 {
+		t.Fatalf("unexpected pricing sync result: %+v", syncRes)
+	}
+	rec = doReq(http.MethodPost, "/api/v1/ops/usage/pricing/sync", map[string]any{}, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST pricing sync (304): status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var syncRes2 service.SyncUsagePricingResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &syncRes2); err != nil {
+		t.Fatalf("unmarshal pricing sync 304 result: %v", err)
+	}
+	if !syncRes2.NotModified || !syncRes2.Catalog.Synced {
+		t.Fatalf("expected 304 not_modified on repeat sync, got %+v", syncRes2)
 	}
 }

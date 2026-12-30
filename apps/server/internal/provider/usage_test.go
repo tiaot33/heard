@@ -368,3 +368,23 @@ func TestOpenAICompatLLMPreservesUsageOnBusinessValidationFailure(t *testing.T) 
 		}
 	})
 }
+
+func TestExtractOpenAIUsageCacheAndTotalFallback(t *testing.T) {
+	u1 := extractOpenAIUsage(&openAIUsageRaw{
+		PromptTokens:         1000,
+		CompletionTokens:     250,
+		PromptCacheHitTokens: 600,
+	})
+	if u1.InputTokens != 1000 || u1.OutputTokens != 250 || u1.CachedTokens != 600 {
+		t.Fatalf("unexpected DeepSeek cache extraction: %+v", u1)
+	}
+
+	u2 := extractOpenAIUsage(&openAIUsageRaw{
+		TotalTokens:          900,
+		CompletionTokens:     200,
+		CacheReadInputTokens: 300,
+	})
+	if u2.InputTokens != 700 || u2.OutputTokens != 200 || u2.CachedTokens != 300 {
+		t.Fatalf("unexpected total_tokens fallback extraction: %+v", u2)
+	}
+}

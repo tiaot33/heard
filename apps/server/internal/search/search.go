@@ -90,10 +90,11 @@ type compiledFilter struct {
 }
 
 type Searcher struct {
-	store    *db.Store
-	embMu    sync.RWMutex
-	embedder provider.EmbeddingProvider
-	vectors  vectorIndex
+	store         *db.Store
+	embMu         sync.RWMutex
+	embedder      provider.EmbeddingProvider
+	usageRecorder func(ctx context.Context, ev db.UsageEvent)
+	vectors       vectorIndex
 }
 
 func NewSearcher(store *db.Store, embedder provider.EmbeddingProvider) *Searcher {
@@ -101,6 +102,26 @@ func NewSearcher(store *db.Store, embedder provider.EmbeddingProvider) *Searcher
 		store:    store,
 		embedder: embedder,
 	}
+}
+
+// SetUsageRecorder attaches a best-effort callback to record query embedding usage events.
+func (s *Searcher) SetUsageRecorder(fn func(ctx context.Context, ev db.UsageEvent)) {
+	if s == nil {
+		return
+	}
+	s.embMu.Lock()
+	s.usageRecorder = fn
+	s.embMu.Unlock()
+}
+
+func (s *Searcher) currentUsageRecorder() func(ctx context.Context, ev db.UsageEvent) {
+	if s == nil {
+		return nil
+	}
+	s.embMu.RLock()
+	fn := s.usageRecorder
+	s.embMu.RUnlock()
+	return fn
 }
 
 // SetEmbedder atomically replaces the query embedding provider used by semantic search.
@@ -182,7 +203,32 @@ func (s *Searcher) search(ctx context.Context, q Query, includeHiddenCounts bool
 			return SearchResult{}, err
 		}
 		if hasVecs {
+			embStart := time.Now()
 			embRes, embErr := embedder.Embed(ctx, []string{trimmedQuery})
+			if rec := s.currentUsageRecorder(); rec != nil {
+				provName, modelName := "", ""
+				if id, ok := embedder.(provider.ProviderIdentity); ok {
+					provName = strings.TrimSpace(id.ProviderName())
+					modelName = strings.TrimSpace(id.ModelName())
+				}
+				status, errCode := provider.ClassifyUsageError(embErr)
+				latencyMs := embRes.Usage.LatencyMs
+				if latencyMs <= 0 {
+					latencyMs = time.Since(embStart).Milliseconds()
+				}
+				rec(ctx, db.UsageEvent{
+					Stage:           db.UsageStageEmbedding,
+					Provider:        cmp.Or(embRes.Usage.Provider, provName, "openai_compat"),
+					Model:           cmp.Or(embRes.Usage.Model, embRes.Model, modelName),
+					InputTokens:     embRes.Usage.InputTokens,
+					OutputTokens:    embRes.Usage.OutputTokens,
+					ReasoningTokens: embRes.Usage.ReasoningTokens,
+					CachedTokens:    embRes.Usage.CachedTokens,
+					LatencyMs:       latencyMs,
+					Status:          status,
+					ErrorCode:       errCode,
+				})
+			}
 			if embErr != nil {
 				if ctx.Err() != nil {
 					return SearchResult{}, ctx.Err()

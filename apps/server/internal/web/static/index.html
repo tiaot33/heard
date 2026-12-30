@@ -67,6 +67,9 @@
       <button class="tab" role="tab" aria-selected="false" data-tab="settings" type="button">
         方案配置
       </button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="usage" type="button">
+        费用与用量
+      </button>
       <button class="tab" role="tab" aria-selected="false" data-tab="ops" type="button">
         任务与同步
       </button>
@@ -742,11 +745,11 @@
         </form>
       </section>
 
-      <section id="panel-ops" class="panel hidden" data-panel="ops">
-        <div id="usage-ops-section" class="ops-section">
+      <section id="panel-usage" class="panel hidden" data-panel="usage">
+        <div id="usage-ops-section" class="usage-page">
           <div class="panel-header">
             <div class="toolbar">
-              <h2>用量、Token 与费用仪表盘</h2>
+              <h2>云端费用与 Token 用量</h2>
               <span id="usage-budget-badge" class="badge badge-muted">加载中...</span>
             </div>
             <div class="toolbar">
@@ -764,82 +767,186 @@
             </div>
           </div>
 
+          <div id="usage-pricing-alert-banner" class="alert hidden" role="status"></div>
+
           <div class="kpi-grid usage-kpi-grid">
-            <div class="card kpi-card">
-              <div class="kpi-label">估算费用（今日 / 本周 / 本月）</div>
-              <div id="usage-kpi-today-cost" class="kpi-value">—</div>
-              <div id="usage-kpi-period-costs" class="kpi-sub"></div>
+            <div class="card kpi-card usage-kpi-card usage-kpi-hero">
+              <div class="usage-kpi-head">
+                <div id="usage-kpi-cost-label" class="kpi-label">云端估算费用（近 7 天）</div>
+                <span id="usage-kpi-unpriced-pill" class="badge badge-warn hidden"></span>
+              </div>
+              <div id="usage-kpi-today-cost" class="kpi-value usage-num">—</div>
+              <div id="usage-kpi-period-costs" class="kpi-sub usage-num"></div>
             </div>
-            <div class="card kpi-card">
-              <div class="kpi-label">累计处理音频时长</div>
-              <div id="usage-kpi-audio-dur" class="kpi-value">—</div>
-              <div id="usage-kpi-cloud-asr-dur" class="kpi-sub"></div>
+            <div class="card kpi-card usage-kpi-card">
+              <div class="kpi-label">云端 Token 消耗</div>
+              <div id="usage-kpi-total-tokens" class="kpi-value usage-num">—</div>
+              <div id="usage-kpi-token-split" class="kpi-sub usage-token-chips"></div>
             </div>
-            <div class="card kpi-card">
-              <div class="kpi-label">总 Token 消耗</div>
-              <div id="usage-kpi-total-tokens" class="kpi-value">—</div>
-              <div id="usage-kpi-token-split" class="kpi-sub"></div>
+            <div class="card kpi-card usage-kpi-card">
+              <div class="usage-kpi-head">
+                <div class="kpi-label">云端 API 调用</div>
+                <span id="usage-kpi-cloud-rate-pill" class="badge badge-muted hidden"></span>
+              </div>
+              <div id="usage-kpi-success-rate" class="kpi-value usage-num">—</div>
+              <div id="usage-kpi-call-stats" class="kpi-sub usage-num"></div>
             </div>
-            <div class="card kpi-card">
-              <div class="kpi-label">请求成功率</div>
-              <div id="usage-kpi-success-rate" class="kpi-value">—</div>
-              <div id="usage-kpi-call-stats" class="kpi-sub"></div>
+            <div class="card kpi-card usage-kpi-card usage-kpi-local">
+              <div class="usage-kpi-head">
+                <div class="kpi-label">本地免费推理</div>
+                <span class="badge badge-muted">local-infer · 0 费用</span>
+              </div>
+              <div id="usage-kpi-audio-dur" class="kpi-value usage-num">—</div>
+              <div id="usage-kpi-cloud-asr-dur" class="kpi-sub usage-num"></div>
             </div>
           </div>
 
-          <div id="usage-trend-card" class="card usage-trend-card">
-            <div class="card-head-row">
-              <h3>按天用量趋势</h3>
+          <div id="usage-trend-card" class="card usage-section-card">
+            <div class="usage-section-head">
+              <div class="toolbar">
+                <h3 id="usage-trend-title">每日云端费用与用量趋势</h3>
+                <div id="usage-trend-legend" class="usage-chart-legend hidden">
+                  <span class="usage-legend-item"><i class="usage-legend-swatch swatch-cloud"></i>云端</span>
+                  <span class="usage-legend-item"><i class="usage-legend-swatch swatch-local"></i>本地免费</span>
+                </div>
+              </div>
               <div class="segmented" role="group" aria-label="趋势指标">
-                <button class="seg-btn active" data-usage-chart-metric="cost" type="button">费用</button>
-                <button class="seg-btn" data-usage-chart-metric="tokens" type="button">Token</button>
-                <button class="seg-btn" data-usage-chart-metric="audio" type="button">音频时长</button>
+                <button class="seg-btn active" data-usage-chart-metric="cost" type="button">云端费用</button>
+                <button class="seg-btn" data-usage-chart-metric="tokens" type="button">云端 Token</button>
                 <button class="seg-btn" data-usage-chart-metric="calls" type="button">调用次数</button>
+                <button class="seg-btn" data-usage-chart-metric="audio" type="button">音频时长</button>
               </div>
             </div>
             <div id="usage-trend-chart" class="usage-chart-wrap"></div>
           </div>
 
-          <div class="grid-2 usage-grid">
-            <div class="card table-card">
-              <div class="card-head-row">
-                <h3>按阶段拆解</h3>
-                <span id="usage-stage-count" class="badge badge-muted">0 阶段</span>
-              </div>
-              <div id="usage-by-stage"></div>
-            </div>
-            <div class="card table-card">
-              <div class="card-head-row">
+          <div class="card usage-section-card">
+            <div class="usage-section-head">
+              <div class="toolbar">
                 <h3>按模型拆解</h3>
                 <span id="usage-model-count" class="badge badge-muted">0 模型</span>
               </div>
-              <div id="usage-by-model"></div>
+              <span class="muted usage-section-hint">云端模型优先置顶展示，区分已定价 / 未定价与本地免费推理</span>
             </div>
+            <div id="usage-by-model" class="usage-table-scroll"></div>
           </div>
 
-          <div class="grid-2 usage-grid">
-            <div class="card table-card">
-              <div class="card-head-row">
-                <h3>最近失败 / 限流 / 超时 Top</h3>
-                <span id="usage-failures-count" class="badge badge-muted">0 条</span>
+          <div class="card usage-section-card">
+            <div class="usage-section-head">
+              <div class="toolbar">
+                <h3>按处理阶段拆解</h3>
+                <span id="usage-stage-count" class="badge badge-muted">0 阶段</span>
               </div>
-              <div id="usage-recent-failures"></div>
+              <span class="muted usage-section-hint">查看转写、校对、摘要、向量、简报与原声复听各自消耗</span>
             </div>
-            <div class="card table-card">
-              <div class="card-head-row">
-                <h3>高耗时调用 Top</h3>
-                <span id="usage-slowest-count" class="badge badge-muted">0 条</span>
-              </div>
-              <div id="usage-slowest-calls"></div>
-            </div>
+            <div id="usage-by-stage" class="usage-table-scroll"></div>
           </div>
 
-          <div class="grid-2 usage-grid">
-            <form id="usage-budget-form" class="card usage-config-card" autocomplete="off">
-              <div class="card-head-row">
+          <div id="usage-ledger-card" class="card usage-section-card">
+            <div class="usage-section-head">
+              <div class="toolbar">
+                <div class="segmented" role="tablist" aria-label="调用明细视图">
+                  <button class="seg-btn active" data-usage-ledger-tab="cloud" type="button">
+                    最近云端调用 <span id="usage-cloud-recent-count" class="usage-tab-count">0</span>
+                  </button>
+                  <button class="seg-btn" data-usage-ledger-tab="failures" type="button">
+                    失败与异常 <span id="usage-failures-count" class="usage-tab-count">0</span>
+                  </button>
+                  <button class="seg-btn" data-usage-ledger-tab="slowest" type="button">
+                    高耗时调用 <span id="usage-slowest-count" class="usage-tab-count">0</span>
+                  </button>
+                </div>
+              </div>
+              <div id="usage-slowest-scope-wrap" class="segmented hidden" role="group" aria-label="耗时过滤范围">
+                <button class="seg-btn active" data-usage-slowest-scope="cloud" type="button">仅云端</button>
+                <button class="seg-btn" data-usage-slowest-scope="all" type="button">全部</button>
+                <button class="seg-btn" data-usage-slowest-scope="local" type="button">仅本地</button>
+              </div>
+            </div>
+            <div id="usage-recent-cloud" class="usage-table-scroll"></div>
+            <div id="usage-recent-failures" class="usage-table-scroll hidden"></div>
+            <div id="usage-slowest-calls" class="usage-table-scroll hidden"></div>
+          </div>
+
+          <details id="usage-pricing-details" class="card usage-drawer">
+            <summary class="usage-drawer-summary">
+              <div class="toolbar">
+                <h3>云端模型单价与汇率（models.dev 自动同步）</h3>
+                <span id="usage-pricing-summary-badge" class="badge badge-muted">加载中...</span>
+                <span id="usage-pricing-unpriced-summary" class="badge badge-warn hidden"></span>
+              </div>
+              <span class="muted usage-drawer-chevron"><span class="chevron-closed">展开配置</span><span class="chevron-open">收起配置</span></span>
+            </summary>
+            <form id="usage-pricing-form" class="usage-drawer-body" autocomplete="off">
+              <div class="usage-catalog-bar">
+                <div class="usage-catalog-meta">
+                  <span id="usage-catalog-pill" class="badge badge-muted">models.dev</span>
+                  <span id="usage-catalog-status" class="muted">正在检查云端单价库状态...</span>
+                </div>
+                <div class="toolbar">
+                  <button id="usage-pricing-sync-btn" class="btn btn-primary btn-sm" type="button">从 models.dev 同步最新单价</button>
+                </div>
+              </div>
+              <div class="usage-pricing-topbar">
+                <div class="usage-pricing-meta-fields">
+                  <label class="field">
+                    <span>汇率（1 USD = ? CNY）</span>
+                    <input id="usage-pricing-rate" class="input" type="number" min="0.01" max="1000" step="any" placeholder="7.20">
+                  </label>
+                  <label class="field">
+                    <span>默认展示币种</span>
+                    <select id="usage-pricing-currency" class="input">
+                      <option value="CNY">人民币 (CNY ¥)</option>
+                      <option value="USD">美元 (USD $)</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="toolbar">
+                  <button id="usage-pricing-add-row-btn" class="btn btn-ghost btn-sm" type="button">+ 新增自定义覆盖</button>
+                </div>
+              </div>
+              <p class="muted usage-config-note">云端 LLM / Embedding 单价默认从 <code>models.dev</code> 自动拉取并缓存在本地（24 小时 ETag 增量更新）。下方表格用于按小时计费的 ASR 单价或手动覆盖特定模型（优先级：自定义覆盖 &gt; <code>models.dev</code>）。</p>
+              <div class="usage-pricing-table-wrap">
+                <table class="data-table usage-pricing-table">
+                  <thead>
+                    <tr>
+                      <th>Provider</th>
+                      <th>模型名</th>
+                      <th>文本入 $/1M</th>
+                      <th>缓存入 $/1M</th>
+                      <th>音频入 $/1M</th>
+                      <th>输出 $/1M</th>
+                      <th>音频 $/h</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="usage-pricing-rows"></tbody>
+                </table>
+              </div>
+              <div class="usage-pricing-footer">
+                <label class="fold-toggle-label">
+                  <input id="usage-pricing-recalc-checkbox" type="checkbox">
+                  <span>保存后自动补算历史未计费 ($0) 云端记录</span>
+                </label>
+                <div class="toolbar">
+                  <span id="usage-pricing-feedback" class="muted"></span>
+                  <button id="usage-recalc-all-btn" class="btn btn-ghost btn-sm" type="button">按当前表重算全部历史</button>
+                  <button id="usage-pricing-save-btn" class="btn btn-primary btn-sm" type="submit">保存单价表</button>
+                </div>
+              </div>
+            </form>
+          </details>
+
+          <details id="usage-budget-details" class="card usage-drawer">
+            <summary class="usage-drawer-summary">
+              <div class="toolbar">
                 <h3>每日预算软上限熔断护栏</h3>
                 <span id="usage-budget-state-pill" class="badge badge-muted">—</span>
+                <span id="usage-budget-summary-text" class="muted usage-num"></span>
               </div>
+              <span class="muted usage-drawer-chevron"><span class="chevron-closed">展开配置</span><span class="chevron-open">收起配置</span></span>
+            </summary>
+            <form id="usage-budget-form" class="usage-drawer-body" autocomplete="off">
               <p class="muted usage-config-note">触发后暂停新的付费云端作业派发并安全退回队列（不扣重试次数），不影响录音采集归档与零费用的本地 <code>local-infer</code> 推理；跨自然日自动恢复。</p>
               <div id="usage-budget-progress" class="usage-budget-progress"></div>
               <div class="form-grid">
@@ -861,50 +968,11 @@
                 <span id="usage-budget-feedback" class="muted"></span>
               </div>
             </form>
-
-            <form id="usage-pricing-form" class="card usage-config-card" autocomplete="off">
-              <div class="card-head-row">
-                <h3>模型单价表与汇率（USD 基准）</h3>
-                <button id="usage-pricing-add-row-btn" class="btn btn-ghost btn-sm" type="button">+ 新增模型</button>
-              </div>
-              <p class="muted usage-config-note">每次调用按当时单价快照折算并落库 <code>estimated_cost_usd</code>，事后调整单价不会篡改历史账单。</p>
-              <div class="form-grid">
-                <label class="field">
-                  <span>汇率（1 USD = ? CNY）</span>
-                  <input id="usage-pricing-rate" class="input" type="number" min="0.01" max="1000" step="any" placeholder="7.20">
-                </label>
-                <label class="field">
-                  <span>默认展示币种</span>
-                  <select id="usage-pricing-currency" class="input">
-                    <option value="CNY">人民币 (CNY ¥)</option>
-                    <option value="USD">美元 (USD $)</option>
-                  </select>
-                </label>
-              </div>
-              <div class="usage-pricing-table-wrap">
-                <table class="data-table usage-pricing-table">
-                  <thead>
-                    <tr>
-                      <th>Provider</th>
-                      <th>模型名</th>
-                      <th>文本入 $/1M</th>
-                      <th>音频入 $/1M</th>
-                      <th>输出 $/1M</th>
-                      <th>音频 $/h</th>
-                      <th></th>
-                    </tr>
-                  </thead>
-                  <tbody id="usage-pricing-rows"></tbody>
-                </table>
-              </div>
-              <div class="toolbar usage-form-actions">
-                <button id="usage-pricing-save-btn" class="btn btn-primary btn-sm" type="submit">保存单价表</button>
-                <span id="usage-pricing-feedback" class="muted"></span>
-              </div>
-            </form>
-          </div>
+          </details>
         </div>
+      </section>
 
+      <section id="panel-ops" class="panel hidden" data-panel="ops">
         <div class="ops-section">
           <div class="panel-header">
             <h2>推理算力节点 (local-infer)</h2>

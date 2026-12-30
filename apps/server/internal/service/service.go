@@ -9,6 +9,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -103,6 +104,12 @@ type Service struct {
 	retentionRunMu   sync.Mutex
 	retentionSchedMu sync.RWMutex
 	retentionSched   *RetentionScheduler
+	modelsDevMu      sync.RWMutex
+	modelsDevCache   *db.ModelsDevPricingCache
+	modelsDevLoaded  bool
+	modelsDevLastErr string
+	modelsDevURL     string
+	modelsDevClient  *http.Client
 	defaultLoc       *time.Location
 	runtimeStatusFn  func() PipelineRuntimeStatus
 	now              func() time.Time
@@ -228,6 +235,7 @@ func New(store *db.Store, embedder provider.EmbeddingProvider, opts ...Option) (
 			opt(svc)
 		}
 	}
+	svc.searcher.SetUsageRecorder(svc.RecordUsageEvent)
 	return svc, nil
 }
 

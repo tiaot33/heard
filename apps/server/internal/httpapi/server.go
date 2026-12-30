@@ -298,6 +298,8 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("GET /api/v1/ops/usage", h.requireAuth(h.handleGetOpsUsage))
 		h.mux.HandleFunc("GET /api/v1/ops/usage/pricing", h.requireAuth(h.handleGetUsagePricing))
 		h.mux.HandleFunc("PUT /api/v1/ops/usage/pricing", h.requireAuth(h.handlePutUsagePricing))
+		h.mux.HandleFunc("POST /api/v1/ops/usage/pricing/sync", h.requireAuth(h.handleSyncUsagePricing))
+		h.mux.HandleFunc("POST /api/v1/ops/usage/recalculate", h.requireAuth(h.handleRecalculateUsageCosts))
 		h.mux.HandleFunc("GET /api/v1/ops/usage/budget", h.requireAuth(h.handleGetUsageBudget))
 		h.mux.HandleFunc("PUT /api/v1/ops/usage/budget", h.requireAuth(h.handlePutUsageBudget))
 		h.mux.HandleFunc("POST /api/v1/ops/usage/budget/resume", h.requireAuth(h.handleResumeUsageBudget))

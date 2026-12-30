@@ -135,14 +135,16 @@ func ClassifyUsageError(err error) (status, errorCode string) {
 }
 
 type openAIUsageRaw struct {
-	Type                string  `json:"type"`
-	Seconds             float64 `json:"seconds"`
-	PromptTokens        int64   `json:"prompt_tokens"`
-	InputTokens         int64   `json:"input_tokens"`
-	CompletionTokens    int64   `json:"completion_tokens"`
-	OutputTokens        int64   `json:"output_tokens"`
-	TotalTokens         int64   `json:"total_tokens"`
-	PromptTokensDetails *struct {
+	Type                 string  `json:"type"`
+	Seconds              float64 `json:"seconds"`
+	PromptTokens         int64   `json:"prompt_tokens"`
+	InputTokens          int64   `json:"input_tokens"`
+	CompletionTokens     int64   `json:"completion_tokens"`
+	OutputTokens         int64   `json:"output_tokens"`
+	TotalTokens          int64   `json:"total_tokens"`
+	PromptCacheHitTokens int64   `json:"prompt_cache_hit_tokens"`
+	CacheReadInputTokens int64   `json:"cache_read_input_tokens"`
+	PromptTokensDetails  *struct {
 		CachedTokens int64 `json:"cached_tokens"`
 		AudioTokens  int64 `json:"audio_tokens"`
 		TextTokens   int64 `json:"text_tokens"`
@@ -173,6 +175,7 @@ func extractOpenAIUsage(raw *openAIUsageRaw) UsageMetadata {
 	completion := max(int64(0), cmp.Or(raw.CompletionTokens, raw.OutputTokens))
 
 	var audioIn, cached, explicitText, reasoning int64
+	cached = max(cached, max(int64(0), raw.PromptCacheHitTokens), max(int64(0), raw.CacheReadInputTokens))
 	if d := raw.PromptTokensDetails; d != nil {
 		audioIn = max(audioIn, d.AudioTokens)
 		cached = max(cached, d.CachedTokens)
@@ -199,8 +202,8 @@ func extractOpenAIUsage(raw *openAIUsageRaw) UsageMetadata {
 	if textIn == 0 {
 		if prompt > 0 {
 			textIn = max(int64(0), prompt-audioIn)
-		} else if completion == 0 && raw.TotalTokens > 0 {
-			textIn = max(int64(0), raw.TotalTokens-audioIn)
+		} else if raw.TotalTokens > 0 {
+			textIn = max(int64(0), raw.TotalTokens-completion-audioIn)
 		}
 	}
 

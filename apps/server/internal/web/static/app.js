@@ -219,12 +219,17 @@
     usageCurrency: "CNY",
     usageCurrencyExplicit: false,
     usageChartMetric: "cost",
+    usageChartMetricExplicit: false,
+    usageLedgerTab: "cloud",
+    usageSlowestScope: "cloud",
     usageReport: null,
     usageBudget: null,
     usagePricingDirty: false,
     usageBudgetDirty: false,
     usageSavingBudget: false,
     usageSavingPricing: false,
+    usageSyncingPricing: false,
+    usageRecalculating: false,
     asrBannerDismissed: false,
     pipelineSettings: null,
     settingsAudioMode: "auto",
@@ -651,7 +656,7 @@
     gotoBtn.id = "budget-banner-goto-ops";
     gotoBtn.type = "button";
     gotoBtn.addEventListener("click", () => {
-      switchTab("ops");
+      switchTab("usage");
       const sec = $("usage-ops-section");
       if (sec && typeof sec.scrollIntoView === "function") {
         sec.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -784,9 +789,10 @@
     try {
       await refreshPendingCount();
       if (!state.token) return;
-      if (state.activeTab === "ops") {
+      if (state.activeTab === "usage") {
+        await loadOpsUsage({ silent: true });
+      } else if (state.activeTab === "ops") {
         await Promise.all([
-          loadOpsUsage({ silent: true }),
           loadOpsStatus({ silent: true }),
           loadJobs({ silent: true }),
           loadRawRecordings({ silent: true }),
@@ -1005,6 +1011,7 @@
     state.opsStatus = null;
     state.usageReport = null;
     state.usageBudget = null;
+    state.usageChartMetricExplicit = false;
     state.usagePricingDirty = false;
     state.usageBudgetDirty = false;
     state.asrBannerDismissed = false;
@@ -1173,9 +1180,10 @@
       await loadHotwords();
     } else if (state.activeTab === "settings") {
       await loadPipelineSettings();
+    } else if (state.activeTab === "usage") {
+      await loadOpsUsage();
     } else if (state.activeTab === "ops") {
       await Promise.all([
-        loadOpsUsage(),
         loadOpsStatus(),
         loadJobs(),
         loadRawRecordings(),
@@ -7479,6 +7487,40 @@
     });
   }
 
+  const USAGE_RANGE_LABELS = {
+    today: "今日",
+    "7d": "近 7 天",
+    "30d": "近 30 天",
+    all: "全部",
+  };
+
+  function syncUsageChartMetricButtons() {
+    document.querySelectorAll("[data-usage-chart-metric]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.usageChartMetric === state.usageChartMetric);
+    });
+  }
+
+  function syncUsageLedgerTabs() {
+    const active = state.usageLedgerTab || "cloud";
+    document.querySelectorAll("[data-usage-ledger-tab]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.usageLedgerTab === active);
+    });
+    const cloudEl = $("usage-recent-cloud");
+    const failEl = $("usage-recent-failures");
+    const slowEl = $("usage-slowest-calls");
+    const scopeWrap = $("usage-slowest-scope-wrap");
+    if (cloudEl) cloudEl.classList.toggle("hidden", active !== "cloud");
+    if (failEl) failEl.classList.toggle("hidden", active !== "failures");
+    if (slowEl) slowEl.classList.toggle("hidden", active !== "slowest");
+    if (scopeWrap) scopeWrap.classList.toggle("hidden", active !== "slowest");
+  }
+
+  function syncUsageSlowestScopeButtons() {
+    document.querySelectorAll("[data-usage-slowest-scope]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.usageSlowestScope === state.usageSlowestScope);
+    });
+  }
+
   function formatUsageCost(usd, currency, rate) {
     const valUSD = Number(usd) || 0;
     const fx = Number(rate) > 0 ? Number(rate) : 7.2;
@@ -7530,6 +7572,13 @@
         state.usageCurrency = data.currency === "USD" ? "USD" : "CNY";
         syncUsageCurrencyButtons();
       }
+      if (!state.usageChartMetricExplicit && data) {
+        const cloudKpi = data.cloud_kpi || data.kpi || {};
+        const rangeCost = Number(cloudKpi.range_cost_usd) || 0;
+        const cloudToks = Number(cloudKpi.total_tokens) || 0;
+        state.usageChartMetric = rangeCost > 0 ? "cost" : (cloudToks > 0 ? "tokens" : "cost");
+        syncUsageChartMetricButtons();
+      }
       if (data && data.budget) {
         state.usageBudget = data.budget;
         renderBudgetBanner(data.budget, data.usd_to_cny);
@@ -7579,54 +7628,290 @@
     renderUsageBudgetSection(st, state.usageCurrency, rate, { forceForm: true });
   }
 
+  function openUsagePricingForModel(provider, model, suggestedRule) {
+    const details = $("usage-pricing-details");
+    if (details) details.open = true;
+    const recalcCb = $("usage-pricing-recalc-checkbox");
+    if (recalcCb) recalcCb.checked = true;
+    const tbody = $("usage-pricing-rows");
+    if (!tbody) return;
+
+    const normProv = String(provider || "").trim().toLowerCase();
+    const normModel = String(model || "").trim().toLowerCase();
+    let targetRow = null;
+    for (const tr of Array.from(tbody.querySelectorAll("tr"))) {
+      tr.classList.remove("usage-pricing-row-highlight");
+      const rp = String(tr.querySelector('[data-pricing-field="provider"]')?.value || "").trim().toLowerCase();
+      const rm = String(tr.querySelector('[data-pricing-field="model"]')?.value || "").trim().toLowerCase();
+      if (rm === normModel && (!rp || rp === normProv)) {
+        targetRow = tr;
+      }
+    }
+    if (!targetRow && normModel) {
+      const rule = suggestedRule && typeof suggestedRule === "object"
+        ? {
+            provider: provider || suggestedRule.provider || "openai_compat",
+            model: model || suggestedRule.model || "",
+            display_name: suggestedRule.display_name || "",
+            input_per_1m_usd: suggestedRule.input_per_1m_usd || 0,
+            cached_input_per_1m_usd: suggestedRule.cached_input_per_1m_usd || 0,
+            audio_input_per_1m_usd: suggestedRule.audio_input_per_1m_usd || 0,
+            output_per_1m_usd: suggestedRule.output_per_1m_usd || 0,
+            audio_per_hour_usd: suggestedRule.audio_per_hour_usd || 0,
+          }
+        : {
+            provider: provider || "openai_compat",
+            model: model || "",
+            input_per_1m_usd: 0,
+            cached_input_per_1m_usd: 0,
+            audio_input_per_1m_usd: 0,
+            output_per_1m_usd: 0,
+            audio_per_hour_usd: 0,
+          };
+      targetRow = createUsagePricingRow(rule);
+      tbody.insertBefore(targetRow, tbody.firstChild);
+      state.usagePricingDirty = true;
+    }
+    if (targetRow) {
+      targetRow.classList.add("usage-pricing-row-highlight");
+      if (typeof targetRow.scrollIntoView === "function") {
+        targetRow.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      const focusInp = targetRow.querySelector('[data-pricing-field="input_per_1m_usd"]') || targetRow.querySelector("input");
+      if (focusInp && typeof focusInp.focus === "function") focusInp.focus();
+    } else if (details && typeof details.scrollIntoView === "function") {
+      details.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+
+  function renderUsagePricingAlertBanner(rep, cur, rate) {
+    const box = $("usage-pricing-alert-banner");
+    if (!box) return;
+    box.replaceChildren();
+
+    const unpriced = Array.isArray(rep.unpriced_models) ? rep.unpriced_models : [];
+    const recalc = rep.recalculable_zero_cost || {};
+    const recalcCount = Number(recalc.count) || 0;
+    const recalcUSD = Number(recalc.estimated_usd) || 0;
+
+    if (unpriced.length > 0) {
+      box.className = "alert alert-warn banner-with-actions";
+      const names = unpriced.slice(0, 3).map((m) => m.model || m.provider).join("、");
+      const more = unpriced.length > 3 ? ` 等 ${unpriced.length} 个模型` : "";
+      const totalCalls = unpriced.reduce((sum, m) => sum + (Number(m.calls) || 0), 0);
+      const totalToks = unpriced.reduce((sum, m) => sum + (Number(m.total_tokens) || 0), 0);
+      const left = el("div", "");
+      left.appendChild(el("strong", "", "存在未定价云端模型："));
+      left.appendChild(el(
+        "span",
+        "",
+        `${names}${more}（${totalCalls} 次调用${totalToks > 0 ? ` · ${formatCompactNumber(totalToks)} tokens` : ""}）尚未匹配单价，当前费用记为 ${formatUsageCost(0, cur, rate)}。`,
+      ));
+      box.appendChild(left);
+
+      const actions = el("div", "toolbar");
+      const syncBtn = el("button", "btn btn-primary btn-sm", "从 models.dev 同步并补算");
+      syncBtn.id = "usage-banner-sync-pricing-btn";
+      syncBtn.type = "button";
+      syncBtn.disabled = state.usageSyncingPricing;
+      syncBtn.addEventListener("click", () => handleSyncUsagePricing(syncBtn));
+      actions.appendChild(syncBtn);
+
+      const first = unpriced[0];
+      const fixBtn = el("button", "btn btn-ghost btn-sm", "手动补填单价");
+      fixBtn.id = "usage-banner-add-pricing-btn";
+      fixBtn.type = "button";
+      fixBtn.addEventListener("click", () => {
+        for (let i = unpriced.length - 1; i >= 0; i--) {
+          openUsagePricingForModel(unpriced[i].provider, unpriced[i].model, unpriced[i].suggested_rule);
+        }
+        openUsagePricingForModel(first.provider, first.model, first.suggested_rule);
+      });
+      actions.appendChild(fixBtn);
+      box.appendChild(actions);
+      return;
+    }
+
+    if (recalcCount > 0 && recalcUSD > 0) {
+      box.className = "alert alert-info banner-with-actions";
+      const left = el("div", "");
+      left.appendChild(el("strong", "", "可补算历史云端费用："));
+      left.appendChild(el(
+        "span",
+        "",
+        `检测到 ${recalcCount} 条历史云端调用记录费用为 ${formatUsageCost(0, cur, rate)}，现已匹配当前单价（预计约 ${formatUsageCost(recalcUSD, cur, rate)}）。`,
+      ));
+      box.appendChild(left);
+
+      const actions = el("div", "toolbar");
+      const btn = el("button", "btn btn-primary btn-sm", "一键补算历史费用");
+      btn.id = "usage-recalc-unpriced-btn";
+      btn.type = "button";
+      btn.disabled = state.usageRecalculating;
+      btn.addEventListener("click", () => handleRecalculateUsageCosts("unpriced", btn));
+      actions.appendChild(btn);
+      box.appendChild(actions);
+      return;
+    }
+
+    box.className = "alert hidden";
+  }
+
   function renderOpsUsageDashboard({ forceForms = false } = {}) {
     const rep = state.usageReport;
     if (!rep) return;
     const cur = state.usageCurrency;
     const rate = Number(rep.usd_to_cny) > 0 ? Number(rep.usd_to_cny) : 7.2;
     const kpi = rep.kpi || {};
+    const cloud = rep.cloud_kpi || {
+      today_cost_usd: kpi.today_cost_usd,
+      week_cost_usd: kpi.week_cost_usd,
+      month_cost_usd: kpi.month_cost_usd,
+      range_cost_usd: kpi.range_cost_usd,
+      calls: kpi.total_calls,
+      ok_calls: kpi.ok_calls,
+      error_calls: kpi.error_calls,
+      success_rate: kpi.success_rate,
+      avg_latency_ms: kpi.avg_latency_ms,
+      total_tokens: kpi.total_tokens,
+      input_tokens: kpi.input_tokens,
+      audio_input_tokens: kpi.audio_input_tokens,
+      output_tokens: kpi.output_tokens,
+      reasoning_tokens: kpi.reasoning_tokens,
+      cached_tokens: kpi.cached_tokens,
+      cloud_asr_duration_ms: kpi.cloud_asr_duration_ms,
+      unpriced_calls: 0,
+    };
+    const local = rep.local_kpi || {
+      calls: 0,
+      ok_calls: 0,
+      error_calls: 0,
+      success_rate: 0,
+      avg_latency_ms: 0,
+      audio_duration_ms: 0,
+    };
     const budget = rep.budget || {};
 
     // Budget top badge & banner
     renderBudgetBanner(budget, rate);
     syncUsageBudgetBadges(budget);
+    renderUsagePricingAlertBanner(rep, cur, rate);
 
-    // KPI Cards
-    const todayEl = $("usage-kpi-today-cost");
-    const periodEl = $("usage-kpi-period-costs");
-    if (todayEl) todayEl.textContent = formatUsageCost(kpi.today_cost_usd, cur, rate);
-    if (periodEl) {
-      periodEl.textContent = `本周 ${formatUsageCost(kpi.week_cost_usd, cur, rate)} · 本月 ${formatUsageCost(kpi.month_cost_usd, cur, rate)} · 区间 ${formatUsageCost(kpi.range_cost_usd, cur, rate)}`;
+    // KPI Card 1: Cloud Spend (follows selected range!)
+    const rangeLbl = USAGE_RANGE_LABELS[rep.range] || "所选区间";
+    const costLabelEl = $("usage-kpi-cost-label");
+    if (costLabelEl) costLabelEl.textContent = `云端估算费用（${rangeLbl}）`;
+
+    const unpricedPill = $("usage-kpi-unpriced-pill");
+    const unpricedCalls = Number(cloud.unpriced_calls) || 0;
+    const recalcCount = Number(rep.recalculable_zero_cost && rep.recalculable_zero_cost.count) || 0;
+    if (unpricedPill) {
+      if (unpricedCalls > 0) {
+        unpricedPill.textContent = `含 ${unpricedCalls} 次未定价`;
+        unpricedPill.className = "badge badge-warn";
+      } else if (recalcCount > 0) {
+        unpricedPill.textContent = `${recalcCount} 条待补算`;
+        unpricedPill.className = "badge badge-cloud";
+      } else {
+        unpricedPill.className = "badge badge-warn hidden";
+        unpricedPill.textContent = "";
+      }
     }
 
-    const audioEl = $("usage-kpi-audio-dur");
-    const cloudAudioEl = $("usage-kpi-cloud-asr-dur");
-    if (audioEl) audioEl.textContent = formatAudioMinutes(kpi.audio_duration_ms);
-    if (cloudAudioEl) cloudAudioEl.textContent = `其中云端计费转写 ${formatAudioMinutes(kpi.cloud_asr_duration_ms)}`;
+    const costMainEl = $("usage-kpi-today-cost");
+    const periodEl = $("usage-kpi-period-costs");
+    if (costMainEl) {
+      costMainEl.textContent = formatUsageCost(cloud.range_cost_usd, cur, rate);
+    }
+    if (periodEl) {
+      periodEl.textContent = `今日 ${formatUsageCost(cloud.today_cost_usd, cur, rate)} · 近 7 天 ${formatUsageCost(cloud.week_cost_usd, cur, rate)} · 近 30 天 ${formatUsageCost(cloud.month_cost_usd, cur, rate)}`;
+    }
 
+    // KPI Card 2: Cloud Token Usage
     const tokEl = $("usage-kpi-total-tokens");
     const tokSplitEl = $("usage-kpi-token-split");
-    if (tokEl) tokEl.textContent = formatCompactNumber(kpi.total_tokens);
+    if (tokEl) tokEl.textContent = formatCompactNumber(cloud.total_tokens);
     if (tokSplitEl) {
-      tokSplitEl.textContent = `音频入 ${formatCompactNumber(kpi.audio_input_tokens)} · 文本入 ${formatCompactNumber(kpi.input_tokens)} · 输出 ${formatCompactNumber(kpi.output_tokens)} · 思考 ${formatCompactNumber(kpi.reasoning_tokens)}`;
+      tokSplitEl.replaceChildren();
+      const parts = [];
+      if ((cloud.input_tokens || 0) > 0 || (cloud.total_tokens || 0) === 0) {
+        parts.push(`文本入 ${formatCompactNumber(cloud.input_tokens || 0)}`);
+      }
+      if ((cloud.cached_tokens || 0) > 0) {
+        parts.push(`缓存 ${formatCompactNumber(cloud.cached_tokens)}`);
+      }
+      if ((cloud.audio_input_tokens || 0) > 0) {
+        parts.push(`音频入 ${formatCompactNumber(cloud.audio_input_tokens)}`);
+      }
+      parts.push(`输出 ${formatCompactNumber(cloud.output_tokens || 0)}`);
+      if ((cloud.reasoning_tokens || 0) > 0) {
+        parts.push(`思考 ${formatCompactNumber(cloud.reasoning_tokens)}`);
+      }
+      for (const text of parts) {
+        tokSplitEl.appendChild(el("span", "usage-token-chip", text));
+      }
     }
 
-    const rateEl = $("usage-kpi-success-rate");
-    const callsEl = $("usage-kpi-call-stats");
-    if (rateEl) {
-      rateEl.textContent = kpi.total_calls > 0 ? `${(kpi.success_rate * 100).toFixed(1)}%` : "—";
+    // KPI Card 3: Cloud API Calls & Health (pure cloud!)
+    const cloudCallsEl = $("usage-kpi-success-rate");
+    const cloudRatePill = $("usage-kpi-cloud-rate-pill");
+    const callsSubEl = $("usage-kpi-call-stats");
+    const cloudCalls = Number(cloud.calls) || 0;
+    if (cloudCallsEl) {
+      cloudCallsEl.textContent = cloudCalls > 0 ? `${cloudCalls.toLocaleString("en-US")} 次` : "0 次";
     }
-    if (callsEl) {
-      callsEl.textContent = `成功 ${kpi.ok_calls || 0} / 总计 ${kpi.total_calls || 0} 次 · 平均耗时 ${formatLatencyMs(kpi.avg_latency_ms)}`;
+    if (cloudRatePill) {
+      if (cloudCalls > 0) {
+        const pct = `${((Number(cloud.success_rate) || 0) * 100).toFixed(1)}% 成功`;
+        cloudRatePill.textContent = pct;
+        cloudRatePill.className = (cloud.error_calls || 0) > 0 ? "badge badge-warn" : "badge badge-ok";
+      } else {
+        cloudRatePill.className = "badge badge-muted hidden";
+      }
+    }
+    if (callsSubEl) {
+      if (cloudCalls > 0) {
+        const segs = [
+          `均耗 ${formatLatencyMs(cloud.avg_latency_ms)}`,
+          `成功 ${cloud.ok_calls || 0} / 失败 ${cloud.error_calls || 0}`,
+        ];
+        if ((cloud.cloud_asr_duration_ms || 0) > 0) {
+          segs.push(`云端转写 ${formatAudioMinutes(cloud.cloud_asr_duration_ms)}`);
+        }
+        callsSubEl.textContent = segs.join(" · ");
+      } else {
+        callsSubEl.textContent = "当前统计区间暂无云端 API 调用";
+      }
+    }
+
+    // KPI Card 4: Free Local Offload (local-infer)
+    const localAudioEl = $("usage-kpi-audio-dur");
+    const localSubEl = $("usage-kpi-cloud-asr-dur");
+    const localCalls = Number(local.calls) || 0;
+    if (localAudioEl) {
+      localAudioEl.textContent = localCalls > 0 ? formatAudioMinutes(local.audio_duration_ms) : "0 分钟";
+    }
+    if (localSubEl) {
+      if (localCalls > 0) {
+        const segs = [
+          `转写 ${localCalls} 次`,
+          `均耗 ${formatLatencyMs(local.avg_latency_ms)}`,
+        ];
+        if ((local.error_calls || 0) > 0) {
+          segs.push(`失败 ${local.error_calls} 次`);
+        }
+        localSubEl.textContent = segs.join(" · ");
+      } else {
+        localSubEl.textContent = "当前统计区间未使用本地推理节点";
+      }
     }
 
     renderUsageTrendChart(rep.daily || [], cur, rate);
-    renderUsageBreakdownTable($("usage-by-stage"), $("usage-stage-count"), rep.by_stage || [], "stage", cur, rate);
     renderUsageBreakdownTable($("usage-by-model"), $("usage-model-count"), rep.by_model || [], "model", cur, rate);
-    renderUsageIssuesTable($("usage-recent-failures"), $("usage-failures-count"), rep.recent_failures || [], "failures");
-    renderUsageIssuesTable($("usage-slowest-calls"), $("usage-slowest-count"), rep.slowest_calls || [], "slowest");
+    renderUsageBreakdownTable($("usage-by-stage"), $("usage-stage-count"), rep.by_stage || [], "stage", cur, rate);
+    renderUsageLedgerTables(rep, cur, rate);
     renderUsageBudgetSection(budget, cur, rate, { forceForm: forceForms });
-    renderUsagePricingSection(rep.pricing || { usd_to_cny: rate, display_currency: cur, models: [] }, { forceForm: forceForms });
+    renderUsagePricingSection(rep.pricing || { usd_to_cny: rate, display_currency: cur, models: [] }, rep, { forceForm: forceForms });
   }
 
   function renderUsageTrendChart(points, cur, rate) {
@@ -7634,29 +7919,71 @@
     if (!wrap) return;
     wrap.replaceChildren();
     if (!Array.isArray(points) || points.length === 0) {
-      wrap.appendChild(el("div", "muted-box", "当前时间范围内暂无调用记录。"));
+      wrap.appendChild(el("div", "usage-chart-empty", "当前时间范围内暂无调用记录。"));
       return;
     }
 
     const metric = state.usageChartMetric || "cost";
-    const getValue = (pt) => {
-      if (metric === "tokens") return Number(pt.total_tokens) || 0;
-      if (metric === "audio") return (Number(pt.audio_duration_ms) || 0) / 60000;
-      if (metric === "calls") return Number(pt.calls) || 0;
-      const usd = Number(pt.estimated_cost_usd) || 0;
-      return cur === "CNY" ? usd * rate : usd;
+    const isStacked = metric === "calls" || metric === "audio";
+    const legendEl = $("usage-trend-legend");
+    if (legendEl) legendEl.classList.toggle("hidden", !isStacked);
+
+    const titleEl = $("usage-trend-title");
+    if (titleEl) {
+      const titles = {
+        cost: "每日云端估算费用趋势",
+        tokens: "每日云端 Token 消耗趋势",
+        calls: "每日调用次数分布（云端 vs 本地免费）",
+        audio: "每日处理音频时长（云端 vs 本地免费）",
+      };
+      titleEl.textContent = titles[metric] || "每日用量趋势";
+    }
+
+    const getSeries = (pt) => {
+      if (metric === "tokens") {
+        const cloudVal = Number(pt.cloud_tokens ?? pt.total_tokens) || 0;
+        return { cloud: cloudVal, local: 0, total: cloudVal };
+      }
+      if (metric === "audio") {
+        const cloudVal = (Number(pt.cloud_audio_ms) || 0) / 60000;
+        const localVal = (Number(pt.local_audio_ms) || 0) / 60000;
+        const total = cloudVal + localVal > 0 ? cloudVal + localVal : (Number(pt.audio_duration_ms) || 0) / 60000;
+        return { cloud: cloudVal, local: localVal > 0 ? localVal : Math.max(0, total - cloudVal), total };
+      }
+      if (metric === "calls") {
+        const cloudVal = Number(pt.cloud_calls) || 0;
+        const localVal = Number(pt.local_calls) || 0;
+        const total = cloudVal + localVal > 0 ? cloudVal + localVal : (Number(pt.calls) || 0);
+        return { cloud: cloudVal, local: localVal > 0 ? localVal : Math.max(0, total - cloudVal), total };
+      }
+      const usd = Number(pt.cloud_cost_usd ?? pt.estimated_cost_usd) || 0;
+      const val = cur === "CNY" ? usd * rate : usd;
+      return { cloud: val, local: 0, total: val };
     };
+
     const formatVal = (v) => {
       if (metric === "tokens") return formatCompactNumber(Math.round(v));
-      if (metric === "audio") return `${v.toFixed(1)}m`;
+      if (metric === "audio") return v >= 60 ? `${(v / 60).toFixed(1)}h` : `${v.toFixed(1)}m`;
       if (metric === "calls") return `${Math.round(v)}`;
       const sym = cur === "CNY" ? "¥" : "$";
       return v < 0.01 && v > 0 ? `${sym}${v.toFixed(4)}` : `${sym}${v.toFixed(2)}`;
     };
 
-    const values = points.map(getValue);
-    const maxVal = Math.max(...values, 0);
-    const yMax = maxVal > 0 ? maxVal * 1.15 : 1;
+    const series = points.map(getSeries);
+    const maxVal = Math.max(...series.map((s) => s.total), 0);
+
+    if (maxVal <= 0) {
+      const rep = state.usageReport || {};
+      const cloudToks = Number((rep.cloud_kpi || rep.kpi || {}).total_tokens) || 0;
+      const msg =
+        metric === "cost" && cloudToks > 0
+          ? `当前区间已计费云端费用为 ${formatUsageCost(0, cur, rate)}（已消耗 ${formatCompactNumber(cloudToks)} 云端 Token）。请点击上方「从 models.dev 同步并补算」或「一键补算历史费用」，也可切换到「云端 Token」查看每日用量。`
+          : "当前统计区间内该指标暂无非零数据。";
+      wrap.appendChild(el("div", "usage-chart-empty", msg));
+      return;
+    }
+
+    const yMax = maxVal * 1.18;
 
     // Derive W3C SVG namespace from the embedded inline brand <svg> (with string fallback)
     // to satisfy the offline asset guard against external URL literals in app.js.
@@ -7670,12 +7997,12 @@
       return node;
     };
 
-    const width = 760;
-    const height = 210;
-    const padL = 56;
+    const width = 920;
+    const height = 216;
+    const padL = 62;
     const padR = 16;
-    const padT = 16;
-    const padB = 34;
+    const padT = 22;
+    const padB = 30;
     const plotW = width - padL - padR;
     const plotH = height - padT - padB;
 
@@ -7686,7 +8013,6 @@
       "aria-label": "按天用量趋势图",
     });
 
-    // Horizontal grid lines + Y-axis labels
     const ticks = 4;
     for (let i = 0; i <= ticks; i++) {
       const frac = i / ticks;
@@ -7713,37 +8039,73 @@
 
     const n = points.length;
     const step = plotW / Math.max(n, 1);
-    const barW = Math.max(6, Math.min(34, step * 0.56));
-    const lineCoords = [];
+    const barW = Math.max(8, Math.min(44, step * 0.54));
     const labelEvery = n > 14 ? Math.ceil(n / 10) : 1;
 
     points.forEach((pt, idx) => {
-      const v = values[idx];
+      const s = series[idx];
       const cx = padL + step * idx + step / 2;
-      const barH = maxVal > 0 ? Math.max(v > 0 ? 2 : 0, (v / yMax) * plotH) : 0;
-      const y = padT + plotH - barH;
-      lineCoords.push(`${cx.toFixed(1)},${y.toFixed(1)}`);
+      const baseY = padT + plotH;
 
-      const rect = svgEl("rect", {
-        x: (cx - barW / 2).toFixed(1),
-        y: y.toFixed(1),
-        width: barW.toFixed(1),
-        height: barH.toFixed(1),
-        rx: 3,
-        fill: "#1f6feb",
-        "fill-opacity": 0.28,
-      });
-      const tip = svgEl("title");
-      tip.textContent = `${pt.date} · ${formatVal(v)} · 调用 ${pt.calls} 次（失败 ${pt.error_calls || 0}）`;
-      rect.appendChild(tip);
-      svg.appendChild(rect);
+      const tipText = isStacked
+        ? `${pt.date} · 总计 ${formatVal(s.total)}（云端 ${formatVal(s.cloud)} / 本地 ${formatVal(s.local)}）`
+        : `${pt.date} · ${formatVal(s.total)} · 云端 ${pt.cloud_calls || pt.calls || 0} 次`;
+
+      if (s.total > 0) {
+        const totalH = Math.max(3, (s.total / yMax) * plotH);
+        const cloudH = s.cloud > 0 ? Math.max(2, (s.cloud / yMax) * plotH) : 0;
+        const localH = isStacked && s.local > 0 ? Math.max(2, totalH - cloudH) : 0;
+
+        if (cloudH > 0) {
+          const rect = svgEl("rect", {
+            x: (cx - barW / 2).toFixed(1),
+            y: (baseY - cloudH).toFixed(1),
+            width: barW.toFixed(1),
+            height: cloudH.toFixed(1),
+            rx: localH > 0 ? 1 : 3,
+            fill: "#1f6feb",
+          });
+          const tip = svgEl("title");
+          tip.textContent = tipText;
+          rect.appendChild(tip);
+          svg.appendChild(rect);
+        }
+
+        if (localH > 0) {
+          const rectLocal = svgEl("rect", {
+            x: (cx - barW / 2).toFixed(1),
+            y: (baseY - cloudH - localH).toFixed(1),
+            width: barW.toFixed(1),
+            height: localH.toFixed(1),
+            rx: 3,
+            fill: "#cbd5e1",
+          });
+          const tip = svgEl("title");
+          tip.textContent = tipText;
+          rectLocal.appendChild(tip);
+          svg.appendChild(rectLocal);
+        }
+
+        if (n <= 14 || s.total >= maxVal * 0.65) {
+          const topLbl = svgEl("text", {
+            x: cx.toFixed(1),
+            y: Math.max(12, baseY - totalH - 6).toFixed(1),
+            "text-anchor": "middle",
+            "font-size": 10,
+            "font-weight": 600,
+            fill: "#161b22",
+          });
+          topLbl.textContent = formatVal(s.total);
+          svg.appendChild(topLbl);
+        }
+      }
 
       if (idx % labelEvery === 0 || idx === n - 1) {
         const xl = svgEl("text", {
           x: cx.toFixed(1),
-          y: height - 10,
+          y: height - 8,
           "text-anchor": "middle",
-          "font-size": 10,
+          "font-size": 11,
           fill: "#59636e",
         });
         xl.textContent = String(pt.date || "").slice(5);
@@ -7751,37 +8113,34 @@
       }
     });
 
-    if (lineCoords.length > 1) {
-      svg.appendChild(svgEl("polyline", {
-        fill: "none",
-        stroke: "#1f6feb",
-        "stroke-width": 2,
-        "stroke-linejoin": "round",
-        "stroke-linecap": "round",
-        points: lineCoords.join(" "),
-      }));
-    }
-
-    points.forEach((pt, idx) => {
-      const v = values[idx];
-      const cx = padL + step * idx + step / 2;
-      const barH = maxVal > 0 ? Math.max(v > 0 ? 2 : 0, (v / yMax) * plotH) : 0;
-      const y = padT + plotH - barH;
-      const dot = svgEl("circle", {
-        cx: cx.toFixed(1),
-        cy: y.toFixed(1),
-        r: 3.2,
-        fill: "#1f6feb",
-        stroke: "#ffffff",
-        "stroke-width": 1.4,
-      });
-      const tip = svgEl("title");
-      tip.textContent = `${pt.date}: ${formatVal(v)}`;
-      dot.appendChild(tip);
-      svg.appendChild(dot);
-    });
-
     wrap.appendChild(svg);
+  }
+
+  function renderInputTokenCell(td, inputTokens, audioInputTokens, cachedTokens) {
+    const totalIn = (Number(inputTokens) || 0) + (Number(audioInputTokens) || 0);
+    if (totalIn <= 0) {
+      td.textContent = "—";
+      return;
+    }
+    td.appendChild(document.createTextNode(formatCompactNumber(totalIn)));
+    const subs = [];
+    if ((Number(audioInputTokens) || 0) > 0) subs.push(`音频 ${formatCompactNumber(audioInputTokens)}`);
+    if ((Number(cachedTokens) || 0) > 0) subs.push(`缓存 ${formatCompactNumber(cachedTokens)}`);
+    if (subs.length > 0) {
+      td.appendChild(el("span", "usage-subcell", subs.join(" · ")));
+    }
+  }
+
+  function renderOutputTokenCell(td, outputTokens, reasoningTokens) {
+    const totalOut = (Number(outputTokens) || 0) + (Number(reasoningTokens) || 0);
+    if (totalOut <= 0) {
+      td.textContent = "—";
+      return;
+    }
+    td.appendChild(document.createTextNode(formatCompactNumber(totalOut)));
+    if ((Number(reasoningTokens) || 0) > 0) {
+      td.appendChild(el("span", "usage-subcell", `含思考 ${formatCompactNumber(reasoningTokens)}`));
+    }
   }
 
   function renderUsageBreakdownTable(container, countBadge, rows, kind, cur, rate) {
@@ -7791,16 +8150,32 @@
       countBadge.textContent = kind === "stage" ? `${rows.length} 阶段` : `${rows.length} 模型`;
     }
     if (!rows || rows.length === 0) {
-      container.appendChild(el("div", "muted-box", "暂无用量明细。"));
+      container.appendChild(el("div", "muted-box", "当前区间暂无用量明细。"));
       return;
     }
 
-    const table = el("table", "data-table");
+    const rep = state.usageReport || {};
+    const unpricedMap = new Map();
+    for (const u of rep.unpriced_models || []) {
+      unpricedMap.set(`${String(u.provider || "").toLowerCase()}\0${String(u.model || "").toLowerCase()}`, u);
+    }
+    const maxCost = Math.max(...rows.map((r) => Number(r.estimated_cost_usd) || 0), 0);
+
+    const table = el("table", "data-table usage-table");
     const thead = el("thead");
     const hr = el("tr");
-    const firstCol = kind === "stage" ? "阶段" : "Provider / 模型";
-    for (const label of [firstCol, "调用", "音频时长", "Token", "平均耗时", "错误率", "估算费用"]) {
-      hr.appendChild(el("th", "", label));
+    const cols = [
+      { label: kind === "stage" ? "处理阶段" : "模型与来源", num: false },
+      { label: "调用", num: true },
+      { label: "输入 Token", num: true },
+      { label: "输出 Token", num: true },
+      { label: "音频时长", num: true },
+      { label: "平均耗时", num: true },
+      { label: "错误率", num: true },
+      { label: "估算费用", num: true },
+    ];
+    for (const c of cols) {
+      hr.appendChild(el("th", c.num ? "num" : "", c.label));
     }
     thead.appendChild(hr);
     table.appendChild(thead);
@@ -7808,21 +8183,179 @@
     const tbody = el("tbody");
     for (const r of rows) {
       const tr = el("tr");
+      const isLocal = Boolean(r.is_local) || String(r.provider || "").toLowerCase() === "local_infer";
+      const pStatus = r.pricing_status || (isLocal ? "free" : "priced");
+
+      const firstTd = el("td", "");
+      const wrap = el("div", "usage-model-cell");
       if (kind === "stage") {
-        tr.appendChild(el("td", "", USAGE_STAGE_LABELS[r.stage] || r.stage || "—"));
+        wrap.appendChild(el("span", "", USAGE_STAGE_LABELS[r.stage] || r.stage || "—"));
+        if (r.local_calls > 0 && r.cloud_calls > 0) {
+          wrap.appendChild(el("span", "badge badge-cloud", "云端+本地"));
+        } else if (isLocal) {
+          wrap.appendChild(el("span", "badge badge-muted", "本地免费"));
+        } else {
+          wrap.appendChild(el("span", "badge badge-cloud", "云端"));
+        }
       } else {
-        const label = r.provider ? `${r.provider} / ${r.model || "*"}` : (r.model || "—");
-        tr.appendChild(el("td", "usage-mono", label));
+        wrap.appendChild(el("span", "usage-model-name", r.model || "*"));
+        if (isLocal) {
+          wrap.appendChild(el("span", "badge badge-muted", "本地免费"));
+        } else {
+          wrap.appendChild(el("span", "badge badge-cloud", "云端"));
+          if (r.provider) {
+            wrap.appendChild(el("span", "usage-model-prov", r.provider));
+          }
+        }
       }
-      tr.appendChild(el("td", "", String(r.calls || 0)));
-      tr.appendChild(el("td", "", r.audio_duration_ms > 0 ? formatAudioMinutes(r.audio_duration_ms) : "—"));
-      tr.appendChild(el("td", "", r.total_tokens > 0 ? formatCompactNumber(r.total_tokens) : "—"));
-      tr.appendChild(el("td", "", formatLatencyMs(r.avg_latency_ms)));
-      const errTd = el("td", "");
+      firstTd.appendChild(wrap);
+      tr.appendChild(firstTd);
+
+      tr.appendChild(el("td", "num", String(r.calls || 0)));
+
+      const inTd = el("td", "num");
+      renderInputTokenCell(inTd, r.input_tokens, r.audio_input_tokens, r.cached_tokens);
+      tr.appendChild(inTd);
+
+      const outTd = el("td", "num");
+      renderOutputTokenCell(outTd, r.output_tokens, r.reasoning_tokens);
+      tr.appendChild(outTd);
+
+      tr.appendChild(el("td", "num", r.audio_duration_ms > 0 ? formatAudioMinutes(r.audio_duration_ms) : "—"));
+      tr.appendChild(el("td", "num", formatLatencyMs(r.avg_latency_ms)));
+
+      const errTd = el("td", "num");
       const errPct = `${((Number(r.error_rate) || 0) * 100).toFixed(1)}%`;
       errTd.appendChild(el("span", r.error_calls > 0 ? "badge badge-err" : "badge badge-muted", errPct));
       tr.appendChild(errTd);
-      tr.appendChild(el("td", "usage-mono", formatUsageCost(r.estimated_cost_usd, cur, rate)));
+
+      const costTd = el("td", "num");
+      if (isLocal || pStatus === "free") {
+        costTd.appendChild(el("span", "badge badge-muted", "本地免费"));
+      } else if (kind === "model" && pStatus === "unpriced") {
+        const box = el("div", "usage-cost-cell");
+        box.appendChild(el("span", "badge badge-warn", "未定价"));
+        const btn = el("button", "usage-inline-link", "去补单价");
+        btn.type = "button";
+        const uInfo = unpricedMap.get(`${String(r.provider || "").toLowerCase()}\0${String(r.model || "").toLowerCase()}`);
+        btn.addEventListener("click", () => openUsagePricingForModel(r.provider, r.model, uInfo && uInfo.suggested_rule));
+        box.appendChild(btn);
+        costTd.appendChild(box);
+      } else {
+        const box = el("div", "usage-cost-cell");
+        box.appendChild(el("span", "usage-mono", formatUsageCost(r.estimated_cost_usd, cur, rate)));
+        if (maxCost > 0 && Number(r.estimated_cost_usd) > 0) {
+          const track = el("div", "usage-cost-bar-track");
+          const fill = el("div", "usage-cost-bar-fill");
+          fill.style.width = `${Math.max(4, Math.min(100, (Number(r.estimated_cost_usd) / maxCost) * 100)).toFixed(1)}%`;
+          track.appendChild(fill);
+          box.appendChild(track);
+        }
+        const sourceLabels = {
+          "models.dev": "models.dev",
+          custom: "自定义单价",
+          fallback: "离线兜底",
+        };
+        const srcText = kind === "model" ? (sourceLabels[r.pricing_source] || "") : "";
+        if ((r.zero_cost_cloud_calls || 0) > 0 && Number(r.estimated_cost_usd) <= 0) {
+          box.appendChild(el("span", "usage-subcell", srcText ? `待补算 · ${srcText}` : "待补算"));
+        } else if (srcText) {
+          box.appendChild(el("span", "usage-subcell", srcText));
+        }
+        costTd.appendChild(box);
+      }
+      tr.appendChild(costTd);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    container.appendChild(table);
+  }
+
+  function renderUsageLedgerTables(rep, cur, rate) {
+    const recentCloud = rep.recent_cloud_calls || [];
+    const failures = rep.recent_failures || [];
+    const allSlowest = rep.slowest_calls || [];
+    const cloudSlowest = rep.cloud_slowest_calls || allSlowest.filter((ev) => String(ev.provider || "").toLowerCase() !== "local_infer");
+    const localSlowest = allSlowest.filter((ev) => String(ev.provider || "").toLowerCase() === "local_infer");
+
+    const scope = state.usageSlowestScope || "cloud";
+    const visibleSlowest = scope === "cloud" ? cloudSlowest : scope === "local" ? localSlowest : allSlowest;
+
+    renderRecentCloudCallsTable($("usage-recent-cloud"), $("usage-cloud-recent-count"), recentCloud, rep, cur, rate);
+    renderUsageIssuesTable($("usage-recent-failures"), $("usage-failures-count"), failures, "failures");
+    renderUsageIssuesTable($("usage-slowest-calls"), $("usage-slowest-count"), visibleSlowest, "slowest");
+    syncUsageSlowestScopeButtons();
+    syncUsageLedgerTabs();
+  }
+
+  function renderRecentCloudCallsTable(container, countBadge, rows, rep, cur, rate) {
+    if (!container) return;
+    container.replaceChildren();
+    if (countBadge) countBadge.textContent = String(rows.length);
+    if (!rows || rows.length === 0) {
+      container.appendChild(el("div", "muted-box", "当前区间暂无云端 API 调用记录。"));
+      return;
+    }
+
+    const unpricedSet = new Set(
+      (rep.unpriced_models || []).map((m) => `${String(m.provider || "").toLowerCase()}\0${String(m.model || "").toLowerCase()}`),
+    );
+
+    const table = el("table", "data-table usage-table");
+    const thead = el("thead");
+    const hr = el("tr");
+    const cols = [
+      { label: "时间", num: false },
+      { label: "阶段", num: false },
+      { label: "模型", num: false },
+      { label: "输入 Token", num: true },
+      { label: "输出 Token", num: true },
+      { label: "耗时", num: true },
+      { label: "状态", num: false },
+      { label: "费用", num: true },
+    ];
+    for (const c of cols) hr.appendChild(el("th", c.num ? "num" : "", c.label));
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = el("tbody");
+    for (const ev of rows) {
+      const tr = el("tr");
+      tr.appendChild(el("td", "nowrap usage-num", formatDateTime(ev.created_at)));
+      tr.appendChild(el("td", "nowrap", USAGE_STAGE_LABELS[ev.stage] || ev.stage || "—"));
+
+      const modTd = el("td", "nowrap");
+      modTd.appendChild(el("span", "usage-mono", ev.model || ev.provider || "—"));
+      if (ev.audio_duration_ms > 0) {
+        modTd.appendChild(el("span", "usage-subcell", `音频 ${formatAudioMinutes(ev.audio_duration_ms)}`));
+      }
+      tr.appendChild(modTd);
+
+      const inTd = el("td", "num");
+      renderInputTokenCell(inTd, ev.input_tokens, ev.audio_input_tokens, ev.cached_tokens);
+      tr.appendChild(inTd);
+
+      const outTd = el("td", "num");
+      renderOutputTokenCell(outTd, ev.output_tokens, ev.reasoning_tokens);
+      tr.appendChild(outTd);
+
+      tr.appendChild(el("td", "num", formatLatencyMs(ev.latency_ms)));
+
+      const stTd = el("td", "nowrap");
+      const stClass = ev.status === "ok" ? "badge badge-ok" : ev.status === "rate_limited" ? "badge badge-warn" : "badge badge-err";
+      stTd.appendChild(el("span", stClass, USAGE_STATUS_LABELS[ev.status] || ev.status || "—"));
+      tr.appendChild(stTd);
+
+      const costTd = el("td", "num");
+      const key = `${String(ev.provider || "").toLowerCase()}\0${String(ev.model || "").toLowerCase()}`;
+      if (Number(ev.estimated_cost_usd) > 0) {
+        costTd.appendChild(el("span", "usage-mono", formatUsageCost(ev.estimated_cost_usd, cur, rate)));
+      } else if (unpricedSet.has(key)) {
+        costTd.appendChild(el("span", "badge badge-warn", "未定价"));
+      } else {
+        costTd.appendChild(el("span", "usage-mono muted", formatUsageCost(0, cur, rate)));
+      }
+      tr.appendChild(costTd);
       tbody.appendChild(tr);
     }
     table.appendChild(tbody);
@@ -7832,50 +8365,77 @@
   function renderUsageIssuesTable(container, countBadge, rows, kind) {
     if (!container) return;
     container.replaceChildren();
-    if (countBadge) countBadge.textContent = `${rows.length} 条`;
+    if (countBadge) countBadge.textContent = String(rows.length);
     if (!rows || rows.length === 0) {
-      container.appendChild(el("div", "muted-box", kind === "failures" ? "当前范围内无失败调用。" : "当前范围内暂无调用记录。"));
+      container.appendChild(el("div", "muted-box", kind === "failures" ? "当前范围内无失败调用。" : "当前筛选条件下暂无调用记录。"));
       return;
     }
 
-    const table = el("table", "data-table");
+    const table = el("table", "data-table usage-table");
     const thead = el("thead");
     const hr = el("tr");
-    const headers =
+    const cols =
       kind === "failures"
-        ? ["时间", "阶段", "模型", "状态", "错误码", "耗时"]
-        : ["耗时", "阶段", "模型", "音频/Token", "状态", "时间"];
-    for (const h of headers) hr.appendChild(el("th", "", h));
+        ? [
+            { label: "时间", num: false },
+            { label: "来源", num: false },
+            { label: "阶段", num: false },
+            { label: "模型", num: false },
+            { label: "状态", num: false },
+            { label: "错误码", num: false },
+            { label: "耗时", num: true },
+          ]
+        : [
+            { label: "耗时", num: true },
+            { label: "来源", num: false },
+            { label: "阶段", num: false },
+            { label: "模型", num: false },
+            { label: "音频 / Token", num: true },
+            { label: "状态", num: false },
+            { label: "时间", num: false },
+          ];
+    for (const c of cols) hr.appendChild(el("th", c.num ? "num" : "", c.label));
     thead.appendChild(hr);
     table.appendChild(thead);
 
     const tbody = el("tbody");
     for (const ev of rows) {
       const tr = el("tr");
+      const isLocal = String(ev.provider || "").toLowerCase() === "local_infer";
       const stageLbl = USAGE_STAGE_LABELS[ev.stage] || ev.stage || "—";
-      const modelLbl = ev.provider ? `${ev.provider}/${ev.model || "*"}` : (ev.model || "—");
+      const modelLbl = ev.model || ev.provider || "—";
       const stClass = ev.status === "ok" ? "badge badge-ok" : ev.status === "rate_limited" ? "badge badge-warn" : "badge badge-err";
       const stLbl = USAGE_STATUS_LABELS[ev.status] || ev.status || "—";
+      const srcBadge = el("span", isLocal ? "badge badge-muted" : "badge badge-cloud", isLocal ? "本地" : "云端");
+
       if (kind === "failures") {
-        tr.appendChild(el("td", "", formatDateTime(ev.created_at)));
-        tr.appendChild(el("td", "", stageLbl));
-        tr.appendChild(el("td", "usage-mono", modelLbl));
-        const stTd = el("td", "");
+        tr.appendChild(el("td", "nowrap usage-num", formatDateTime(ev.created_at)));
+        const srcTd = el("td", "nowrap");
+        srcTd.appendChild(srcBadge);
+        tr.appendChild(srcTd);
+        tr.appendChild(el("td", "nowrap", stageLbl));
+        tr.appendChild(el("td", "usage-mono nowrap", modelLbl));
+        const stTd = el("td", "nowrap");
         stTd.appendChild(el("span", stClass, stLbl));
         tr.appendChild(stTd);
-        tr.appendChild(el("td", "usage-mono", ev.error_code || "—"));
-        tr.appendChild(el("td", "", formatLatencyMs(ev.latency_ms)));
+        tr.appendChild(el("td", "usage-mono nowrap", ev.error_code || "—"));
+        tr.appendChild(el("td", "num", formatLatencyMs(ev.latency_ms)));
       } else {
-        tr.appendChild(el("td", "usage-mono", formatLatencyMs(ev.latency_ms)));
-        tr.appendChild(el("td", "", stageLbl));
-        tr.appendChild(el("td", "usage-mono", modelLbl));
+        tr.appendChild(el("td", "num usage-mono", formatLatencyMs(ev.latency_ms)));
+        const srcTd = el("td", "nowrap");
+        srcTd.appendChild(srcBadge);
+        tr.appendChild(srcTd);
+        tr.appendChild(el("td", "nowrap", stageLbl));
+        tr.appendChild(el("td", "usage-mono nowrap", modelLbl));
         const toks = (ev.input_tokens || 0) + (ev.audio_input_tokens || 0) + (ev.output_tokens || 0) + (ev.reasoning_tokens || 0);
-        const vol = ev.audio_duration_ms > 0 ? formatAudioMinutes(ev.audio_duration_ms) : (toks > 0 ? `${formatCompactNumber(toks)} tok` : "—");
-        tr.appendChild(el("td", "", vol));
-        const stTd = el("td", "");
+        const volParts = [];
+        if (ev.audio_duration_ms > 0) volParts.push(formatAudioMinutes(ev.audio_duration_ms));
+        if (toks > 0) volParts.push(`${formatCompactNumber(toks)} tok`);
+        tr.appendChild(el("td", "num", volParts.length > 0 ? volParts.join(" · ") : "—"));
+        const stTd = el("td", "nowrap");
         stTd.appendChild(el("span", stClass, stLbl));
         tr.appendChild(stTd);
-        tr.appendChild(el("td", "", formatDateTime(ev.created_at)));
+        tr.appendChild(el("td", "nowrap usage-num", formatDateTime(ev.created_at)));
       }
       tbody.appendChild(tr);
     }
@@ -7884,6 +8444,17 @@
   }
 
   function renderUsageBudgetSection(budget, cur, rate, { forceForm = false } = {}) {
+    const budgetDetails = $("usage-budget-details");
+    if (budgetDetails && budget.tripped) {
+      budgetDetails.open = true;
+    }
+    const summaryText = $("usage-budget-summary-text");
+    if (summaryText) {
+      const costLimitText = budget.daily_cost_limit_usd > 0 ? formatUsageCost(budget.daily_cost_limit_usd, cur, rate) : "不限制";
+      const asrLimitText = budget.daily_cloud_asr_minutes > 0 ? `${Number(budget.daily_cloud_asr_minutes).toFixed(0)} 分钟` : "不限制";
+      summaryText.textContent = `今日云端 ${formatUsageCost(budget.today_paid_cost_usd, cur, rate)} / ${costLimitText} · 云端转写 ${(Number(budget.today_cloud_asr_minutes) || 0).toFixed(1)} 分钟 / ${asrLimitText}`;
+    }
+
     const prog = $("usage-budget-progress");
     if (prog) {
       prog.replaceChildren();
@@ -7955,21 +8526,23 @@
 
     const provInp = mkInput("usage-pricing-input-prov", "text", rule.provider || "", "openai_compat");
     provInp.dataset.pricingField = "provider";
-    const modelInp = mkInput("usage-pricing-input-model", "text", rule.model || "", "gpt-4o-mini");
+    const modelInp = mkInput("usage-pricing-input-model", "text", rule.model || "", "gpt-6.1-terra");
     modelInp.dataset.pricingField = "model";
     const inInp = mkInput("usage-pricing-input-num", "number", rule.input_per_1m_usd || 0, "0", "any");
     inInp.dataset.pricingField = "input_per_1m_usd";
+    const cachedInp = mkInput("usage-pricing-input-num", "number", rule.cached_input_per_1m_usd || 0, "0", "any");
+    cachedInp.dataset.pricingField = "cached_input_per_1m_usd";
     const audioInInp = mkInput("usage-pricing-input-num", "number", rule.audio_input_per_1m_usd || 0, "0", "any");
     audioInInp.dataset.pricingField = "audio_input_per_1m_usd";
     const outInp = mkInput("usage-pricing-input-num", "number", rule.output_per_1m_usd || 0, "0", "any");
     outInp.dataset.pricingField = "output_per_1m_usd";
     const hrInp = mkInput("usage-pricing-input-num", "number", rule.audio_per_hour_usd || 0, "0", "any");
     hrInp.dataset.pricingField = "audio_per_hour_usd";
-    tr.dataset.cachedInputUsd = String(rule.cached_input_per_1m_usd || 0);
     tr.dataset.displayName = rule.display_name || "";
+    tr.dataset.reasoningPer1mUsd = rule.reasoning_per_1m_usd ? String(rule.reasoning_per_1m_usd) : "";
     tr.dataset.freeRule = rule.free ? "1" : "0";
 
-    for (const inp of [provInp, modelInp, inInp, audioInInp, outInp, hrInp]) {
+    for (const inp of [provInp, modelInp, inInp, cachedInp, audioInInp, outInp, hrInp]) {
       const td = el("td", "");
       td.appendChild(inp);
       tr.appendChild(td);
@@ -7987,7 +8560,68 @@
     return tr;
   }
 
-  function renderUsagePricingSection(pricing, { forceForm = false } = {}) {
+  function renderUsagePricingSection(pricing, rep, { forceForm = false } = {}) {
+    const summaryBadge = $("usage-pricing-summary-badge");
+    const unpricedBadge = $("usage-pricing-unpriced-summary");
+    const catalogPill = $("usage-catalog-pill");
+    const catalogStatus = $("usage-catalog-status");
+    const syncBtn = $("usage-pricing-sync-btn");
+    const rulesCount = Array.isArray(pricing.models) ? pricing.models.length : 0;
+    const catalog = (pricing && pricing.catalog) || {};
+    const catalogCount = Number(catalog.model_count) || 0;
+    const fx = Number(pricing.usd_to_cny) > 0 ? Number(pricing.usd_to_cny).toFixed(2) : "7.20";
+
+    if (summaryBadge) {
+      if (catalog.synced && catalogCount > 0) {
+        summaryBadge.textContent = `models.dev ${catalogCount.toLocaleString("en-US")} 模型 · ${rulesCount} 条覆盖 · 1 USD = ${fx} CNY`;
+      } else {
+        summaryBadge.textContent = `models.dev 待同步 · ${rulesCount} 条覆盖 · 1 USD = ${fx} CNY`;
+      }
+    }
+    if (catalogPill) {
+      if (catalog.synced && catalogCount > 0) {
+        catalogPill.className = catalog.last_error ? "badge badge-warn" : "badge badge-ok";
+        catalogPill.textContent = catalog.last_error ? "已缓存 · 检查异常" : "已同步";
+      } else if (catalog.last_error) {
+        catalogPill.className = "badge badge-err";
+        catalogPill.textContent = "同步失败";
+      } else {
+        catalogPill.className = "badge badge-muted";
+        catalogPill.textContent = "待同步";
+      }
+    }
+    if (catalogStatus) {
+      if (catalog.synced && catalogCount > 0) {
+        const parts = [`models.dev 云端单价库已缓存 ${catalogCount.toLocaleString("en-US")} 个模型`];
+        if (catalog.synced_at) parts.push(`同步于 ${formatDateTime(catalog.synced_at)}`);
+        if (catalog.last_error) parts.push(`最近刷新失败：${catalog.last_error}`);
+        catalogStatus.textContent = parts.join(" · ");
+      } else if (catalog.last_error) {
+        catalogStatus.textContent = `models.dev 拉取失败（当前使用离线兜底与下方规则）：${catalog.last_error}`;
+      } else {
+        catalogStatus.textContent = "尚未拉取 models.dev 云端单价库，点击右侧按钮立即同步最新模型单价。";
+      }
+    }
+    if (syncBtn) {
+      syncBtn.disabled = state.usageSyncingPricing;
+    }
+
+    const unpricedCount = Array.isArray(rep && rep.unpriced_models) ? rep.unpriced_models.length : 0;
+    if (unpricedBadge) {
+      if (unpricedCount > 0) {
+        unpricedBadge.textContent = `${unpricedCount} 个模型未定价`;
+        unpricedBadge.classList.remove("hidden");
+      } else {
+        unpricedBadge.classList.add("hidden");
+        unpricedBadge.textContent = "";
+      }
+    }
+    const recalcCb = $("usage-pricing-recalc-checkbox");
+    if (recalcCb && (!state.usagePricingDirty || forceForm)) {
+      const hasZero = unpricedCount > 0 || Number(rep && rep.recalculable_zero_cost && rep.recalculable_zero_cost.count) > 0;
+      recalcCb.checked = hasZero;
+    }
+
     if (state.usagePricingDirty && !forceForm) return;
     const rateInput = $("usage-pricing-rate");
     const curSelect = $("usage-pricing-currency");
@@ -8001,6 +8635,77 @@
       }
     }
     state.usagePricingDirty = false;
+  }
+
+  async function handleSyncUsagePricing(triggerBtn) {
+    if (!state.token || state.usageSyncingPricing) return;
+    state.usageSyncingPricing = true;
+    const syncBtn = $("usage-pricing-sync-btn");
+    if (triggerBtn) triggerBtn.disabled = true;
+    if (syncBtn && syncBtn !== triggerBtn) syncBtn.disabled = true;
+    const feedback = $("usage-pricing-feedback");
+    const catalogStatus = $("usage-catalog-status");
+    if (feedback) feedback.textContent = "正在从 models.dev 同步最新单价...";
+    if (catalogStatus) catalogStatus.textContent = "正在连接 models.dev 同步最新模型单价...";
+    try {
+      const res = await apiFetch("/api/v1/ops/usage/pricing/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ recalculate_unpriced: true }),
+      });
+      const rate = (state.usageReport && Number(state.usageReport.usd_to_cny)) || 7.2;
+      const cnt = Number(res && res.catalog && res.catalog.model_count) || 0;
+      const syncPart = res && res.not_modified
+        ? `models.dev 单价库已是最新（共 ${cnt.toLocaleString("en-US")} 个模型）`
+        : `已从 models.dev 同步 ${cnt.toLocaleString("en-US")} 个模型单价`;
+      const recalcPart = res && res.recalculated_count > 0
+        ? `，并补算 ${res.recalculated_count} 条历史未计费记录（+${formatUsageCost(res.recalculated_delta_usd, state.usageCurrency, rate)}）`
+        : "";
+      const msg = `${syncPart}${recalcPart}`;
+      if (feedback) feedback.textContent = msg;
+      showAlert(msg, "success");
+      await Promise.all([loadOpsUsage({ forceForms: true }), loadCapabilities()]);
+    } catch (err) {
+      const msg = `同步 models.dev 单价失败：${err.message}`;
+      if (feedback) feedback.textContent = msg;
+      showAlert(msg);
+      await loadOpsUsage({ silent: true });
+    } finally {
+      state.usageSyncingPricing = false;
+      if (triggerBtn) triggerBtn.disabled = false;
+      if (syncBtn) syncBtn.disabled = false;
+    }
+  }
+
+  async function handleRecalculateUsageCosts(scope, triggerBtn) {
+    if (!state.token || state.usageRecalculating) return;
+    state.usageRecalculating = true;
+    if (triggerBtn) triggerBtn.disabled = true;
+    const feedback = $("usage-pricing-feedback");
+    if (feedback) feedback.textContent = "正在重算历史账单...";
+    try {
+      const res = await apiFetch("/api/v1/ops/usage/recalculate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope: scope || "unpriced" }),
+      });
+      const rate = (state.usageReport && Number(state.usageReport.usd_to_cny)) || 7.2;
+      const msg =
+        res.updated > 0
+          ? (scope === "all"
+              ? `已按当前单价重算 ${res.updated} 条历史记录（累计 ${formatUsageCost(res.total_usd, state.usageCurrency, rate)}）`
+              : `已补算 ${res.updated} 条历史未计费记录（新增估算费用 ${formatUsageCost(res.delta_usd, state.usageCurrency, rate)}）`)
+          : "没有需要更新的历史记录";
+      if (feedback) feedback.textContent = msg;
+      showAlert(msg, "success");
+      await Promise.all([loadOpsUsage({ forceForms: true }), loadCapabilities()]);
+    } catch (err) {
+      if (feedback) feedback.textContent = `重算失败：${err.message}`;
+      showAlert(`重算历史费用失败：${err.message}`);
+    } finally {
+      state.usageRecalculating = false;
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
   }
 
   async function handleSaveUsageBudget(e) {
@@ -8091,6 +8796,7 @@
     if (!state.token || state.usageSavingPricing) return;
     const rate = Number(($("usage-pricing-rate") && $("usage-pricing-rate").value) || 7.2);
     const currency = ($("usage-pricing-currency") && $("usage-pricing-currency").value) || "CNY";
+    const recalcUnpriced = Boolean($("usage-pricing-recalc-checkbox") && $("usage-pricing-recalc-checkbox").checked);
     const tbody = $("usage-pricing-rows");
     const models = [];
     if (tbody) {
@@ -8112,9 +8818,10 @@
           model: model || "*",
           display_name: tr.dataset.displayName || "",
           input_per_1m_usd: readNum("input_per_1m_usd"),
-          cached_input_per_1m_usd: Number(tr.dataset.cachedInputUsd) || 0,
+          cached_input_per_1m_usd: readNum("cached_input_per_1m_usd"),
           audio_input_per_1m_usd: readNum("audio_input_per_1m_usd"),
           output_per_1m_usd: readNum("output_per_1m_usd"),
+          reasoning_per_1m_usd: Number(tr.dataset.reasoningPer1mUsd) || 0,
           audio_per_hour_usd: readNum("audio_per_hour_usd"),
           free: tr.dataset.freeRule === "1" || prov.toLowerCase() === "local_infer",
         });
@@ -8134,14 +8841,20 @@
           usd_to_cny: rate,
           display_currency: currency,
           models,
+          recalculate_unpriced: recalcUnpriced,
         }),
       });
       state.usagePricingDirty = false;
       state.usageCurrency = saved.display_currency === "USD" ? "USD" : "CNY";
       state.usageCurrencyExplicit = false;
       syncUsageCurrencyButtons();
-      if (feedback) feedback.textContent = "单价表已保存";
-      await loadOpsUsage({ forceForms: true });
+      if (feedback) {
+        feedback.textContent =
+          saved.recalculated_count > 0
+            ? `单价表已保存，已补算 ${saved.recalculated_count} 条历史未计费记录`
+            : "单价表已保存";
+      }
+      await Promise.all([loadOpsUsage({ forceForms: true }), loadCapabilities()]);
     } catch (err) {
       if (feedback) feedback.textContent = `保存失败：${err.message}`;
       showAlert(`保存模型单价表失败：${err.message}`);
@@ -8172,12 +8885,27 @@
     document.querySelectorAll("[data-usage-chart-metric]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.usageChartMetric = btn.dataset.usageChartMetric || "cost";
-        document.querySelectorAll("[data-usage-chart-metric]").forEach((b) => {
-          b.classList.toggle("active", b === btn);
-        });
+        state.usageChartMetricExplicit = true;
+        syncUsageChartMetricButtons();
         if (state.usageReport) {
           const rate = Number(state.usageReport.usd_to_cny) > 0 ? Number(state.usageReport.usd_to_cny) : 7.2;
           renderUsageTrendChart(state.usageReport.daily || [], state.usageCurrency, rate);
+        }
+      });
+    });
+    document.querySelectorAll("[data-usage-ledger-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.usageLedgerTab = btn.dataset.usageLedgerTab || "cloud";
+        syncUsageLedgerTabs();
+      });
+    });
+    document.querySelectorAll("[data-usage-slowest-scope]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.usageSlowestScope = btn.dataset.usageSlowestScope || "cloud";
+        syncUsageSlowestScopeButtons();
+        if (state.usageReport) {
+          const rate = Number(state.usageReport.usd_to_cny) > 0 ? Number(state.usageReport.usd_to_cny) : 7.2;
+          renderUsageLedgerTables(state.usageReport, state.usageCurrency, rate);
         }
       });
     });
@@ -8211,6 +8939,14 @@
     if (pricingRateInp) pricingRateInp.addEventListener("input", () => { state.usagePricingDirty = true; });
     const pricingCurSel = $("usage-pricing-currency");
     if (pricingCurSel) pricingCurSel.addEventListener("change", () => { state.usagePricingDirty = true; });
+    const syncPricingBtn = $("usage-pricing-sync-btn");
+    if (syncPricingBtn) {
+      syncPricingBtn.addEventListener("click", () => handleSyncUsagePricing(syncPricingBtn));
+    }
+    const recalcAllBtn = $("usage-recalc-all-btn");
+    if (recalcAllBtn) {
+      recalcAllBtn.addEventListener("click", () => handleRecalculateUsageCosts("all", recalcAllBtn));
+    }
     const addRowBtn = $("usage-pricing-add-row-btn");
     if (addRowBtn) {
       addRowBtn.addEventListener("click", () => {
@@ -8221,11 +8957,12 @@
           provider: "openai_compat",
           model: "",
           input_per_1m_usd: 0,
+          cached_input_per_1m_usd: 0,
           audio_input_per_1m_usd: 0,
           output_per_1m_usd: 0,
           audio_per_hour_usd: 0,
         });
-        tbody.appendChild(row);
+        tbody.insertBefore(row, tbody.firstChild);
         const modelInp = row.querySelector('[data-pricing-field="model"]');
         if (modelInp) modelInp.focus();
       });

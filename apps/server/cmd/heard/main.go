@@ -634,6 +634,9 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		appSvc.RunUsageRetention(ctx, db.DefaultUsageRetentionDays, 24*time.Hour, logger)
 	})
 	wg.Go(func() {
+		appSvc.RunModelsDevPricingSync(ctx, service.DefaultModelsDevSyncInterval, logger)
+	})
+	wg.Go(func() {
 		retentionSched.Run(ctx)
 	})
 	if pipelineWorker != nil {
