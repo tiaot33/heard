@@ -24,20 +24,29 @@
 
 ## 快速开始（Apple Silicon Mac）
 
-```bash
-# 1. 安装依赖（国内网络可导出 HF_ENDPOINT=https://hf-mirror.com 加速首次模型下载）
-cd apps/local-infer
-uv sync
+需提前安装 [`uv`](https://docs.astral.sh/uv/) 与 `ffmpeg`（`brew install uv ffmpeg`）。
 
-# 2. 同机回环零配置启动（默认监听 127.0.0.1:8090，懒加载模型）
-HF_ENDPOINT=https://hf-mirror.com uv run heard-local-infer
+**免 clone 直接安装为全局命令（推荐，也供 LaunchAgent 常驻使用）**：
+
+```bash
+# 从 Git 仓库子目录直接安装到 ~/.local/bin/heard-local-infer（可加 @v0.1.5 锁定版本）
+uv tool install --force "git+https://github.com/tiaot33/heard.git#subdirectory=apps/local-infer"
+heard-local-infer --version
+
+# 同机回环零配置启动（默认监听 127.0.0.1:8090，懒加载模型；国内网络建议设 HF_ENDPOINT）
+HF_ENDPOINT=https://hf-mirror.com heard-local-infer
 ```
 
-或安装为全局命令供 LaunchAgent 常驻使用：
+**已在本地 clone 仓库时（源码安装或开发调试）**：
 
 ```bash
+# 安装为全局命令（修改源码后重装可加 --reinstall-package heard-local-infer）
 uv tool install --force ./apps/local-infer
-heard-local-infer --version
+
+# 或直接在目录内运行
+cd apps/local-infer
+uv sync
+HF_ENDPOINT=https://hf-mirror.com uv run heard-local-infer
 ```
 
 验证接口：

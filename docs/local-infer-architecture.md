@@ -2,7 +2,7 @@
 
 > **核心定位与落地现状**：
 > * **跨场声纹识别与 Silero VAD 统一归属 `apps/server` 自闭环（已落地，`voiceprint.mode: "auto"` 按环境自动开启）**：轻量的声纹向量提取、多原型底库存储、余弦匹配、规范本人（`is_self = 1`）单双轨统一归口、跨设备 `[我]` 冷启动、LLM 交叉印证、历史追认、离线 Web 管理台声纹治理、`apps/server/tools/onnx-helper`（含 `vad` / `embed` / `serve` 与离线标定脚本 `calibrate.py`，支持 `onnx.threads` 配置线程数）以及统一 `debian:bookworm-slim` 单镜像 `apps/server/Dockerfile`（内置经 SHA256 校验的 `/models/silero_vad.onnx` 与 `/models/cnceleb_resnet34_LM.onnx`，默认 `wespeaker-cnceleb-resnet34-lm-v1`）均已在 `apps/server` 完成实现（Go 主进程保持 `CGO_ENABLED=0` 零 CGO）。**即使完全不部署 `apps/local-infer`，单靠 `apps/server` + 云端 ASR 也能实现全功能 7×24 自闭环**（含录音豆单轨跨场认出 `[我]` 与常联系人物）。详细组件架构见 [`apps/server/docs/architecture.md`](../apps/server/docs/architecture.md)。
-> * **可选 `apps/local-infer` 专注重算力替代云端 ASR（已落地，Rust 薄守护进程 + 托管官方预编译 `CrispStrobe/CrispASR` `v0.8.61`，零 Python、零 ONNX、零 C-ABI FFI）**：作为完全可选、被动监听 HTTP 端口的本地重算力推理节点，默认采用 `VibeVoice-ASR`（MIT，默认 `Q4_K_M` ~4.59 GB / 可选 `Q8_0` ~9.01 GB，通过 CLI 子进程原生 24 kHz 解码规避 `v0.8.61 --server` 16 kHz→24 kHz 升速缺陷）+ `Qwen3-ForcedAligner-0.6B`（Apache-2.0，~504 MB，对洁净非占位段调用 `--align-only` 输出词级时间戳并在 `RC=10` 时无损降级为段级时间轴）；也支持 16 kHz 通用后端走托管 `crispasr --server`（含 `idle_unload_sec` 直接 `kill` 归还 100% 内存，及可选 `foxnose` CC-BY-4.0 / `sortformer` OpenMDW-1.1 后处理分离）。由 `apps/server` 通过标准 OpenAI 兼容转写协议（`diarized_json` / `verbose_json`，含段内 `words`）零代码主动调用，对外仅暴露 `/v1/audio/transcriptions` 与 `/healthz`，不承载 VAD / 声纹、不碰数据库、不维护声纹底库。详细组件架构与使用请见 [`apps/local-infer/docs/architecture.md`](../apps/local-infer/docs/architecture.md) 与 [`apps/local-infer/docs/usage.md`](../apps/local-infer/docs/usage.md)。
+> * **可选 `apps/local-infer` 专注重算力替代云端 ASR（已落地，极简 Python `uv` + FastAPI + 隔离 `mlx-audio` Worker，零 ONNX，仅支持 Apple Silicon Mac）**：作为完全可选、被动监听 HTTP 端口的本地重算力推理节点，默认采用 `mlx-community/VibeVoice-ASR-8bit`（MIT，~9.5 GB，可选更轻量的 `4bit` ~5.7 GB，24 kHz 单遍原生说话人分离，M1 Max 实测 8 分钟 ~86s / 20 分钟单遍 ~242s）+ `mlx-community/Qwen3-ForcedAligner-0.6B-bf16`（Apache-2.0，~1.75 GB，BF16 全精度仅对洁净非占位段产出单调词级时间戳并支持无损降级）；内置流式重复 token 熔断、轻度 penalty 重试与截断 JSON 抢救，闲置满 `idle_unload_sec`（默认 180s）、客户端断连或调用 `POST /v1/runtime/unload` 时直接 `SIGKILL` 独立 Worker 进程组 100% 归还 GPU/内存（主 HTTP 进程常驻仅 ~30 MB）。由 `apps/server` 通过标准 OpenAI 兼容转写协议（`diarized_json` / `verbose_json`，含段内 `words`）零代码主动调用，对外仅暴露 `/v1/audio/transcriptions`、`/healthz` 与 `/v1/runtime/unload`，不承载 VAD / 声纹、不碰数据库、不维护声纹底库。详细组件架构与使用请见 [`apps/local-infer/docs/architecture.md`](../apps/local-infer/docs/architecture.md) 与 [`apps/local-infer/docs/usage.md`](../apps/local-infer/docs/usage.md)。
 
 ---
 
@@ -265,7 +265,7 @@ CREATE INDEX IF NOT EXISTS idx_speaker_embeddings_unmatched
 
 ## 4. 可选本地重算力推理端（`apps/local-infer`）设计：本地 ASR + 场内说话人分离
 
-当用户希望**省去云端 ASR 费用**或**敏感会议音频不出私网**，且手头有闲置算力（Apple Silicon Mac、独立 NVIDIA GPU 机器或高性能内网服务器）时，可部署可选组件 `apps/local-infer`（组件内部完整架构见 [`apps/local-infer/docs/architecture.md`](../apps/local-infer/docs/architecture.md)）。
+当用户希望**省去云端 ASR 费用**或**敏感会议音频不出私网**，且手头有 Apple Silicon Mac（推荐 ≥ 16 GB 统一内存）时，可部署可选组件 `apps/local-infer`（组件内部完整架构见 [`apps/local-infer/docs/architecture.md`](../apps/local-infer/docs/architecture.md)）。
 
 核心边界：**`apps/local-infer` 与任何云端 ASR 站在完全平等的抽象层之后**——被动监听 HTTP 端口，只做无状态的“音频 → 带时间戳文字 + 场内匿名角色 `spk_0 / spk_1`”，不主动连 `apps/server`、不存数据库、不维护声纹底库、不做跨场认人。跨场声纹匹配继续由 `apps/server` 第 3 节的同一套自闭环引擎统一完成，确保切换云端/本地 ASR 时下游行为 100% 一致。
 
@@ -273,10 +273,10 @@ CREATE INDEX IF NOT EXISTS idx_speaker_embeddings_unmatched
 
 ```mermaid
 flowchart LR
-    Req["POST /v1/audio/transcriptions\n(Bearer Token + multipart 音频 + language + prompt)"] --> Guard["1. 鉴权与前置总准入\n校验大小/格式；满载 (1+1) 收流前即返 503\n交由 server 退避重试"]
-    Guard --> Norm["2. 音频标准化与前置 Silero VAD\n解码 24kHz (VibeVoice) / 16kHz WAV\n可选双门限近场过滤；结束后即删请求级临时目录"]
-    Norm --> ASR["3. 托管 CrispASR v0.8.61 子进程转写\n默认 VibeVoice-ASR GGUF CLI (24kHz 原生分离)\n备选 16kHz 后端走 crispasr --server (+ foxnose/sortformer)"]
-    ASR --> Align["4. 可选词级时间戳对齐\n仅对洁净非占位段调 Qwen3-ForcedAligner (--align-only)\n遇 RC=10/超时自动无损降级为段级时间戳"]
+    Req["POST /v1/audio/transcriptions\n(Bearer Token + multipart 音频 + language + prompt)"] --> Guard["1. 鉴权与流式限额准入\n校验大小/超时/格式；满载 (1+1) 返 503 + Retry-After: 5\n交由 server 退避重试"]
+    Guard --> Norm["2. 24 kHz 解码与静音短路\n系统 ffmpeg 解码 24 kHz 单声道 WAV（上限 6 小时）\n峰值 < -78 dBFS 或 < 50 ms 直接短路返回空结果"]
+    Norm --> ASR["3. 隔离 MLX Worker 转写与分离\nVibeVoice-ASR-8bit（原生 24 kHz 说话人分离）\n流式重复 token 熔断 + 轻度 penalty 重试 + 截断 JSON 抢救"]
+    ASR --> Align["4. 可选词级时间戳对齐\n仅对洁净非占位段降采样 16 kHz 调 Qwen3-ForcedAligner-0.6B-bf16\n单调性校验失败或异常自动无损降级为段级时间戳"]
     Align --> Mode{"5. 按 response_format 输出"}
 
     Mode -->|"verbose_json\n(如电脑双轨左轨 [我]，无需分离)"| OutPlain["输出 segments + words\n(省略 speaker 字段)"]
@@ -285,10 +285,10 @@ flowchart LR
 ```
 
 **关键设计点**：
-* **利用 `response_format` 自动省算力**：对照 [openai_asr.go](../apps/server/internal/provider/openai_asr.go#L231-L238)，`apps/server` 处理电脑双轨左轨（`[我]`，`Diarize: false`）时会发 `response_format=verbose_json`，处理单轨或双轨右轨（`Diarize: true`）时会发 `response_format=diarized_json`。在 `verbose_json` 模式下按需跳过额外分离并省略 `speaker` 字段。
-* **默认单遍原生分离 + 可选无损降级词级对齐**：默认 `VibeVoice-ASR`（MIT）以 24 kHz CLI 子进程单遍完成转写与场内说话人分离；随后仅对非占位洁净段按 `<= 110 s` 窗口调用 `Qwen3-ForcedAligner-0.6B`（`--align-only`）补齐词级时间戳，遇占位符、`RC=10` 坍缩或超时无损保留段级时间戳不丢字。
-* **严格有界并发与空闲零负担**：固定单槽推理串行 + 默认 `max_queue_size = 1`（前置总准入 `1 + max_queue_size`，吸收双轨左右声道并发，第 3 路请求在上传落盘前直接返回 `503 Service Unavailable` + `Retry-After: 5`）；默认 `vibevoice` CLI 子进程每次请求结束即退出归还全部模型内存，16 kHz 备选栈托管 `crispasr --server` 并在闲置满 `idle_unload_sec`（默认 180 秒）后直接 `kill` 回收，使待机内存回落至 `~8 MB` RSS。
-* **零留存隐私边界**：上传音频仅落在带实例文件锁的隔离临时目录，解码完成后或异常中断后立即清理，推理节点本地不持久化任何原始音频与逐字稿。
+* **利用 `response_format` 规范化输出**：对照 [openai_asr.go](../apps/server/internal/provider/openai_asr.go#L231-L238)，`apps/server` 处理电脑双轨左轨（`[我]`，`Diarize: false`）时会发 `response_format=verbose_json`，处理单轨或双轨右轨（`Diarize: true`）时会发 `response_format=diarized_json`。在 `verbose_json` 模式下省略 `speaker` 字段，在 `diarized_json` 模式下按首次出场顺序归一化为 `spk_0 / spk_1 / ...`。
+* **默认单遍原生分离 + 可选无损降级词级对齐**：默认 `mlx-community/VibeVoice-ASR-8bit`（MIT）原生 24 kHz 单遍完成转写与场内说话人分离；随后仅对非占位洁净段（跳过 `[Hard Speech]`、`[Unintelligible Speech]`、`[Music]`、`[Silence]` 等且保留原文）在内存中降采样至 16 kHz 并调用 `Qwen3-ForcedAligner-0.6B-bf16` 补齐单调词级时间戳，单段异常无损保留段级时间戳不丢字。
+* **严格有界并发、秒级断连强杀与空闲零显存**：固定单槽推理串行 + 默认 `max_queue_size = 1`（吸收双轨左右声道并发，超限直接返回 `503 Service Unavailable` + `Retry-After: 5`）；连续请求期间 MLX Worker 保持热驻留免冷加载，空闲满 `idle_unload_sec`（默认 180 秒）、客户端断连（`499`）或收到 `POST /v1/runtime/unload` 时直接 `SIGKILL` Worker 进程组 100% 归还 GPU 与系统内存（主 FastAPI 控制面常驻仅 `~30 MB` RSS）。
+* **零留存隐私边界**：上传音频仅落在请求级临时目录，无论成功、报错还是客户端断连均在 `finally` 无条件删除，推理节点本地不持久化任何原始音频与逐字稿。
 
 ### 4.2 与 `apps/server` 的接口契约（顶层 `local_infer:` 一键接入）
 
@@ -308,13 +308,22 @@ local_infer:
     "service": "heard-local-infer",
     "status": "ok",
     "device": "metal",
-    "asr_backend": "crispasr/vibevoice/vibevoice-asr-q4_k.gguf",
-    "diarizer_backend": "crispasr/native",
-    "aligner_backend": "crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf",
+    "asr_backend": "mlx/vibevoice/VibeVoice-ASR-8bit",
+    "diarizer_backend": "mlx/native",
+    "aligner_backend": "mlx/Qwen3-ForcedAligner-0.6B-bf16",
     "models_loaded": false,
     "active_jobs": 0,
     "queued_jobs": 0,
-    "max_queue_size": 1
+    "max_queue_size": 1,
+    "runtime": {
+      "backend": "mlx",
+      "threads": 0,
+      "preload": false,
+      "idle_unload_sec": 180,
+      "max_upload_bytes": 536870912,
+      "upload_timeout_sec": 120,
+      "auto_download": true
+    }
   }
   ```
 
@@ -323,11 +332,11 @@ local_infer:
 * **请求格式**：`multipart/form-data`（与 `apps/server` 实际发送字段严格一致）：
   | 字段 | 必填 | 说明 |
   |---|---|---|
-  | `file` | 是 | 单轨音频流（WAV / Ogg Opus / WebM / M4A / MP3 / FLAC；长录音已由 `server` 切分在 `vad.max_episode_duration` 默认 45 分钟内并裁剪内部长静音） |
-  | `model` | 是 | 模型标识，如 `heard-local-infer`（`local-infer` 本节点仅校验非空并始终使用已配置的 CrispASR 后端） |
+  | `file` | 是 | 单轨音频流（WAV / Ogg Opus / WebM / M4A / MP3 / FLAC；长录音已由 `server` 切分并默认按 10 分钟滑窗发往 `local-infer`） |
+  | `model` | 否 | 兼容 OpenAI SDK 的模型标识，如 `heard-local-infer`（本节点始终使用已配置的 MLX 模型） |
   | `response_format` | 否 | 仅支持 `verbose_json`（默认，仅转写）与 `diarized_json`（开启场内说话人分离）；传其他值返回 `400` |
   | `language` | 否 | 语言代码（如 `zh`、`en`，留空或 `auto` 表示自动检测中英混说） |
-  | `prompt` | 否 | `apps/server` 透传的个人热词表（经清洗去重，上限 256 词 / 4096 字符），`vibevoice` 后端通过 `--context` 注入，16 kHz 后端经 `--server` 透传 |
+  | `prompt` | 否 | `apps/server` 透传的个人热词表（经清洗去重，上限 256 词 / 4096 字符），原生透传为 VibeVoice-ASR 的 `hotwords` |
 * **成功响应（`200 OK`，`application/json`）**：
   ```json
   {
@@ -359,28 +368,33 @@ local_infer:
   * `400` / `413` / `415`：参数非法、请求体超限（或解码后音频超过 6 小时硬上限）、不支持格式（不可重试，快速失败避免反复重传）；
   * `401`：Token 校验失败（不可重试）；
   * `408`：客户端上传流超时（可重试）；
-  * `499`：客户端提前断连，服务端立即中止当前解码或推理并清理临时目录；
+  * `499`：客户端提前断连，服务端立即中止当前解码或强杀 MLX Worker 并清理临时目录；
   * `503`：推理槽与 FIFO 等待队列满载（附 `Retry-After: 5`，可重试，`apps/server` 自动退避重排）；
   * `500`：解码或推理内部异常（可重试，返回 OpenAI 兼容 `{"error": {"message": "...", "type": "..."}}`）。
+
+#### 3) 手动释放空闲模型内存：`POST /v1/runtime/unload`
+* **鉴权**：与 `/v1/audio/transcriptions` 相同；空闲时立即 `SIGKILL` Worker 进程组归还全部 GPU/内存并返回 `200 {"status": "ok", "unloaded": true|false}`，有任务在途时返回 `409 Conflict`。
+* **与 `apps/server` 治理联动**：`apps/server` 提供 `POST /api/v1/ops/local-infer/{pause,resume,unload}` 与 Web/Desktop 按钮，支持 SQLite 持久化暂停本地推理调度、无竞态中止在途任务并触发远程显存释放。
+
 * **超时与性能约束**：
-  * `apps/server` 当前默认单次 ASR HTTP 超时为 **5 分钟**（`defaultASRTimeout`），而单条长录音切片上限默认 **45 分钟**（`vad.max_episode_duration`）。
-  * 因此本地推理目标吞吐为综合 **RTF ≤ 0.10x**（45 分钟音频 ≤ 4.5 分钟完成，包含 ASR + Diarization）。Apple M1 Max（Metal）实测（历史 `transcribe.cpp` 栈基线参考）处理 24 分钟真实会议长录音综合吞吐达 **RTF ≈ 0.026x**（约 38.6× 实时倍速），远优于 5 分钟超时门槛；若在较慢纯 CPU 设备上运行，应将 `apps/server` 的 `vad.max_episode_duration` 调小（如 `15m~20m`）以留足超时余量。
+  * `apps/server` 对接 `local-infer` 默认采用 **10 分钟滑窗切分与跨窗说话人拼接**（`DefaultLocalInferMaxWindow = 10m`），单次 ASR HTTP 超时默认 **10 分钟**（`DefaultLocalInferASRTimeout = 10m`）。
+  * Apple M1 Max (64 GB) 实测：`VibeVoice-ASR-8bit` 处理 8 分钟多说话人会议耗时 **86 秒**（RTF `0.18×`）、20 分钟单遍直出 **242 秒**（RTF `0.20×`）；16 GB 统一内存机型可选 `VibeVoice-ASR-4bit`（8 分钟 **63–66 秒** / RTF `0.13×`），远低于 10 分钟单窗超时门槛。
 
 ### 4.3 落地推理栈与历史演进对照（默认全宽松商用友好许可证）
 
-`apps/local-infer` 当前采用 **Rust 薄守护进程 + 托管官方预编译 [`CrispStrobe/CrispASR`](https://github.com/CrispStrobe/CrispASR) `v0.8.61` 子进程（MIT、`ggml`、零 Python、零 C-ABI FFI）**，详见 [apps/local-infer/README.md](../apps/local-infer/README.md) 与 [apps/local-infer/docs/architecture.md](../apps/local-infer/docs/architecture.md)：
-* **主转写 + 原生场内说话人分离**：默认 `VibeVoice-ASR` GGUF（`Q4_K_M` ~4.59 GB / 可选 `Q8_0`，MIT）—— 走 CLI 子进程 24 kHz 单遍转写并原生输出场内说话人边界，请求结束即退出归还 100% 内存；可选 16 kHz 通用后端走托管 `crispasr --server` 并支持 `idle_unload_sec` 强杀回收，可选分离器 `foxnose`（CC-BY-4.0）或 `sortformer`（OpenMDW-1.1）。
-* **可选词级对齐**：`Qwen3-ForcedAligner-0.6B` GGUF（~504 MB，Apache-2.0）—— 仅对干净非占位符分段按 `<= 110 s` 16 kHz WAV 窗口运行 `--align-only`，遇占位符、`RC=10` 或超时/启动失败无损降级为段级时间戳。
-* **前置 VAD 与无状态声纹**：Rust 进程内通过 `ort` 动态加载 MIT `ONNX Runtime` 运行 MIT `Silero VAD ONNX`（5 分钟重叠流式 + 双门限近场过滤）与 Apache-2.0 `WeSpeaker` 256 维声纹提取。
+`apps/local-infer` 当前采用 **极简 Python（`uv` + FastAPI + 隔离 `mlx-audio` Worker 子进程，全栈 MIT / Apache-2.0 / BSD，零 ONNX）**，详见 [apps/local-infer/README.md](../apps/local-infer/README.md) 与 [apps/local-infer/docs/architecture.md](../apps/local-infer/docs/architecture.md)：
+* **主转写 + 原生场内说话人分离**：默认 `mlx-community/VibeVoice-ASR-8bit`（~9.5 GB，MIT，可选更轻量的 `4bit` ~5.7 GB）—— 24 kHz 单遍转写并原生输出场内说话人边界，内置流式重复 token 熔断、轻度 penalty 重试与截断 JSON 抢救。
+* **可选词级对齐**：`mlx-community/Qwen3-ForcedAligner-0.6B-bf16`（~1.75 GB，Apache-2.0）—— 仅对洁净非占位段按 `<= 110 s` 在内存中重采样至 16 kHz 后运行强制对齐，校验词级单调性，单段异常无损降级为段级时间戳；设 `models.aligner_model: ""` 可禁用。
+* **VAD 与跨场声纹职责边界**：Silero VAD 与 WeSpeaker 跨场声纹已完全收口在 `apps/server` 侧（`tools/onnx-helper`），`apps/local-infer` 彻底零 ONNX。
 
-> **历史演进与淘汰备选记录**（保留供背景对照）：早期第一版曾采用 `handy-computer/transcribe.cpp v0.6.0` C-ABI 动态库固定三模型栈（`silero-vad-v6.2-F32.gguf` + `Qwen3-ASR-1.7B-Q8_0.gguf` + `Nemotron-3-Diarization-BF16.gguf` + 10ms 轮次切片重转写），现已由托管 `CrispASR` 子进程栈替代以消除脆弱的 C-ABI 绑定与短切片重转写；`FunASR` / `3D-Speaker` / `pyannote` 因依赖 Python + PyTorch 运行时或门禁 Token 未采用。
+> **历史演进与淘汰备选记录**（保留供背景对照）：早期第一版曾采用 `handy-computer/transcribe.cpp v0.6.0` C-ABI 动态库固定三模型栈；第二版曾采用 Rust 薄守护进程托管 `CrispStrobe/CrispASR v0.8.61` GGUF 子进程，但在 Apple Silicon 上受限于 `ggml` 单步解码速度（~6–7 tok/s，8 分钟音频需 12+ 分钟），现已由原生 Apple MLX + `mlx-audio` 隔离 Worker 替代（提速 7～10×，代码精简约 90%）；`FunASR` / `3D-Speaker` / `pyannote` 因依赖重型 PyTorch 运行时或门禁 Token 未采用。
 
 ### 4.4 部署拓扑与故障降级矩阵
 
 | 部署形态 | 网络连接方式 | 适用场景 | 优点 / 代价 |
 |---|---|---|---|
-| **拓扑 A：同机 / 同局域网直连** | `http://127.0.0.1:8090/v1` 或局域网 IP | `server` 与 `local-infer` 均跑在家里 Mac / NAS / 内网服务器 | 延迟最低、零公网流量、配置最简 |
-| **拓扑 B：公网 VPS + 家庭机器私有组网（推荐跨网）** | Tailscale / WireGuard 内网隧道直连 `http://100.x.y.z:8090/v1` | `server` 在公网低配 VPS 7×24 收录与对外提供 MCP，家里 Mac/GPU 主机跑 `local-infer` | 无需开家庭公网端口、端到端加密、复用 `openai_compat` 零代码改造；代价是需在两端安装 Tailscale/WireGuard |
+| **拓扑 A：同机 / 同局域网直连** | `http://127.0.0.1:8090` 或局域网 IP | `server` 与 `local-infer` 均跑在家里 Apple Silicon Mac / 内网环境 | 延迟最低、零公网流量、配置最简（同机免配置自动探测） |
+| **拓扑 B：公网 VPS + 家庭机器私有组网（推荐跨网）** | Tailscale / WireGuard 内网隧道直连 `http://100.x.y.z:8090` | `server` 在公网低配 VPS 7×24 收录与对外提供 MCP，家里 Apple Silicon Mac 跑 `local-infer` | 无需开家庭公网端口、端到端加密、复用 `openai_compat` 零代码改造；代价是需在两端安装 Tailscale/WireGuard |
 | **拓扑 C：未来可选异步 Pull 适配（暂不实现）** | `local-infer` 主动向 VPS 轮询领取转写任务 | 公网 VPS + 家庭 NAT 且无法/不愿部署私有组网 | 仅在真有该需求时再扩展，避免提前引入与声纹同款的跨网队列复杂度 |
 
 **故障与降级表现**：
@@ -411,5 +425,5 @@ local_infer:
 1. **`apps/server` 声纹模型阶段 0 真实音频标定**：代码与标定工具（[calibrate.py](../apps/server/tools/onnx-helper/calibrate.py)）已就绪；建议在正式开启生产声纹前，用真实录制的 10~20 段个人音频（覆盖 **电脑双轨左轨 AirPods `[我]`**、**录音豆单轨 `[我]`** 与 **多位同事/陌生人**）执行一次离线标定：
    * 对比 `CAM++`、`ERes2NetV2`、`WeSpeaker`（`SimAM-ResNet100` / `ResNet293-LM`）、`ReDimNet` 与 `TitaNet-Large` 在同设备 / 跨设备 / 不同人三组样本上的余弦分分布与单核耗时，敲定默认首选模型与 `T_high` / `T_low` / `margin` 初始值；
    * 验证 2C2G / 1C1G 环境下单次子进程批量提取的内存峰值，确认默认并发与超时配置。
-2. **`apps/local-infer` 跨平台 GPU 节点实测扩展**：
-   * Apple Silicon（M1 Max Metal）已完成合成双人热词与 24 分钟真实会议长录音基准（综合 **RTF ≈ 0.026x**，远低于 `server` 5 分钟超时门槛）；后续可在 Linux NVIDIA CUDA / Vulkan 与 Windows 节点补充实机吞吐基线。
+2. **`apps/local-infer` 平台边界与后续评估**：
+   * 当前 MLX 栈已在 Apple Silicon（M1 Max Metal）完成 8 分钟 / 20 分钟多说话人会议基准（`8bit` RTF `0.18–0.20×`，`4bit` RTF `0.13–0.15×`，远低于 `server` 10 分钟单窗超时门槛）；该栈原生依赖 Apple MLX 仅支持 macOS Apple Silicon，Linux / Windows 环境建议通过 `apps/server` 对接云端 ASR 或外部 OpenAI 兼容 ASR 服务。

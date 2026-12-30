@@ -17,7 +17,7 @@
 
 ## Step 1：自动环境探测脚本
 
-在目标宿主机执行以下只读探测脚本（一次性采集 OS/CPU 架构、内存、GPU/Metal、`ffmpeg`、`docker`、`go`、`cargo`、`tailscale` 与端口占用情况）：
+在目标宿主机执行以下只读探测脚本（一次性采集 OS/CPU 架构、内存、GPU/Metal、`ffmpeg`、`uv`、`docker`、`go`、`cargo`、`tailscale` 与端口占用情况）：
 
 ### macOS / Linux（bash/zsh）
 
@@ -41,7 +41,7 @@ else
   fi
 fi
 
-for cmd in ffmpeg ffprobe docker go cargo tailscale curl; do
+for cmd in ffmpeg ffprobe uv docker go cargo tailscale curl; do
   if command -v "$cmd" >/dev/null 2>&1; then
     echo "CMD_${cmd}: YES ($(command -v "$cmd"))"
   else
@@ -67,7 +67,7 @@ for port in 4327 8090; do
 done
 ```
 
-> **Windows (PowerShell) 等价探测**：使用 `[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture`、`Get-CimInstance Win32_ComputerSystem`、`Get-Command ffmpeg,docker,go,cargo,tailscale -ErrorAction SilentlyContinue` 与 `Get-NetTCPConnection -LocalPort 4327,8090 -State Listen -ErrorAction SilentlyContinue`。
+> **Windows (PowerShell) 等价探测**：使用 `[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture`、`Get-CimInstance Win32_ComputerSystem`、`Get-Command ffmpeg,uv,docker,go,cargo,tailscale -ErrorAction SilentlyContinue` 与 `Get-NetTCPConnection -LocalPort 4327,8090 -State Listen -ErrorAction SilentlyContinue`。
 
 ---
 
@@ -78,7 +78,7 @@ done
 ```markdown
 已完成本机环境探测：
 - 系统与架构：<OS_ARCH>｜内存：<RAM_GB> GB｜加速硬件：<GPU>
-- 关键工具：ffmpeg=<YES/NO>、docker=<YES/NO>、go=<YES/NO>、cargo=<YES/NO>、tailscale=<YES/NO>
+- 关键工具：ffmpeg=<YES/NO>、uv=<YES/NO>、docker=<YES/NO>、go=<YES/NO>、cargo=<YES/NO>、tailscale=<YES/NO>
 - 端口状态：4327=<FREE/IN_USE>（heard 服务端）、8090=<FREE/IN_USE>（local-infer 推理节点）
 
 请从以下三档转写与校准方案中选择（档位 3 可直接叠加在档位 1 或 2 之上）：
@@ -86,7 +86,7 @@ done
 | 档位 | 方案 | 硬件要求 | 估算月成本（日均 1–2h 会议） | 隐私边界 | 中文/中英混说效果 |
 | --- | --- | --- | --- | --- | --- |
 | **档位 1（省心纯云端）** | `apps/server` + 火山引擎 **Seed-ASR 2.0** (`volc.seedasr.auc`) | 任意 1C1G / 2C2G 机器或个人电脑，无需 GPU | 约 **15–21 元/月**（按量计费） | 音频经 HTTPS Base64 直传火山引擎，无需公网对象存储 | 国内直连免代理，原生中英混说、场内说话人分离、词级时间戳与热词 |
-| **档位 2（隐私纯本地）** | 档位 1 底座 + `apps/local-infer` + 官方预编译 **CrispASR v0.8.61**（`VibeVoice-ASR Q4_K_M` + `Qwen3-ForcedAligner`） | 建议 Apple Silicon Mac (≥ 16 GB 统一内存) 或 NVIDIA GPU (≥ 8 GB 显存)；磁盘需 ~6 GB | **0 元转写费**（仅电费） | 音频完全不出本机 / 私网（VPS 场景经 Tailscale 私有隧道调用） | 本地高质量中英混说 + 原生说话人分离 + 词级时间戳 |
+| **档位 2（隐私纯本地）** | 档位 1 底座 + `apps/local-infer`（`uv` + FastAPI + `mlx-audio`，默认 `VibeVoice-ASR-8bit` + `Qwen3-ForcedAligner-0.6B-bf16`） | Apple Silicon Mac（推荐 ≥ 16 GB 统一内存，20 分钟单遍直出推荐 ≥ 24 GB）；磁盘需 ~11.3 GB（改 `4bit` 约 ~7.5 GB） | **0 元转写费**（仅电费） | 音频完全不出本机 / 私网（VPS 场景经 Tailscale 私有隧道调用） | 原生 MLX + Metal 满速推理，高质量中英混说 + 原生说话人分离 + BF16 词级时间戳 |
 | **档位 3（顶配音频精校，可叠加）** | 在档位 1 或 2 之上开启 **多模态带音频稀疏校准** (`correction.audio_grounded: true`) | 与基础档位相同，无需额外本地算力 | 按多模态 LLM 音频输入计费（`manual` 按需模式可仅对重要会议触发） | 4 分钟 16kHz Ogg Opus 音频窗发往所选多模态模型 | 锁定前置 ASR 时间戳与说话人，边听原声边修专有名词与远场含糊句 |
 
 请只回复以下 2 个问题即可开始自动安装：
@@ -189,12 +189,14 @@ curl -fsS http://127.0.0.1:4327/api/v1/voiceprint/status \
 
 #### 1. 安装 `heard-local-infer`
 
+若目标 Mac 尚未安装 `uv` 或 `ffmpeg`，先执行 `brew install uv ffmpeg`。推荐直接从 Git 仓库子目录免 clone 安装（若已在本地 clone 了仓库，也可改用 `uv tool install --force ./apps/local-infer`）：
+
 ```bash
-uv tool install --force ./apps/local-infer
+uv tool install --force "git+https://github.com/tiaot33/heard.git#subdirectory=apps/local-infer"
 heard-local-infer --version
 ```
 
-- **命令位置**：`~/.local/bin/heard-local-infer`（独立隔离虚拟环境，原生启用 Apple MLX + Metal）。
+- **命令位置**：`~/.local/bin/heard-local-infer`（独立隔离虚拟环境，原生启用 Apple MLX + Metal；如命令未在 `PATH` 中，先确保 `~/.local/bin` 已加入 `PATH` 或执行 `uv tool update-shell`）。
 
 #### 2. 默认模型栈与架构/许可证核对
 
@@ -370,7 +372,7 @@ echo "UPLOAD_RESP: ${UPLOAD_RESP}"
 | Seed-ASR 测试返回 **403** (`45000030`) | 账号未开通 `volc.seedasr.auc` 或配额耗尽 | 在火山引擎语音技术控制台开通「大模型录音文件识别 2.0」或检查高阶参数中的 `resource_id` |
 | `local-infer` 提示 `connection refused` 或离线 | 推理服务未启动、监听地址不对或防火墙拦截 | 先在推理机执行 `curl -fsS http://127.0.0.1:8090/healthz`；跨机部署确认 Tailscale 在线且 `listen_addr` 绑定了 `100.x.y.z:8090` |
 | `heard-local-infer` 启动直接退出码 `2` | 未知 YAML 键，或非回环监听地址未配 `auth.api_key` | 查看 stderr 具体字段名；绑定 `0.0.0.0` / Tailscale IP 时必须设置 `auth.api_key` |
-| `local-infer` 下载 GGUF / CrispASR 超时 | HuggingFace 或 GitHub 直连慢 | 设置 `HF_ENDPOINT=https://hf-mirror.com`；离线环境将 `models.auto_download: false` 并手动预置 `crispasr` 与 GGUF 权重 |
+| `local-infer` 下载 MLX 模型超时 | HuggingFace 直连慢或断流 | 设置 `HF_ENDPOINT=https://hf-mirror.com`；离线环境将 `models.auto_download: false` 并提前将 HuggingFace 权重快照放入 `~/.cache/huggingface/hub/`（或将 `models.asr_model` / `models.aligner_model` 指向本地模型目录） |
 | 档位 3 测试提示**不支持 `input_audio`** | 所填模型为纯文本模型（如 `deepseek-chat`、`gpt-4o-mini`）或不支持 Ogg Opus | 展开档位 3「单独覆盖精校模型」，改填支持 Ogg Opus 音频输入的多模态模型（如通过 Gemini / OpenRouter 使用 `gemini-2.5-flash` / `gemini-2.5-pro`） |
 | Web 端某些字段显示 **「环境变量锁定」** 且置灰 | 启动时通过 `HEARD_*` 环境变量或 `--flag` 强锁定 | 如需改由 Web 管理台动态切换，从 `docker-compose.yml` / 启动脚本中移除对应 `HEARD_*` 变量后重启一次即可解锁 |
 | `apps/server` 提示 `auth_token` 权限错误 | `auth_token` 文件权限过宽或为符号链接 | 确保 `<data-dir>/auth_token` 为普通文件且执行 `chmod 600 <data-dir>/auth_token` |

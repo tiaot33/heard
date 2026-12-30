@@ -4,9 +4,9 @@
   macOS LaunchAgent template for heard-local-infer (Apple Silicon MLX).
 
   Install:
-    1. Sync the isolated uv environment inside apps/local-infer:
-         (cd /path/to/heard/apps/local-infer && uv sync)
-       Or install as a uv tool:
+    1. Install heard-local-infer as an isolated uv tool (no full repo clone required):
+         uv tool install --force "git+https://github.com/tiaot33/heard.git#subdirectory=apps/local-infer"
+       Or from a local checkout:
          uv tool install --force /path/to/heard/apps/local-infer
     2. For same-machine loopback (127.0.0.1:8090), no config file is required.
        For cross-host (Tailscale / LAN), create ~/.config/heard-local-infer/config.yaml (chmod 600)

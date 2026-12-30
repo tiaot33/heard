@@ -13,11 +13,11 @@
 
 | 工具 | 版本要求 | 使用组件 | 说明 |
 | --- | --- | --- | --- |
-| **Rust（`rustup`）** | `1.97+`（满足全仓；`apps/local-infer` 最低 `1.92+`，`apps/desktop` 需 `edition = "2024"`） | `apps/recorder`、`apps/desktop`、`apps/local-infer` | 需安装 `clippy`；在 macOS/Linux 做 Windows 交叉检查需 `rustup target add x86_64-pc-windows-gnu` |
+| **Rust（`rustup`）** | `1.97+`（`apps/desktop` 需 `edition = "2024"`） | `apps/recorder`、`apps/desktop` | 需安装 `clippy`；在 macOS/Linux 做 Windows 交叉检查需 `rustup target add x86_64-pc-windows-gnu` |
 | **Go** | `1.27.3+` | `apps/server` | 代码依赖 Go 1.27 标准库特性（`encoding/json/v2`、`uuid`、`errors.AsType`、`os.OpenRoot` 等）；默认 `CGO_ENABLED=0` |
 | **`ffmpeg` / `ffprobe`** | 任意现行稳定版 | `apps/server`、`apps/local-infer`、`tools/onnx-helper` | 用于双轨拆声道、压缩音频解码、容器时间探测与静音回退 |
-| **Python 3 + `uv`** | Python `3.11+` | `apps/desktop/scripts/check-licenses.py`、`apps/server/tools/onnx-helper` | 许可证红线审计、ONNX Helper 单测与阶段 0 声纹标定脚本 |
-| **Docker（可选）** | 支持多阶段构建与 Compose v2 | `apps/server`、`apps/local-infer` | 构建低配 VPS 统一 Debian 镜像（`apps/server/Dockerfile`）与 Linux CPU/CUDA 推理镜像（`apps/local-infer/Dockerfile`） |
+| **Python 3 + `uv`** | Python `3.11+` | `apps/local-infer`、`apps/desktop/scripts/check-licenses.py`、`apps/server/tools/onnx-helper` | Apple Silicon MLX 本地推理服务、许可证红线审计、ONNX Helper 单测与阶段 0 声纹标定脚本 |
+| **Docker（可选）** | 支持多阶段构建与 Compose v2 | `apps/server` | 构建低配 VPS 统一 Debian 镜像（`apps/server/Dockerfile`） |
 
 > **Windows 目标编译栈大小**：无论是 Windows 本机编译还是 macOS/Linux 交叉检查 `apps/desktop`，都必须设置 `RUST_MIN_STACK=268435456`（256 MiB），否则 `nsh-platform-windows` / `windows` crate 类型检查会栈溢出。
 
@@ -33,12 +33,12 @@ heard/
 ├── contracts/                 # 跨组件强契约（ingest-meta.schema.json、mcp-tools.md）
 ├── docs/                      # 整仓核心 4 篇文档（usage/configuration/development/architecture）+ 专题/ADR/调研档案
 ├── packages/skill/            # 外部 AI Agent 规范（SKILL.md）
-├── .github/workflows/         # 桌面端 CI/发布（desktop-*.yml）与服务端 GHCR 发布（server-release.yml）
+├── .github/workflows/         # 桌面端 CI/发布（desktop-*.yml）、服务端 GHCR 发布（server-release.yml）与本地推理 CI（local-infer-ci.yml）
 └── apps/
     ├── recorder/              # 独立 Rust crate（heard-recorder CLI + heard_recorder 库）
     ├── desktop/               # 独立 Rust workspace（单向依赖 ../recorder + nsh =0.9.0）
     ├── server/                # 独立 Go module（CGO_ENABLED=0）+ tools/onnx-helper（独立 Python 工程）
-    └── local-infer/           # 独立 Rust crate（零业务依赖，仅遵守 OpenAI 兼容协议）
+    └── local-infer/           # 独立 Python uv 工程（Apple Silicon MLX，零业务依赖，仅遵守 OpenAI 兼容协议）
 ```
 
 **编译期依赖关系**：全仓唯一的跨组件代码依赖是 **`apps/desktop` → `apps/recorder`（库目标 `heard_recorder`）**；其余组件之间一律只通过 HTTP / JSON / CLI 契约交互。
@@ -123,7 +123,7 @@ cargo run --manifest-path apps/desktop/Cargo.toml -- \
 | **修改音频上报元数据（`ingest-meta.schema.json`）** | `contracts/ingest-meta.schema.json` → `apps/recorder/src/meta.rs` → `apps/server/internal/ingest/`（校验与解析）→ `apps/server/internal/web/`（手动上传前端） |
 | **修改 `RecorderConfig` 字段或校验规则** | `apps/recorder/src/cli.rs` & `runtime.rs` → `apps/desktop/src/model.rs` & `main.rs` & `i18n.rs` → `apps/recorder/docs/configuration.md` & `apps/desktop/docs/configuration.md` |
 | **修改 MCP 工具参数或返回结构** | `apps/server/internal/service/` & `internal/mcp/` → `contracts/mcp-tools.md` → `packages/skill/SKILL.md` → `apps/server/docs/configuration.md` |
-| **修改 OpenAI 兼容 ASR 协议或 `model` 路由规则** | `apps/server/internal/provider/openai_asr.go` → `apps/local-infer/src/server.rs` & `tests/go_compat.rs` → `docs/configuration.md` & `docs/local-infer-architecture.md` |
+| **修改 OpenAI 兼容 ASR 协议或 `model` 路由规则** | `apps/server/internal/provider/openai_asr.go` → `apps/local-infer/heard_local_infer/server.py` & `tests/test_go_compat.py` → `docs/configuration.md` & `docs/local-infer-architecture.md` |
 | **新增或升级依赖（Rust / Go / Python）** | 核查是否违反全栈 MIT / Apache-2.0 / BSD 许可证红线；涉及 `apps/desktop` 或 `apps/recorder` 时必须运行 `python3 apps/desktop/scripts/check-licenses.py` |
 
 ---
@@ -141,4 +141,4 @@ cargo run --manifest-path apps/desktop/Cargo.toml -- \
 | **`apps/desktop`** | `Heard-<ver>-macos-arm64.dmg`、`Heard-<ver>-windows-x64-setup.exe`、`Heard-<ver>-windows-x64-portable.zip`、`SHA256SUMS.txt` | 更新 `apps/desktop/Cargo.toml` 版本并推送 `v<ver>` Tag 触发 `.github/workflows/desktop-release.yml`（支持 `workflow_dispatch` 试跑） | [`apps/desktop/docs/development.md`](../apps/desktop/docs/development.md#6-github-actions-ci-与发版流程) |
 | **`apps/recorder`** | 无头二进制 `heard-recorder` / macOS `HeardRecorder.app` | `cargo build --release` 或 `./apps/recorder/scripts/bundle-macos-app.sh` | [`apps/recorder/docs/development.md`](../apps/recorder/docs/development.md) |
 | **`apps/server`** | 多架构 `CGO_ENABLED=0` 静态二进制、GHCR 多架构统一镜像（`ghcr.io/tiaot33/heard-server:latest`，`:onnx` 为过渡别名） | 推送 `v*` Tag 或手动触发 `.github/workflows/server-release.yml` 自动推 GHCR；本地可用 `apps/server/Makefile` 与 `docker compose up -d --build` | [`apps/server/docs/development.md`](../apps/server/docs/development.md) |
-| **`apps/local-infer`** | 单二进制 `heard-local-infer`、macOS LaunchAgent、Linux CPU/CUDA Docker 镜像（零 ONNX） | `cargo build --release` 与 `apps/local-infer/Dockerfile`（`CRISPASR_LANE=cpu\|cuda`） | [`apps/local-infer/docs/development.md`](../apps/local-infer/docs/development.md) |
+| **`apps/local-infer`** | Python `uv` 工具包（`heard-local-infer`）、Wheel/sdist 归档、macOS LaunchAgent（零 ONNX，仅 Apple Silicon Mac） | `uv tool install --force "git+https://github.com/tiaot33/heard.git#subdirectory=apps/local-infer"`（免 clone 直装）或 `cd apps/local-infer && uv build` | [`apps/local-infer/docs/development.md`](../apps/local-infer/docs/development.md) |

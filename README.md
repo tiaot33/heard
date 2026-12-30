@@ -2,7 +2,7 @@
 
 `heard` 是一套**个人全场景语音记忆系统**：电脑端安静地双轨采集会议声音并自动上传，轻量 Go 服务端在单文件 SQLite 中完成转写、校对、跨设备去重、跨场声纹识别、摘要统计与混合检索，最后通过 **Streamable HTTP MCP** 与 **`SKILL.md`** 把语音记忆开放给你的 AI 助手，并通过内置离线 Web 管理台承接人工审阅与原声回听。
 
-> **让 AI 助手全自动帮你安装**：把 [`docs/ai-install.md`](docs/ai-install.md) 直接发给 Claude Code / Antigravity / Codex / Cursor，AI 会先自动探测你的硬件与依赖，再给出三档转写方案对照表（纯云端 Seed-ASR 2.0 / 纯本地 CrispASR / 顶配音频精校），你只需回答 2 个问题即可全自动完成部署与端到端验收。
+> **让 AI 助手全自动帮你安装**：把 [`docs/ai-install.md`](docs/ai-install.md) 直接发给 Claude Code / Antigravity / Codex / Cursor，AI 会先自动探测你的硬件与依赖，再给出三档转写方案对照表（纯云端 Seed-ASR 2.0 / 纯本地 MLX / 顶配音频精校），你只需回答 2 个问题即可全自动完成部署与端到端验收。
 
 ---
 
@@ -16,7 +16,7 @@ flowchart LR
     Ext["外部音频源\n录音豆 / 语音备忘录 / 同步目录"]
     Srv["apps/server (Go 静态二进制)\n收件箱 · 处理流水线 · SQLite 记忆库\n跨场声纹 · MCP · 离线 Web 管理台"]
     Cloud["云端 API\nASR / Embedding / LLM"]
-    Infer["apps/local-infer (可选, Rust)\n本地 ASR + 场内说话人分离"]
+    Infer["apps/local-infer (可选, Python MLX)\n本地 ASR + 场内说话人分离"]
     AI["外部 AI 客户端\nMCP + packages/skill/SKILL.md"]
     Web["个人浏览器\nWeb 管理台"]
 
@@ -37,7 +37,7 @@ flowchart LR
 | [`apps/desktop`](apps/desktop/README.md) | 跨平台原生菜单栏/托盘与设置端（单进程内嵌采集引擎） | Rust + `longbridge/nsh` 0.9.0（零 WebView） | **macOS Apple Silicon (14.4+) 已实机验证**；Windows x64 完成交叉检查与打包流水线，**尚未真机实测** |
 | [`apps/recorder`](apps/recorder/README.md) | 无头命令行双轨内录器与核心采集库 `heard_recorder` | Rust（CoreAudio Process Tap / WASAPI） | **macOS (14.4+) 已实机验证**（含 AirPods HFP 自愈）；Windows 完成单测与交叉检查，**尚未真机实测** |
 | [`apps/server`](apps/server/README.md) | 统一服务端（收件箱、处理流水线、自闭环跨场声纹、SQLite 混合检索、MCP、离线 Web 管理台） | Go 1.27.3（`CGO_ENABLED=0`）+ 可选轻量 Python ONNX Helper | **核心全链路与安克 `lark-cli` 同步已实测**；Plaud V2 真实绑定设备账号同步待补测；声纹生产阈值需用个人音频离线标定 |
-| [`apps/local-infer`](apps/local-infer/README.md) | 可选本地重算力推理服务（被动监听端口，替代云端 ASR + 场内分离） | Rust + 托管官方预编译 `CrispASR` `v0.8.61`（默认 `VibeVoice-ASR` + `Qwen3-ForcedAligner` + ONNX VAD/声纹） | **Apple Silicon (M1 Max Metal) 实机基准与 `apps/server` 联调已验证**；Linux CUDA/Vulkan 与 Windows **尚未真机长录音基准实测** |
+| [`apps/local-infer`](apps/local-infer/README.md) | 可选本地重算力推理服务（被动监听端口，替代云端 ASR + 场内分离） | 极简 Python（`uv` + FastAPI + 隔离 `mlx-audio` Worker；默认 `VibeVoice-ASR-8bit` + `Qwen3-ForcedAligner-0.6B-bf16`，零 ONNX） | **Apple Silicon (M1 Max Metal) 实机基准与 `apps/server` 联调已验证**（仅支持 macOS Apple Silicon） |
 | [`packages/skill`](packages/skill/SKILL.md) | 供外部 AI Agent 加载的语音记忆查询、草稿提议与热词维护规范 | Markdown (`SKILL.md`) | **已随 `apps/server` MCP 7 工具对齐** |
 
 **已知边界与暂缓项**：
@@ -94,7 +94,7 @@ open /tmp/heard-dist/Heard.app
 
 ### 4. 可选：接入本地 ASR 推理节点（`apps/local-infer`）
 
-如需省去云端转写费用或确保音频不出私网，可在 Apple Silicon Mac 或 GPU 主机上启动 `heard-local-infer`（默认监听 `127.0.0.1:8090`）：同机部署由 `apps/server` 自动探测连接，跨机部署在 Web 管理台「方案配置 → 档位 2」或 **`apps/server/config.yaml`** 的顶层 `local_infer.url` / `local_infer.api_key` 中配置即可。完整双端配置步骤见 [`apps/local-infer/docs/usage.md`](apps/local-infer/docs/usage.md)。
+如需省去云端转写费用或确保音频不出私网，可在 Apple Silicon Mac 上通过 `uv tool install --force "git+https://github.com/tiaot33/heard.git#subdirectory=apps/local-infer"` 安装并启动 `heard-local-infer`（默认监听 `127.0.0.1:8090`）：同机部署由 `apps/server` 自动探测连接，跨机部署在 Web 管理台「方案配置 → 档位 2」或 **`apps/server/config.yaml`** 的顶层 `local_infer.url` / `local_infer.api_key` 中配置即可。完整双端配置步骤见 [`apps/local-infer/docs/usage.md`](apps/local-infer/docs/usage.md)。
 
 ---
 

@@ -14,16 +14,24 @@
 
 ## 1. 安装
 
-推荐使用 `uv tool install` 将 `heard-local-infer` 安装到 `~/.local/bin/heard-local-infer`（独立隔离虚拟环境，不污染系统 Python）：
+推荐使用 `uv tool install` 将 `heard-local-infer` 安装到 `~/.local/bin/heard-local-infer`（独立隔离虚拟环境，不污染系统 Python；若 `~/.local/bin` 尚未加入 `PATH`，执行一次 `uv tool update-shell` 即可）：
+
+**免 clone 直接从 Git 安装（推荐，适合在独立推理机部署）**：
 
 ```bash
-uv tool install --force ./apps/local-infer
+# 安装主分支最新代码（如需锁定发布版本，改为 ...heard.git@v0.1.5#subdirectory=apps/local-infer）
+uv tool install --force "git+https://github.com/tiaot33/heard.git#subdirectory=apps/local-infer"
 heard-local-infer --version
 ```
 
-或直接在项目目录内运行：
+**已 clone 仓库时从本地源码安装或运行**：
 
 ```bash
+# 从本地源码安装为全局命令（未改版本号重装时可加 --reinstall-package heard-local-infer，开发期可用 -e/--editable）
+uv tool install --force ./apps/local-infer
+heard-local-infer --version
+
+# 或直接在项目目录内运行
 cd apps/local-infer
 uv sync
 uv run heard-local-infer --version

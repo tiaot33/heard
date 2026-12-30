@@ -20,7 +20,7 @@
 | --- | --- | --- | --- |
 | **方案 A：单机全本机试用** | `apps/server` + `apps/desktop`（+ 可选 `apps/local-infer`）全跑在个人 Mac / 主机 | 快速体验完整链路、本地调试，不暴露任何公网端口 | 一台 macOS 14.4+ 或 Windows 10/11 电脑（Windows 端尚未实机实测） |
 | **方案 B：低配 VPS + 电脑桌面端（主力推荐）** | `apps/server` 跑在 1C1G / 2C2G 公网 VPS；`apps/desktop` 跑在日常工作电脑；转写与摘要调云端 API | 7×24 全天候收录（支持录音豆自动拉取、手机随时查 MCP），电脑合盖不影响检索 | 1 台低配 VPS + 域名/HTTPS 反代 + 云端 ASR/LLM/Embedding API Key |
-| **方案 C：公网 VPS + 家里本地推理节点（零转写费）** | 在方案 B 基础上，把家里 Apple Silicon Mac / GPU 主机跑起 `apps/local-infer`，通过 Tailscale / WireGuard 私有隧道与 VPS 互联 | 省去云端 ASR 按量费用、敏感音频不出私网，同时保留公网 VPS 的 7×24 收录与 MCP | 方案 B 基础上增加闲置 Mac/GPU 主机，并在 VPS 与该主机上安装 Tailscale 或 WireGuard |
+| **方案 C：公网 VPS + 家里本地推理节点（零转写费）** | 在方案 B 基础上，把家里 Apple Silicon Mac 跑起 `apps/local-infer`，通过 Tailscale / WireGuard 私有隧道与 VPS 互联 | 省去云端 ASR 按量费用、敏感音频不出私网，同时保留公网 VPS 的 7×24 收录与 MCP | 方案 B 基础上增加一台 Apple Silicon Mac（推荐 ≥ 16 GB 统一内存），并在 VPS 与该 Mac 上安装 Tailscale 或 WireGuard |
 | **方案 D：无头命令行采集** | 用 `apps/recorder` 替代 `apps/desktop` | 只需要命令行脚本或后台 `daemon`，不需要图形托盘与设置窗 | 同方案 A/B/C，按 [`apps/recorder/docs/usage.md`](../apps/recorder/docs/usage.md) 替换第 3 步 |
 
 > **先记住两条网络方向（最容易配反）**：
@@ -128,23 +128,32 @@ curl -fsS http://127.0.0.1:4327/healthz
 
 ## 5. 第四步（可选）：部署本地 ASR 推理节点（`apps/local-infer`）
 
-采用**方案 C**（或方案 A 中想用本机 Apple Silicon / GPU 跑免费离线转写）时，按**先推理端、后服务端**的两步顺序配置：
+采用**方案 C**（或方案 A 中想用本机 Apple Silicon Mac 跑免费离线转写）时，按**先推理端、后服务端**的两步顺序配置（推理节点需安装 `uv` 与 `ffmpeg`，即 `brew install uv ffmpeg`）：
 
 ### 5.1 在 Apple Silicon Mac 推理节点启动 `heard-local-infer`
 
-- **同机零配置（场景 1）**：在 Apple Silicon Mac 上运行 `uv tool install --force ./apps/local-infer && heard-local-infer`（0 参数、0 配置文件），默认监听 `127.0.0.1:8090` 并免 `api_key`；本机 `heard serve` 会自动安全探测并连接，无需任何配置。
-- **跨机部署（场景 2：VPS / PVE + 家里 Mac）**：安装并在 Mac 推理节点准备 `~/.config/heard-local-infer/config.yaml`（启动自动发现，无需传 `--config`）：
+支持**免 clone 直接从 Git 安装**（适合只跑推理节点的 Mac）；若已在本地 clone 仓库，也可改为 `uv tool install --force ./apps/local-infer`：
+
+- **同机零配置（场景 1）**：在 Apple Silicon Mac 上安装并直接启动（0 参数、0 配置文件），默认监听 `127.0.0.1:8090` 并免 `api_key`；本机 `heard serve` 会自动安全探测并连接，无需任何配置：
 
 ```bash
-uv tool install --force ./apps/local-infer
-mkdir -p ~/.config/heard-local-infer
-cp apps/local-infer/config.example.yaml ~/.config/heard-local-infer/config.yaml
-chmod 600 ~/.config/heard-local-infer/config.yaml
+uv tool install --force "git+https://github.com/tiaot33/heard.git#subdirectory=apps/local-infer"
+HF_ENDPOINT=https://hf-mirror.com heard-local-infer
 ```
 
-编辑**推理节点上的** `~/.config/heard-local-infer/config.yaml`：
-- `server.listen_addr`：同机默认 `"127.0.0.1:8090"`；跨机填**推理节点本机**的 Tailscale / 局域网地址（如 `"100.x.y.z:8090"` 或 `"0.0.0.0:8090"`，**切勿暴露到公网**）。
-- `auth.api_key`：非回环地址部署时必填一把独立随机密钥。
+- **跨机部署（场景 2：VPS / PVE + 家里 Mac）**：安装后在 Mac 推理节点创建 `~/.config/heard-local-infer/config.yaml`（启动自动发现，无需传 `--config`）：
+
+```bash
+uv tool install --force "git+https://github.com/tiaot33/heard.git#subdirectory=apps/local-infer"
+mkdir -p ~/.config/heard-local-infer
+cat > ~/.config/heard-local-infer/config.yaml <<'EOF'
+server:
+  listen_addr: "100.x.y.z:8090" # 填推理节点本机的 Tailscale / 局域网 IP（切勿暴露公网）
+auth:
+  api_key: "replace-with-local-infer-secret" # 非回环监听必填独立随机密钥
+EOF
+chmod 600 ~/.config/heard-local-infer/config.yaml
+```
 
 启动并验证：
 
@@ -207,7 +216,7 @@ local_infer:
 | **长录音上传失败或报 `413`** | 同时检查三处上限：反向代理请求体上限（Nginx `client_max_body_size`）、`apps/server` 的 `server.max_upload_bytes`（默认 512 MiB），以及若启用了 `local-infer`，其 `server.max_upload_bytes`（默认 512 MiB）和 6 小时解码上限。 |
 | **录音成功入库但长期没有逐字稿** | 打开 Web 管理台「任务与同步」查看任务状态与 `last_error`：若未配置 ASR（`disabled`），请在 Web「方案配置」选择档位 1（Seed-ASR 2.0）或档位 2（`local-infer`）；若对接 `local-infer` 提示连接拒绝或鉴权失败，核对 `apps/server` 的 `local_infer.url` / `local_infer.api_key`（或 Web 档位 2 配置）与推理节点 `heard-local-infer` 的 `server.listen_addr` / `auth.api_key` 成对一致。 |
 | **接 `local-infer` 时没有区分说话人或热词不生效** | 确认已通过顶层 `local_infer.url` / `local_infer.api_key`（或 Web「方案配置」档位 2，同机零配置自动探测）接入——该路径自动启用 `diarized_json` 说话人分离与热词透传，无需手写 `asr.model`。仅在手动走旧版 `asr.provider: openai_compat` 兼容接入时，才需确保 `asr.model` 包含 `"diarize"` 且不以 `"gpt-4o-transcribe-diarize"` 开头。 |
-| **接 `local-infer` 时纯 CPU 节点偶发转写超时** | `apps/server` 单次 ASR HTTP 超时默认 5 分钟；纯 CPU 推理慢于 45 分钟切片预算，请将 `apps/server/config.yaml` 中的 `vad.max_episode_duration` 调小至 `15m` 或 `20m`。 |
+| **接 `local-infer` 时长录音转写超时或显存紧张** | `apps/server` 对接 `local-infer` 默认单窗切分 `10m`、单次 HTTP 超时 `10m`；若为 16 GB 统一内存 Mac 或想提速，可在 `~/.config/heard-local-infer/config.yaml` 将 `models.asr_model` 改为 `mlx-community/VibeVoice-ASR-4bit`，或在 `apps/server` 适当调小 `vad.max_episode_duration`。 |
 | **录音里只有自己声音、对方是静音** | macOS 检查「隐私与安全性 → 录屏与系统录音」是否勾选 Heard（ad-hoc 版本覆盖升级后需重授）；Windows 若出现极端冲突告警，切网页版会议客户端或改用有线/USB 耳机。 |
 | **同一场会录音豆和电脑端（或多个录音豆）都录了，界面只看到一条** | 这是正常的转写后跨设备文本去重无损折叠（双轨优先，无双轨时多个外部源按完整度自动择优为主会话）：在 Web 管理台勾选「显示重复副本」或进入主会话详情即可查看关联副本，必要时可一键点击「取消折叠」。 |
 | **会话详情提示「检测到较明显外放回声串轨」** | 电脑端外放开会时远端语音串入了本地麦克风，服务端已自动去重左轨回声台词（不影响原音频与发言统计），建议下次开会佩戴耳机。 |

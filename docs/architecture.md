@@ -48,7 +48,7 @@ flowchart LR
 
     subgraph Compute["可切换推理算力层（二选一 / 混用）"]
         CloudAPI["云端 API（默认）\nOpenAI 兼容 / Deepgram ASR\nEmbedding / LLM"]
-        LocalInfer["apps/local-infer（可选, Rust）\n被动监听端口：本地 ASR + 场内分离\n(CrispASR v0.8.61：VibeVoice-ASR + Qwen3-ForcedAligner)"]
+        LocalInfer["apps/local-infer（可选, Python MLX）\n被动监听端口：本地 ASR + 场内分离\n(VibeVoice-ASR-8bit + Qwen3-ForcedAligner-bf16)"]
     end
 
     subgraph L4["4. 消费层"]
@@ -78,7 +78,7 @@ flowchart LR
 | **`apps/recorder`**（Rust） | macOS / Windows 双轨内录、会议感知与黑名单、可选内存预录（默认关闭）、60s 切片、WAV / 48 kbps 独立双轨 Ogg Opus 封存、`outbox` 离线续传、本机 Unix Socket / Named Pipe 控录、`heard_recorder` 复用库 | 转写、声纹、LLM、数据库、搜索、图形界面 | 上报契约：[ingest-meta.schema.json](../contracts/ingest-meta.schema.json)<br>内部架构：[apps/recorder/docs/architecture.md](../apps/recorder/docs/architecture.md) |
 | **`apps/desktop`**（Rust） | 单进程内嵌 `heard_recorder`，提供 macOS 菜单栏 / Windows 系统托盘、一键启停、自动检测开关、队列查看、原生配置窗与平台权限引导 | 转写、LLM、数据库、搜索；反向不向 `apps/recorder` 引入 GUI 依赖 | 共享 `apps/recorder` 的 `config.json` 与本机 IPC<br>内部架构：[apps/desktop/docs/architecture.md](../apps/desktop/docs/architecture.md) |
 | **`apps/server`**（Go + `tools/onnx-helper`） | 统一收件箱、硬件拉取（安克 / Plaud）、长录音 VAD 切分、转写/校对/切块/摘要编排、转写后跨设备文本去重折叠、自闭环跨场声纹识别、SQLite 混合检索、Streamable HTTP MCP、极薄离线 Web 管理台 | 电脑音频采集、重型本地 ASR 推理、查询/运维 CLI、`stdio` MCP | MCP 契约：[mcp-tools.md](../contracts/mcp-tools.md)<br>内部架构：[apps/server/docs/architecture.md](../apps/server/docs/architecture.md) |
-| **`apps/local-infer`**（Rust） | 被动监听 HTTP 端口，托管官方预编译 `CrispASR v0.8.61`（默认 `VibeVoice-ASR` + `Qwen3-ForcedAligner`）与 ONNX `Silero VAD` / 无状态 `WeSpeaker` 声纹，执行本地 ASR + 场内说话人分离并输出匿名 `spk_0 / spk_1` | 主动连接 `apps/server`、访问 SQLite、保存原始音频/逐字稿、跨场声纹底库匹配 | 协议：OpenAI 兼容 `POST /v1/audio/transcriptions`（`verbose_json` / `diarized_json`）<br>内部架构：[apps/local-infer/docs/architecture.md](../apps/local-infer/docs/architecture.md) |
+| **`apps/local-infer`**（Python + MLX） | 被动监听 HTTP 端口，在 Apple Silicon Mac 上通过隔离 `mlx-audio` Worker 运行 `VibeVoice-ASR-8bit`（原生 24 kHz 说话人分离）与可选 `Qwen3-ForcedAligner-0.6B-bf16`（词级对齐），输出匿名 `spk_0 / spk_1` 与单调词级时间戳 | 主动连接 `apps/server`、承载 Silero VAD / WeSpeaker 声纹、访问 SQLite、保存原始音频/逐字稿、跨场声纹底库匹配 | 协议：OpenAI 兼容 `POST /v1/audio/transcriptions`（`verbose_json` / `diarized_json`）、`GET /healthz`、`POST /v1/runtime/unload`<br>内部架构：[apps/local-infer/docs/architecture.md](../apps/local-infer/docs/architecture.md) |
 | **`packages/skill`** | 指导外部 AI Agent 合理分页读取时间轴与逐字稿、强制溯源引用、遵循草稿审批与维护热词表 | 不含可执行代码 | 规范文件：[packages/skill/SKILL.md](../packages/skill/SKILL.md) |
 
 ---
@@ -116,7 +116,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | **拓扑 A：本机一体** | `desktop` + `server`（+ 可选 `local-infer`）全跑在同一台 Mac / 主机 | `desktop` → `127.0.0.1:4327` (`server`)<br>`server` → `127.0.0.1:8090` (`local-infer`) | 个人单机体验、开发调试；零公网暴露、延迟最低 |
 | **拓扑 B：公网低配 VPS + 电脑桌面端（默认推荐）** | `server` 跑在 1C1G / 2C2G 公网 VPS（配 HTTPS 反代）；`desktop` 跑在日常工作电脑；ASR/LLM 走云端 API | `desktop` → `https://<域名>` (`server`)<br>`server` → 云端 API<br>外部 AI / 浏览器 → `https://<域名>` (`server`) | 7×24 全天候收录（含录音豆同步与手机 MCP 访问）；电脑合盖不影响历史查询 |
-| **拓扑 C：公网 VPS + 私有隧道本地推理节点** | `server` 在公网 VPS；`local-infer` 在家里 Mac / GPU 主机；两端经 Tailscale / WireGuard 互联 | `desktop` → `https://<域名>` (`server`)<br>`server` → `http://100.x.y.z:8090` (`local-infer`) | 省去云端 ASR 费用且音频不出私网；**切勿把 `local-infer` 暴露到公网**，其配置中的 `server.listen_addr` 仅绑定虚拟网卡地址且强制设置 `auth.api_key` |
+| **拓扑 C：公网 VPS + 私有隧道本地推理节点** | `server` 在公网 VPS；`local-infer` 在家里 Apple Silicon Mac；两端经 Tailscale / WireGuard 互联 | `desktop` → `https://<域名>` (`server`)<br>`server` → `http://100.x.y.z:8090` (`local-infer`) | 省去云端 ASR 费用且音频不出私网；**切勿把 `local-infer` 暴露到公网**，其配置中的 `server.listen_addr` 仅绑定虚拟网卡地址且强制设置 `auth.api_key` |
 
 > **关键排障提醒**：`apps/local-infer` 配置文件中的 `server.listen_addr` 是它**自己**的监听地址；让 `apps/server` 调用它时，修改的是 **`apps/server/config.yaml`** 中的顶层 `local_infer.url` 与 `local_infer.api_key`（同机默认 `127.0.0.1:8090` 零配置自动探测）。
 
@@ -131,7 +131,7 @@ flowchart TD
 | **`apps/recorder`**（Rust） | macOS：`cidre`（CoreAudio Process Tap）+ `cpal`（麦克风与设备枚举）；Windows：`wasapi`（Process/Device Loopback 与原生 `WindowsMicCapture`）+ `windows`；公共：`ringbuf`、`rubato`、`opus-pure`（48 kbps 独立双轨 Ogg Opus） | 100% MIT / Apache-2.0 / BSD；避开 LGPL MP3 编码器 |
 | **`apps/desktop`**（Rust） | `longbridge/nsh` 精确锁版本 `=0.9.0`（`default-features = false`）+ 内嵌 `heard_recorder` 库 | 零 WebView、零 QuickJS、零 MPL-2.0；CI 通过 `check-licenses.py` 双平台强制门禁 |
 | **`apps/server`**（Go `1.27.3`） | `modernc.org/sqlite`（纯 Go SQLite + WAL + FTS5）、官方 Go MCP SDK、`embed.FS` 纯离线 Web UI、系统 `ffmpeg` / `ffprobe`（子进程调用）、`tools/onnx-helper`（零 PyTorch ONNX Runtime，支持 `onnx.threads` 配置） | `CGO_ENABLED=0` 纯 Go 静态单二进制；不静态链接 `ffmpeg`；统一 `Dockerfile`（`debian:bookworm-slim`）内置 `heard-onnx-helper` 与经 SHA256 校验的 Silero VAD / WeSpeaker 模型 |
-| **`apps/local-infer`**（Rust `1.92+`） | 托管官方预编译 `CrispStrobe/CrispASR` `v0.8.61`（MIT/`ggml`，默认 `VibeVoice-ASR` GGUF + `Qwen3-ForcedAligner-0.6B`）、`axum` / `tokio` | 零 Python、零 ONNX、零 C-ABI FFI；仅暴露 `/v1/audio/transcriptions` 与 `/healthz`；默认 `vibevoice` CLI 子进程每次请求结束即退出归还内存，16 kHz 备选栈托管 `crispasr --server` 并按 `idle_unload_sec` 强杀回收 |
+| **`apps/local-infer`**（Python `3.11+` / `uv`） | `FastAPI`、`uvicorn`、`mlx-audio`（默认 `VibeVoice-ASR-8bit` + `Qwen3-ForcedAligner-0.6B-bf16`）、隔离 Worker 子进程、系统 `ffmpeg`（子进程解码 24 kHz WAV） | 全栈 MIT / Apache-2.0 / BSD，零 ONNX，仅支持 Apple Silicon Mac；仅暴露 `/v1/audio/transcriptions`、`/healthz` 与 `/v1/runtime/unload`；空闲满 `idle_unload_sec` 或客户端断连直接 `SIGKILL` Worker 进程组 100% 归还 GPU/内存 |
 
 ---
 
@@ -169,12 +169,12 @@ flowchart TD
 | --- | --- | --- |
 | **`apps/server`** | 50,000 条 512 维 float32 向量基准集 | 空载 RSS **~19.36 MB**；int8 粗排 + float32 精排检索 p95 **5.58 ms**、峰值 RSS **85.05 MB**；Docker 默认限内存 `512m` + `GOMEMLIMIT=400MiB` |
 | **`apps/desktop`** | macOS Apple Silicon，5 轮 30s 空载 | 全系统总空载 RSS 中位数 **110.69 MB**（实际物理 Footprint **28.70 MB**，**0 个辅助进程**）；设置窗冷开 **20.23 ms** |
-| **`apps/local-infer`** | Apple M1 Max Metal，23m54s 多人会议（`diarized_json`） | 空载与闲置 180 秒卸载后 RSS **~7.7 MB**（Footprint **~2.3 MB**）；端到端耗时 **37.0 s**（综合 **RTF ≈ 0.026x**），峰值 RSS **1348.4 MB** |
+| **`apps/local-infer`** | Apple M1 Max (64 GB) Metal，8m / 20m 多人会议（`diarized_json`） | 空载与闲置 180 秒强杀 Worker 后主 HTTP 进程常驻 **~30 MB**；默认 `8bit` 8 分钟耗时 **86 s**（RTF `0.18×`，峰值显存 13.6 GB）、20 分钟单遍 **242 s**（RTF `0.20×`，峰值显存 17.8 GB）；切 `4bit` 为 63–66 s / 180 s |
 
 ### 尚未实测与暂缓扩展
 
 1. **Windows 真机端到端实测**：`apps/recorder` 的 WASAPI 采集/降级/Named Pipe 与 `apps/desktop` 的 Win32 托盘/高 DPI/IME/安装器目前仅完成单测、交叉编译与打包流水线，待 Windows 10/11 真机验证。
 2. **Plaud V2 真实硬件账号同步**：已完成纯 Go 协议单测与令牌安全托管，待在绑定硬件设备的 Plaud 账号上补测完整增量拉取与令牌刷新。
 3. **跨场声纹模型真实音频标定**：生产开启前建议用个人电脑双轨与录音豆音频通过 `apps/server/tools/onnx-helper/calibrate.py` 标定默认模型与三区间阈值。
-4. **`apps/local-infer` 跨平台 GPU 基准**：Linux NVIDIA CUDA / Vulkan 与 Windows 节点尚缺真实长录音吞吐基线。
+4. **`apps/local-infer` 平台边界**：当前 MLX 栈仅支持 macOS Apple Silicon；Linux / Windows 宿主机部署本地推理暂不覆盖，此类环境请在 `apps/server` 侧选用云端 ASR（如 Seed-ASR 2.0）或兼容 OpenAI 协议的远端 ASR 服务。
 5. **归档静态加密增强**：`apps/server` 的 `archive/` 目录暂未实现应用层加密，依赖宿主机磁盘加密与目录权限。
