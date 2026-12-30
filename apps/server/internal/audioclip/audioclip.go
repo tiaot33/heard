@@ -131,6 +131,47 @@ func BuildExtractSpeechClipArgs(inputPath, outPath string, sourceOffsetMs, sourc
 	)
 }
 
+// SliceAudioStreamCopy extracts [sourceOffsetMs, sourceEndMs) into outPath using fast
+// stream copy (-c:a copy) with timestamps reset to 00:00 so browsers see only the episode
+// duration and support instant HTTP Range seeking without transcoding.
+func SliceAudioStreamCopy(ctx context.Context, ffmpegBin, inputPath, outPath string, sourceOffsetMs, sourceEndMs int64, fastStart bool) error {
+	if sourceEndMs <= sourceOffsetMs {
+		return errors.New("slice requires sourceEndMs > sourceOffsetMs")
+	}
+	if sourceOffsetMs < 0 {
+		sourceOffsetMs = 0
+	}
+	ffmpegBin = cmp.Or(strings.TrimSpace(ffmpegBin), "ffmpeg")
+	args := []string{
+		"-hide_banner",
+		"-loglevel", "error",
+		"-nostdin",
+		"-y",
+		"-ss", FormatFFmpegSeconds(sourceOffsetMs),
+		"-t", FormatFFmpegSeconds(sourceEndMs - sourceOffsetMs),
+		"-i", inputPath,
+		"-vn",
+		"-c:a", "copy",
+	}
+	if fastStart {
+		args = append(args, "-movflags", "+faststart")
+	}
+	args = append(args, outPath)
+	if err := runFFmpeg(ctx, ffmpegBin, args, "ffmpeg stream-copy audio slice"); err != nil {
+		return err
+	}
+	info, err := os.Stat(outPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= minValidOggOpusBytes {
+		return fmt.Errorf("ffmpeg produced invalid sliced audio %s", filepath.Base(outPath))
+	}
+	if strings.EqualFold(filepath.Ext(outPath), ".ogg") || strings.EqualFold(filepath.Ext(outPath), ".opus") {
+		if err := VerifyOggOpusFile(outPath); err != nil {
+			return fmt.Errorf("ffmpeg produced invalid sliced ogg %s: %w", filepath.Base(outPath), err)
+		}
+	}
+	return nil
+}
+
 // ExtractSpeechClipOpus slices a contiguous interval [sourceOffsetMs, sourceEndMs)
 // using hybrid exact -ss seeking (never atrim+concat silence splicing) and encodes it
 // as 24kHz mono Ogg Opus (BSD-3-Clause libopus) with OggS header verification.

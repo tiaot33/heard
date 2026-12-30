@@ -213,6 +213,7 @@
     clusterPreviewIndex: {},
     showSingletonClusters: false,
     voiceprintStatus: null,
+    embeddingStatus: null,
     opsStatus: null,
     usageRange: "7d",
     usageCurrency: "CNY",
@@ -269,6 +270,7 @@
     speakerEmbeddingsReqSeq: 0,
     inlinePreviewReqSeq: 0,
     voiceprintStatusReqSeq: 0,
+    embeddingStatusReqSeq: 0,
     opsStatusReqSeq: 0,
     localInferAbortInFlight: true,
     localInferActionBusy: false,
@@ -931,6 +933,7 @@
     state.speakerEmbeddingsReqSeq += 1;
     state.inlinePreviewReqSeq += 1;
     state.voiceprintStatusReqSeq += 1;
+    state.embeddingStatusReqSeq += 1;
     state.opsStatusReqSeq += 1;
     state.usageReqSeq += 1;
     state.pipelineSettingsReqSeq += 1;
@@ -998,6 +1001,7 @@
     state.clusterPreviewIndex = {};
     state.showSingletonClusters = false;
     state.voiceprintStatus = null;
+    state.embeddingStatus = null;
     state.opsStatus = null;
     state.usageReport = null;
     state.usageBudget = null;
@@ -1180,6 +1184,7 @@
         loadRetentionRules(),
         loadBackups(),
         loadVoiceprintStatus(),
+        loadEmbeddingStatus(),
         loadPullSyncStatus(),
       ]);
     }
@@ -1787,6 +1792,10 @@
         ordinal,
       };
     });
+  }
+
+  function assetUsesServerSlice(asset) {
+    return Boolean(asset && asset.sourceEndMs > asset.sourceOffsetMs);
   }
 
   function formatAssetSliceText(asset) {
@@ -2687,8 +2696,9 @@
   }
 
   function bindAudioAsset(sessionId, asset, options = {}) {
+    const sliced = assetUsesServerSlice(asset);
     if (!options.keepPendingSeek) {
-      if (asset.sourceOffsetMs > 0) {
+      if (!sliced && asset.sourceOffsetMs > 0) {
         state.pendingSeek = {
           assetId: asset.asset_id,
           sec: asset.sourceOffsetMs / 1000,
@@ -2712,15 +2722,18 @@
       : "主轨";
     const layoutText = CHANNEL_LAYOUT_LABELS[asset.channel_layout] || asset.channel_layout || "";
     const sliceText = formatAssetSliceText(asset);
+    const sizeOrDurText = sliced
+      ? (asset.durationMs > 0 ? formatDuration(asset.durationMs) : "")
+      : formatBytes(asset.byte_size);
     const parts = [
       roleLabel,
       layoutText,
       asset.codec ? asset.codec.toUpperCase() : "",
-      formatBytes(asset.byte_size),
+      sizeOrDurText,
       sliceText,
     ].filter(Boolean);
     assetInfo.textContent = parts.join(" · ");
-    const targetSrc = `/api/v1/sessions/${encodeURIComponent(sessionId)}/audio?asset_id=${encodeURIComponent(asset.asset_id)}`;
+    const targetSrc = `/api/v1/sessions/${encodeURIComponent(sessionId)}/audio?asset_id=${encodeURIComponent(asset.asset_id)}${sliced ? "&slice=1" : ""}`;
     const applySrc = () => {
       if (state.selectedSessionId !== sessionId || state.selectedAssetId !== asset.asset_id) return;
       audioEl.src = targetSrc;
@@ -3110,7 +3123,9 @@
 
     const ms = Math.max(0, Number(sessionMs) || 0);
     const relMs = Math.max(0, ms - targetChunk.offsetMs);
-    const targetFileSec = Math.max(0, ((targetChunk.sourceOffsetMs || 0) + relMs) / 1000);
+    const targetFileSec = assetUsesServerSlice(targetChunk)
+      ? Math.max(0, relMs / 1000)
+      : Math.max(0, ((targetChunk.sourceOffsetMs || 0) + relMs) / 1000);
     const needSwitch = state.selectedAssetId !== targetChunk.asset_id || !audioEl.getAttribute("src");
     if (needSwitch) {
       state.pendingSeek = { assetId: targetChunk.asset_id, sec: targetFileSec, autoplay: true };
@@ -3282,10 +3297,33 @@
     }
   }
 
-  async function playDraftAudioPreview(container, draftId, sessionId, startMs, endMs) {
+  function attachPreviewBlobAndPlay(audio, blob) {
+    const oldBlobUrl = audio.dataset.blobUrl;
+    if (oldBlobUrl) {
+      activePreviewBlobUrls.delete(oldBlobUrl);
+      try {
+        URL.revokeObjectURL(oldBlobUrl);
+      } catch {
+      }
+    }
+    const blobUrl = URL.createObjectURL(blob);
+    activePreviewBlobUrls.add(blobUrl);
+    audio.dataset.blobUrl = blobUrl;
+    audio.ontimeupdate = null;
+    audio.onerror = null;
+    audio.onloadedmetadata = null;
+    audio.src = blobUrl;
+    audio.load();
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.catch === "function") {
+      playPromise.catch(() => {});
+    }
+  }
+
+  async function playDraftAudioPreview(container, draftId, sessionId, startMs, endMs, speakerLabel = "") {
     if (!state.token || !container) return;
     if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
-      await playInlineSamplePreview(container, sessionId, startMs, endMs);
+      await playInlineSamplePreview(container, sessionId, startMs, endMs, speakerLabel);
       return;
     }
     const seq = ++state.inlinePreviewReqSeq;
@@ -3316,7 +3354,7 @@
       const ct = (resp.headers && typeof resp.headers.get === "function" && resp.headers.get("content-type")) || "";
       if (!resp.ok || !ct.startsWith("audio/")) {
         if (sessionId && endMs > startMs) {
-          await playInlineSamplePreview(container, sessionId, startMs, Math.min(endMs, startMs + 5000));
+          await playInlineSamplePreview(container, sessionId, startMs, Math.min(endMs, startMs + 5000), speakerLabel);
           return;
         }
         let msg = `试听片段加载失败 (${resp.status})`;
@@ -3330,41 +3368,25 @@
       }
       const blob = await resp.blob();
       if (seq !== state.inlinePreviewReqSeq || !state.token || !container.isConnected) return;
-      const oldBlobUrl = audio.dataset.blobUrl;
-      if (oldBlobUrl) {
-        activePreviewBlobUrls.delete(oldBlobUrl);
-        try {
-          URL.revokeObjectURL(oldBlobUrl);
-        } catch {
-        }
-      }
-      const blobUrl = URL.createObjectURL(blob);
-      activePreviewBlobUrls.add(blobUrl);
-      audio.dataset.blobUrl = blobUrl;
-      audio.src = blobUrl;
-      audio.load();
-      const playPromise = audio.play();
-      if (playPromise && typeof playPromise.catch === "function") {
-        playPromise.catch(() => {});
-      }
+      attachPreviewBlobAndPlay(audio, blob);
     } catch (err) {
       if (seq !== state.inlinePreviewReqSeq || !state.token) return;
       if (sessionId && endMs > startMs) {
-        await playInlineSamplePreview(container, sessionId, startMs, Math.min(endMs, startMs + 5000));
+        await playInlineSamplePreview(container, sessionId, startMs, Math.min(endMs, startMs + 5000), speakerLabel);
         return;
       }
       showAlert(`加载试听音频失败：${err.message}`);
     }
   }
 
-  async function playInlineSamplePreview(container, sessionId, startMs, endMs) {
+  async function playInlineSamplePreview(container, sessionId, startMs, endMs, speakerLabel = "") {
     if (!state.token || !sessionId || !container) return;
     const seq = ++state.inlinePreviewReqSeq;
     let audio = container.querySelector("audio.inline-preview-audio");
     if (!audio) {
       audio = el("audio", "inline-preview-audio");
       audio.controls = true;
-      audio.preload = "metadata";
+      audio.preload = "auto";
       container.appendChild(audio);
     }
     for (const other of activeInlinePreviewAudios) {
@@ -3376,6 +3398,46 @@
       }
     }
     activeInlinePreviewAudios.add(audio);
+
+    const targetStartMs = Math.max(0, Math.round(Number(startMs) || 0));
+    const rawEndMs = Math.round(Number(endMs) || 0);
+    const targetEndMs = rawEndMs > targetStartMs ? Math.min(rawEndMs, targetStartMs + 10000) : 0;
+
+    // Prefer the server-cropped WAV clip so inline previews (clusters, speaker samples)
+    // always display and play only the 3~10s excerpt rather than a multi-hour raw recording.
+    if (
+      targetEndMs > targetStartMs &&
+      typeof URL !== "undefined" &&
+      typeof URL.createObjectURL === "function"
+    ) {
+      try {
+        const params = new URLSearchParams({
+          start_ms: String(targetStartMs),
+          end_ms: String(targetEndMs),
+        });
+        const cleanSpk = String(speakerLabel || "").trim();
+        if (cleanSpk) params.set("speaker_label", cleanSpk);
+        const resp = await fetch(
+          `/api/v1/sessions/${encodeURIComponent(sessionId)}/audio-preview?${params.toString()}`,
+          {
+            method: "GET",
+            headers: { Authorization: `Bearer ${state.token}` },
+            credentials: "same-origin",
+          }
+        );
+        if (seq !== state.inlinePreviewReqSeq || !state.token || !container.isConnected) return;
+        const ct = (resp.headers && typeof resp.headers.get === "function" && resp.headers.get("content-type")) || "";
+        if (resp.ok && ct.startsWith("audio/")) {
+          const blob = await resp.blob();
+          if (seq !== state.inlinePreviewReqSeq || !state.token || !container.isConnected) return;
+          attachPreviewBlobAndPlay(audio, blob);
+          return;
+        }
+      } catch {
+        if (seq !== state.inlinePreviewReqSeq || !state.token || !container.isConnected) return;
+      }
+    }
+
     try {
       if (needsAudioSessionRenewal()) {
         await ensureAudioSessionCookie();
@@ -3390,11 +3452,14 @@
         showAlert("该会话暂无可试听的原声文件。");
         return;
       }
+      const sliced = assetUsesServerSlice(chosen);
       const relMs = Math.max(0, targetMs - chosen.offsetMs);
-      const startSec = Math.max(0, ((chosen.sourceOffsetMs || 0) + relMs) / 1000);
+      const startSec = sliced
+        ? Math.max(0, relMs / 1000)
+        : Math.max(0, ((chosen.sourceOffsetMs || 0) + relMs) / 1000);
       const endSec = Number(endMs) > targetMs ? startSec + (Number(endMs) - targetMs) / 1000 : 0;
 
-      const src = `/api/v1/sessions/${encodeURIComponent(sessionId)}/audio?asset_id=${encodeURIComponent(chosen.asset_id)}`;
+      const src = `/api/v1/sessions/${encodeURIComponent(sessionId)}/audio?asset_id=${encodeURIComponent(chosen.asset_id)}${sliced ? "&slice=1" : ""}`;
       let retriedCookie = false;
       const seekAndPlay = () => {
         if (seq !== state.inlinePreviewReqSeq || !state.token || !audio.isConnected) return;
@@ -3526,7 +3591,7 @@
             : " (3~5秒)";
           const previewBtn = el("button", "btn btn-ghost btn-sm", `▶ 试听代表片段${rangeLabel}`);
           previewBtn.type = "button";
-          previewBtn.addEventListener("click", () => playDraftAudioPreview(vpBox, d.draft_id, d.session_id, startMs, previewEndMs));
+          previewBtn.addEventListener("click", () => playDraftAudioPreview(vpBox, d.draft_id, d.session_id, startMs, previewEndMs, vp.speaker_label || ""));
           vpRow.appendChild(previewBtn);
         }
         vpBox.appendChild(vpRow);
@@ -3717,7 +3782,7 @@
       const playClip = (sample) => {
         const startMs = Math.max(0, Number(sample.sample_start_ms) || 0);
         const endMs = Math.min(Number(sample.sample_end_ms) || 0, startMs + 8000);
-        playInlineSamplePreview(previewWrap, sample.session_id, startMs, endMs);
+        playInlineSamplePreview(previewWrap, sample.session_id, startMs, endMs, sample.speaker_label || "");
       };
 
       const initIdx = getCurIdx();
@@ -3904,7 +3969,7 @@
         if (mEnd > mStart) {
           const mPlayBtn = el("button", "btn btn-ghost btn-sm", "▶ 试听");
           mPlayBtn.type = "button";
-          mPlayBtn.addEventListener("click", () => playInlineSamplePreview(row, m.session_id, mStart, Math.min(mEnd, mStart + 8000)));
+          mPlayBtn.addEventListener("click", () => playInlineSamplePreview(row, m.session_id, mStart, Math.min(mEnd, mStart + 8000), m.speaker_label || ""));
           row.appendChild(mPlayBtn);
         }
         list.appendChild(row);
@@ -4163,7 +4228,7 @@
             if (emb.session_id && embEndMs > embStartMs) {
               const playBtn = el("button", "btn btn-ghost btn-sm", "▶ 试听");
               playBtn.type = "button";
-              playBtn.addEventListener("click", () => playInlineSamplePreview(row, emb.session_id, embStartMs, embEndMs));
+              playBtn.addEventListener("click", () => playInlineSamplePreview(row, emb.session_id, embStartMs, Math.min(embEndMs, embStartMs + 8000), emb.speaker_label || ""));
               rowActions.appendChild(playBtn);
             }
             const delBtn = el("button", "btn btn-danger btn-sm", "撤销样本");
@@ -4276,6 +4341,104 @@
       if (btn && state.voiceprintStatus && state.voiceprintStatus.enabled) {
         btn.disabled = false;
       }
+    }
+  }
+
+  async function loadEmbeddingStatus() {
+    if (!state.token) return;
+    const seq = ++state.embeddingStatusReqSeq;
+    const container = $("embedding-ops-card");
+    if (!container) return;
+    try {
+      const data = await apiFetch("/api/v1/ops/embeddings/status");
+      if (seq !== state.embeddingStatusReqSeq || !state.token) return;
+      state.embeddingStatus = data;
+      renderEmbeddingStatus();
+    } catch (err) {
+      if (seq !== state.embeddingStatusReqSeq || !state.token) return;
+      container.replaceChildren();
+      container.appendChild(el("div", "draft-error", `加载语义向量索引状态失败：${err.message}`));
+    }
+  }
+
+  function renderEmbeddingStatus() {
+    const container = $("embedding-ops-card");
+    if (!container) return;
+    container.replaceChildren();
+    const st = state.embeddingStatus;
+    if (!st) {
+      container.appendChild(el("div", "muted", "暂无语义向量索引状态"));
+      return;
+    }
+
+    const head = el("div", "pullsync-card-head");
+    const badges = el("div", "toolbar");
+    badges.appendChild(el("span", st.enabled ? "badge badge-ok" : "badge badge-muted", st.enabled ? "已启用" : "未启用"));
+    if (st.model) {
+      badges.appendChild(el("span", "badge badge-vp", `模型: ${st.model}`));
+    }
+    if (st.enabled && (st.pending_backfill_sessions || 0) > 0) {
+      badges.appendChild(el("span", "badge badge-warn", `待补齐/重建 ${st.pending_backfill_sessions} 场`));
+    } else if (st.enabled && (st.total_done_sessions || 0) > 0) {
+      badges.appendChild(el("span", "badge badge-ok", "全库已同步"));
+    }
+    head.appendChild(badges);
+    container.appendChild(head);
+
+    const totalDone = st.total_done_sessions || 0;
+    const indexedSess = st.indexed_sessions || 0;
+    const indexedChunks = st.indexed_chunks || 0;
+    const totalChunks = st.total_chunks || 0;
+    const grid = el("div", "vp-ops-grid");
+    for (const [label, val] of [
+      ["已同步会话", `${indexedSess} / ${totalDone}`],
+      ["缺失向量会话", st.missing_vector_sessions || 0],
+      ["旧模型待重建会话", st.stale_model_sessions || 0],
+      ["已向量化切块", `${indexedChunks} / ${totalChunks}`],
+      ["运行/排队向量任务", st.active_jobs || 0],
+      ["失败向量任务", st.failed_jobs || 0],
+    ]) {
+      const m = el("div", "vp-ops-metric");
+      m.appendChild(el("div", "vp-ops-metric-label", label));
+      m.appendChild(el("div", "vp-ops-metric-val", String(val)));
+      grid.appendChild(m);
+    }
+    container.appendChild(grid);
+
+    const backfillBtn = $("emb-backfill-btn");
+    const rebuildBtn = $("emb-rebuild-btn");
+    if (backfillBtn) {
+      const pending = st.pending_backfill_sessions || 0;
+      backfillBtn.disabled = !st.enabled || pending === 0;
+      backfillBtn.title = !st.enabled
+        ? "未配置 Embedding 模型"
+        : (pending === 0 ? "当前所有已完成会话均已使用当前模型生成语义向量" : `为 ${pending} 场缺失或旧模型会话入队重建语义向量`);
+    }
+    if (rebuildBtn) {
+      rebuildBtn.disabled = !st.enabled || totalDone === 0;
+      rebuildBtn.title = !st.enabled
+        ? "未配置 Embedding 模型"
+        : (totalDone === 0 ? "暂无已完成会话" : `为全部 ${totalDone} 场已完成会话入队全量重建语义向量`);
+    }
+  }
+
+  async function triggerEmbeddingBackfill(force) {
+    if (!state.token) return;
+    const btn = force ? $("emb-rebuild-btn") : $("emb-backfill-btn");
+    if (btn) btn.disabled = true;
+    showAlert("");
+    try {
+      const res = await apiFetch("/api/v1/ops/embeddings/backfill", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: Boolean(force) }),
+      });
+      const label = force ? "全量重建语义向量" : "补齐语义向量";
+      showAlert(`已入队 ${res.enqueued_count || 0} 场${label}任务（跳过 ${res.skipped_count || 0} 场）。`, "success");
+      await Promise.all([loadJobs(), loadEmbeddingStatus()]);
+    } catch (err) {
+      showAlert(`触发语义向量重建失败：${err.message}`);
+      renderEmbeddingStatus();
     }
   }
 
@@ -5650,7 +5813,7 @@
       } else {
         showAlert(`已批量重新入队 ${retried} 个失败任务。`, "success");
       }
-      await Promise.all([loadJobs(), loadRawRecordings(), loadVoiceprintStatus()]);
+      await Promise.all([loadJobs(), loadRawRecordings(), loadVoiceprintStatus(), loadEmbeddingStatus()]);
       scheduleLiveRefresh();
     } catch (err) {
       showAlert(`批量重试失败任务出错：${err.message}`);
@@ -6995,7 +7158,8 @@
       const idx = assets.findIndex((a) => a.asset_id === state.selectedAssetId);
       if (idx >= 0 && idx + 1 < assets.length) {
         const nextChunk = assets[idx + 1];
-        state.pendingSeek = { assetId: nextChunk.asset_id, sec: (nextChunk.sourceOffsetMs || 0) / 1000, autoplay: true };
+        const nextSec = assetUsesServerSlice(nextChunk) ? 0 : (nextChunk.sourceOffsetMs || 0) / 1000;
+        state.pendingSeek = { assetId: nextChunk.asset_id, sec: nextSec, autoplay: true };
         bindAudioAsset(state.selectedSessionId, nextChunk, { keepPendingSeek: true });
         return true;
       }
@@ -7014,7 +7178,7 @@
     audioEl.addEventListener("play", () => {
       if (!state.selectedAssetId) return;
       const asset = state.selectedAudioAssets.find((a) => a.asset_id === state.selectedAssetId);
-      if (!asset || !(asset.sourceEndMs > 0 && asset.sourceEndMs > asset.sourceOffsetMs)) return;
+      if (!asset || assetUsesServerSlice(asset) || !(asset.sourceEndMs > 0 && asset.sourceEndMs > asset.sourceOffsetMs)) return;
       const endSec = asset.sourceEndMs / 1000;
       if (audioEl.currentTime >= endSec - 0.05) {
         audioEl.currentTime = (asset.sourceOffsetMs || 0) / 1000;
@@ -7023,7 +7187,7 @@
     audioEl.addEventListener("timeupdate", () => {
       if (!state.selectedAssetId || audioEl.paused) return;
       const asset = state.selectedAudioAssets.find((a) => a.asset_id === state.selectedAssetId);
-      if (!asset || !(asset.sourceEndMs > 0 && asset.sourceEndMs > asset.sourceOffsetMs)) return;
+      if (!asset || assetUsesServerSlice(asset) || !(asset.sourceEndMs > 0 && asset.sourceEndMs > asset.sourceOffsetMs)) return;
       const endSec = asset.sourceEndMs / 1000;
       if (audioEl.currentTime >= endSec) {
         audioEl.pause();
@@ -7140,6 +7304,13 @@
     if (vpBackfillBtn) vpBackfillBtn.addEventListener("click", () => triggerVoiceprintBackfill(false));
     const vpRecomputeBtn = $("vp-recompute-btn");
     if (vpRecomputeBtn) vpRecomputeBtn.addEventListener("click", () => triggerVoiceprintBackfill(true));
+
+    const embStatusRefreshBtn = $("emb-status-refresh-btn");
+    if (embStatusRefreshBtn) embStatusRefreshBtn.addEventListener("click", loadEmbeddingStatus);
+    const embBackfillBtn = $("emb-backfill-btn");
+    if (embBackfillBtn) embBackfillBtn.addEventListener("click", () => triggerEmbeddingBackfill(false));
+    const embRebuildBtn = $("emb-rebuild-btn");
+    if (embRebuildBtn) embRebuildBtn.addEventListener("click", () => triggerEmbeddingBackfill(true));
 
     $("hotwords-add-form").addEventListener("submit", handleAddHotwordsSubmit);
     $("hotwords-refresh-btn").addEventListener("click", loadHotwords);

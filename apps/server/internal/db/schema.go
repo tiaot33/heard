@@ -536,6 +536,9 @@ func InitSchema(ctx context.Context, db *sql.DB) error {
 	if err := migrateLegacyVoiceprintData(ctx, conn); err != nil {
 		return err
 	}
+	if _, err := reconcileFoldedMonoSessionsWithPendingSelfDrafts(ctx, conn); err != nil {
+		return err
+	}
 	if err := migrateLegacyHotwordSuggestions(ctx, conn); err != nil {
 		return err
 	}

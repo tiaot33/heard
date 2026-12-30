@@ -751,7 +751,7 @@ func (s *Service) MergeSpeakers(ctx context.Context, targetSpeakerID, sourceSpea
 		}
 
 		draftRows, err := tx.QueryContext(ctx, `
-			SELECT id, payload_json
+			SELECT id, session_id, payload_json
 			FROM edit_drafts
 			WHERE edit_type = 'rename_speaker' AND status = 'pending_review'
 		`)
@@ -759,15 +759,17 @@ func (s *Service) MergeSpeakers(ctx context.Context, targetSpeakerID, sourceSpea
 			return fmt.Errorf("query pending rename drafts for merged speaker %s: %w", sourceSpeakerID, err)
 		}
 		var staleDraftIDs []string
+		staleDraftSessions := make(map[string]bool)
 		for draftRows.Next() {
-			var draftID, payloadJSON string
-			if err := draftRows.Scan(&draftID, &payloadJSON); err != nil {
+			var draftID, draftSessionID, payloadJSON string
+			if err := draftRows.Scan(&draftID, &draftSessionID, &payloadJSON); err != nil {
 				_ = draftRows.Close()
 				return fmt.Errorf("scan pending rename draft during merge: %w", err)
 			}
 			var p voiceprint.RenameSpeakerDraftPayload
 			if err := json.Unmarshal([]byte(payloadJSON), &p); err == nil && strings.TrimSpace(p.SpeakerID) == sourceSpeakerID {
 				staleDraftIDs = append(staleDraftIDs, draftID)
+				staleDraftSessions[draftSessionID] = true
 			}
 		}
 		if err := draftRows.Err(); err != nil {
@@ -794,6 +796,11 @@ func (s *Service) MergeSpeakers(ctx context.Context, targetSpeakerID, sourceSpea
 		if vpSnap.enabled && vpSnap.modelID != "" && reboundEmbs > 0 {
 			retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, vpSnap.modelID, vpSnap.cfg.Thresholds, nowStr)
 			if err != nil {
+				return err
+			}
+		}
+		for sid := range staleDraftSessions {
+			if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, sid, vpSnap.modelID, nowStr); err != nil {
 				return err
 			}
 		}
@@ -1122,7 +1129,10 @@ func (s *Service) BatchReviewDrafts(ctx context.Context, in BatchReviewDraftsInp
 	return out, nil
 }
 
-const maxDraftAudioPreviewMs int64 = 5000
+const (
+	maxDraftAudioPreviewMs   int64 = 5000
+	maxSessionAudioPreviewMs int64 = 10000
+)
 
 type DraftAudioPreviewPlan struct {
 	DraftID       string
@@ -1240,6 +1250,64 @@ func (s *Service) ResolveDraftAudioPreview(ctx context.Context, draftID string) 
 
 	return DraftAudioPreviewPlan{
 		DraftID:       draftID,
+		Session:       sess,
+		Assets:        assets,
+		SpeakerLabel:  speakerLabel,
+		Channel:       channel,
+		SampleStartMs: startMs,
+		SampleEndMs:   endMs,
+	}, nil
+}
+
+// ResolveSessionAudioPreview resolves a bounded representative audio clip (<= 10s)
+// for a session's inline preview (unnamed voiceprint clusters, speaker samples, or
+// speaker preview buttons), automatically honoring logical episode offsets and
+// dual-track channel separation when speakerLabel is supplied.
+func (s *Service) ResolveSessionAudioPreview(ctx context.Context, sessionID, speakerLabel string, startMs, endMs int64) (DraftAudioPreviewPlan, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	speakerLabel = strings.TrimSpace(speakerLabel)
+	if sessionID == "" {
+		return DraftAudioPreviewPlan{}, validationErrorf("session_id is required")
+	}
+	if startMs < 0 {
+		return DraftAudioPreviewPlan{}, validationErrorf("start_ms must be >= 0")
+	}
+	if endMs <= startMs {
+		return DraftAudioPreviewPlan{}, validationErrorf("end_ms must be greater than start_ms")
+	}
+
+	sess, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return DraftAudioPreviewPlan{}, fmt.Errorf("session %q: %w", sessionID, ErrNotFound)
+		}
+		return DraftAudioPreviewPlan{}, fmt.Errorf("load session %q for audio preview: %w", sessionID, err)
+	}
+	assets, err := s.store.ListSessionAudioAssets(ctx, sessionID)
+	if err != nil {
+		return DraftAudioPreviewPlan{}, fmt.Errorf("list assets for session audio preview %q: %w", sessionID, err)
+	}
+	if len(assets) == 0 {
+		return DraftAudioPreviewPlan{}, fmt.Errorf("audio assets for session %q: %w", sessionID, ErrNotFound)
+	}
+
+	var channel string
+	if speakerLabel != "" {
+		if segs, segErr := s.store.ListTranscriptSegments(ctx, sessionID); segErr == nil {
+			for _, seg := range segs {
+				if strings.TrimSpace(seg.SpeakerLabel) == speakerLabel && seg.Channel != "" {
+					channel = seg.Channel
+					break
+				}
+			}
+		}
+	}
+
+	if endMs-startMs > maxSessionAudioPreviewMs {
+		endMs = startMs + maxSessionAudioPreviewMs
+	}
+
+	return DraftAudioPreviewPlan{
 		Session:       sess,
 		Assets:        assets,
 		SpeakerLabel:  speakerLabel,

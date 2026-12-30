@@ -765,6 +765,35 @@ func TestDraftAudioPreviewHotwordSuggestionsAndSessionRerunAPI(t *testing.T) {
 			prevRec.Header().Get("X-Sample-Start-Ms"), prevRec.Header().Get("X-Sample-End-Ms"))
 	}
 
+	// 1b. Session audio preview endpoint: auth, validation, 404, and 200 WAV clamped to <= 10s.
+	sessUnauth := httptest.NewRecorder()
+	h.ServeHTTP(sessUnauth, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/s-done/audio-preview?start_ms=1000&end_ms=5000", nil))
+	if sessUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated session audio-preview = %d, want 401", sessUnauth.Code)
+	}
+	sessBad := authReq(http.MethodGet, "/api/v1/sessions/s-done/audio-preview?start_ms=5000&end_ms=3000", "")
+	if sessBad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid range session audio-preview = %d, want 400", sessBad.Code)
+	}
+	sessMiss := authReq(http.MethodGet, "/api/v1/sessions/s-missing/audio-preview?start_ms=1000&end_ms=5000", "")
+	if sessMiss.Code != http.StatusNotFound {
+		t.Fatalf("missing session audio-preview = %d, want 404", sessMiss.Code)
+	}
+	sessPrev := authReq(http.MethodGet, "/api/v1/sessions/s-done/audio-preview?start_ms=1000&end_ms=25000&speaker_label=spk_0", "")
+	if sessPrev.Code != http.StatusOK {
+		t.Fatalf("GET session audio-preview = %d: %s", sessPrev.Code, sessPrev.Body.String())
+	}
+	if ct := sessPrev.Header().Get("Content-Type"); !strings.Contains(ct, "audio/wav") {
+		t.Fatalf("session audio-preview Content-Type = %q, want audio/wav", ct)
+	}
+	if !bytes.HasPrefix(sessPrev.Body.Bytes(), []byte("RIFF")) {
+		t.Fatalf("session audio-preview did not return valid RIFF WAV bytes")
+	}
+	if sessPrev.Header().Get("X-Sample-Start-Ms") != "1000" || sessPrev.Header().Get("X-Sample-End-Ms") != "11000" {
+		t.Fatalf("expected 24000ms session preview clamped to 10000ms (1000..11000), got start=%q end=%q",
+			sessPrev.Header().Get("X-Sample-Start-Ms"), sessPrev.Header().Get("X-Sample-End-Ms"))
+	}
+
 	// 2. Hotword suggestions + dismiss endpoints.
 	sugRec := authReq(http.MethodGet, "/api/v1/hotwords/suggestions", "")
 	if sugRec.Code != http.StatusOK {

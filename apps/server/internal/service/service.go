@@ -197,6 +197,11 @@ func (s *Service) resolveFFmpegBin() string {
 	return cmp.Or(strings.TrimSpace(s.ffmpegBin), "ffmpeg")
 }
 
+// FFmpegBin returns the configured ffmpeg executable path (defaulting to "ffmpeg").
+func (s *Service) FFmpegBin() string {
+	return s.resolveFFmpegBin()
+}
+
 func WithRuntimeStatus(fn func() PipelineRuntimeStatus) Option {
 	return func(s *Service) {
 		s.runtimeStatusFn = fn
@@ -2662,6 +2667,11 @@ func (s *Service) ProposeEditRawPayload(ctx context.Context, sessionID, editType
 		if err != nil {
 			return fmt.Errorf("insert edit draft: %w", err)
 		}
+		if editType == "rename_speaker" {
+			if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, sessionID, s.voiceprintModelID(), nowStr); err != nil {
+				return err
+			}
+		}
 		return nil
 	}); err != nil {
 		return ProposeEditOutput{}, err
@@ -2864,7 +2874,11 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 			return fmt.Errorf("draft %q is already %s: %w", draftID, d.Status, ErrConflict)
 		}
 
-		var retroCreated int
+		var (
+			retroCreated      int
+			recomputeSelfPart bool
+			recomputeVPModel  string
+		)
 		switch d.EditType {
 		case "rename_speaker":
 			var p voiceprint.RenameSpeakerDraftPayload
@@ -2966,12 +2980,8 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 					}
 				}
 			}
-			if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, d.SessionID, vpSnap.modelID, nowStr); err != nil {
-				return err
-			}
-			if _, err := db.RestoreFoldedMonoSessionsWithoutSelfGalleryTx(ctx, tx); err != nil {
-				return err
-			}
+			recomputeSelfPart = true
+			recomputeVPModel = vpSnap.modelID
 
 		case "update_title":
 			var p updateTitlePayload
@@ -3163,6 +3173,14 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 		`, nowStr, draftID); err != nil {
 			return fmt.Errorf("mark draft approved: %w", err)
 		}
+		if recomputeSelfPart {
+			if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, d.SessionID, recomputeVPModel, nowStr); err != nil {
+				return err
+			}
+			if _, err := db.RestoreFoldedMonoSessionsWithoutSelfGalleryTx(ctx, tx); err != nil {
+				return err
+			}
+		}
 
 		d.Status = "approved"
 		d.ReviewedAt = nowStr
@@ -3207,6 +3225,11 @@ func (s *Service) RejectDraftForSession(ctx context.Context, draftID, expectedSe
 			UPDATE edit_drafts SET status = 'rejected', reviewed_at = ? WHERE id = ?
 		`, nowStr, draftID); err != nil {
 			return fmt.Errorf("mark draft rejected: %w", err)
+		}
+		if d.EditType == "rename_speaker" {
+			if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, d.SessionID, s.voiceprintModelID(), nowStr); err != nil {
+				return err
+			}
 		}
 		d.Status = "rejected"
 		d.ReviewedAt = nowStr

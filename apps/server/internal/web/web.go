@@ -48,6 +48,7 @@ type Handler struct {
 	authToken     []byte
 	logger        *slog.Logger
 	audioSessions *AudioSessionStore
+	sliceCache    *audioSliceCache
 	staticRoot    fs.FS
 	mux           *http.ServeMux
 }
@@ -82,6 +83,7 @@ func New(cfg Config) (*Handler, error) {
 		authToken:     []byte(cfg.AuthToken),
 		logger:        logger,
 		audioSessions: audioSessions,
+		sliceCache:    newAudioSliceCache(""),
 		staticRoot:    staticRoot,
 		mux:           http.NewServeMux(),
 	}
@@ -473,6 +475,15 @@ func (h *Handler) handleStreamAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	assetID := strings.TrimSpace(q.Get("asset_id"))
+	var wantSlice bool
+	if rawSlice := strings.TrimSpace(q.Get("slice")); rawSlice != "" {
+		parsed, err := strconv.ParseBool(rawSlice)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "slice must be a boolean")
+			return
+		}
+		wantSlice = parsed
+	}
 
 	asset, err := h.appSvc.ResolveSessionAudioAsset(r.Context(), sessionID, assetID)
 	if err != nil {
@@ -497,6 +508,55 @@ func (h *Handler) handleStreamAudio(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 
 	filename := sanitizeAudioFilename(asset.OriginalFilename, subRel)
+
+	if wantSlice && asset.SourceEndMs > asset.SourceOffsetMs {
+		srcPath := filepath.Join(h.archiveDir, filepath.FromSlash(subRel))
+		cache := h.sliceCache
+		if cache == nil {
+			cache = newAudioSliceCache("")
+		}
+		sliced, err := cache.getOrBuild(
+			r.Context(),
+			h.appSvc.FFmpegBin(),
+			srcPath,
+			info,
+			asset.Codec,
+			filename,
+			max(int64(0), asset.SourceOffsetMs),
+			asset.SourceEndMs,
+		)
+		if err != nil {
+			h.logger.Warn("slice audio asset for playback failed", "session_id", sessionID, "asset_id", asset.ID, "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to slice audio episode")
+			return
+		}
+		sf, err := os.Open(sliced.path)
+		if err != nil {
+			h.logger.Warn("open sliced audio cache file failed", "session_id", sessionID, "asset_id", asset.ID, "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to read sliced audio episode")
+			return
+		}
+		defer sf.Close()
+		sInfo, err := sf.Stat()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to stat sliced audio episode")
+			return
+		}
+		sliceName := filename
+		if sliced.ext != "" && !strings.EqualFold(filepath.Ext(sliceName), sliced.ext) {
+			sliceName = strings.TrimSuffix(sliceName, filepath.Ext(sliceName)) + sliced.ext
+		}
+		w.Header().Set("Content-Type", sliced.contentType)
+		if disp := mime.FormatMediaType("inline", map[string]string{"filename": sliceName}); disp != "" {
+			w.Header().Set("Content-Disposition", disp)
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Heard-Audio-Sliced", "1")
+		rw := newRollingDeadlineResponseWriter(w, responseWriteDeadline)
+		http.ServeContent(rw, r, sliceName, sInfo.ModTime(), sf)
+		return
+	}
 
 	w.Header().Set("Content-Type", audioContentType(asset.Codec, filename))
 	if disp := mime.FormatMediaType("inline", map[string]string{"filename": filename}); disp != "" {

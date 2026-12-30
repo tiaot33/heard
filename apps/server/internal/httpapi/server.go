@@ -253,6 +253,7 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("POST /api/v1/drafts/{draft_id}/approve", h.requireAuth(h.handleApproveDraft))
 		h.mux.HandleFunc("POST /api/v1/drafts/{draft_id}/reject", h.requireAuth(h.handleRejectDraft))
 		h.mux.HandleFunc("GET /api/v1/drafts/{draft_id}/audio-preview", h.requireAuth(h.handleDraftAudioPreview))
+		h.mux.HandleFunc("GET /api/v1/sessions/{session_id}/audio-preview", h.requireAuth(h.handleSessionAudioPreview))
 		h.mux.HandleFunc("GET /api/v1/hotwords", h.requireAuth(h.handleListHotwords))
 		h.mux.HandleFunc("POST /api/v1/hotwords", h.requireAuth(h.handleAddHotwords))
 		h.mux.HandleFunc("DELETE /api/v1/hotwords", h.requireAuth(h.handleDeleteHotwords))
@@ -275,6 +276,8 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("GET /api/v1/voiceprint/clusters", h.requireAuth(h.handleListVoiceprintClusters))
 		h.mux.HandleFunc("GET /api/v1/voiceprint/status", h.requireAuth(h.handleVoiceprintStatus))
 		h.mux.HandleFunc("POST /api/v1/voiceprint/backfill", h.requireAuth(h.handleVoiceprintBackfill))
+		h.mux.HandleFunc("GET /api/v1/ops/embeddings/status", h.requireAuth(h.handleEmbeddingStatus))
+		h.mux.HandleFunc("POST /api/v1/ops/embeddings/backfill", h.requireAuth(h.handleEmbeddingBackfill))
 		h.mux.HandleFunc("GET /api/v1/jobs", h.requireAuth(h.handleListJobs))
 		h.mux.HandleFunc("POST /api/v1/jobs/retry-failed", h.requireAuth(h.handleRetryAllFailedJobs))
 		h.mux.HandleFunc("POST /api/v1/jobs/{job_id}/retry", h.requireAuth(h.handleRetryJob))
@@ -884,7 +887,43 @@ func (h *Handler) handleDraftAudioPreview(w http.ResponseWriter, r *http.Request
 		h.writeServiceError(w, "resolve draft audio preview", err)
 		return
 	}
+	h.serveAudioPreviewWAV(w, r, plan, "draft_id", draftID)
+}
 
+func (h *Handler) handleSessionAudioPreview(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("session_id")
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid query parameters")
+		return
+	}
+	rawStart := strings.TrimSpace(q.Get("start_ms"))
+	rawEnd := strings.TrimSpace(q.Get("end_ms"))
+	if rawStart == "" || rawEnd == "" {
+		writeError(w, http.StatusBadRequest, "start_ms and end_ms are required")
+		return
+	}
+	startMs, err := strconv.ParseInt(rawStart, 10, 64)
+	if err != nil || startMs < 0 {
+		writeError(w, http.StatusBadRequest, "start_ms must be a non-negative integer")
+		return
+	}
+	endMs, err := strconv.ParseInt(rawEnd, 10, 64)
+	if err != nil || endMs <= startMs {
+		writeError(w, http.StatusBadRequest, "end_ms must be an integer greater than start_ms")
+		return
+	}
+	speakerLabel := strings.TrimSpace(q.Get("speaker_label"))
+
+	plan, err := h.appSvc.ResolveSessionAudioPreview(r.Context(), sessionID, speakerLabel, startMs, endMs)
+	if err != nil {
+		h.writeServiceError(w, "resolve session audio preview", err)
+		return
+	}
+	h.serveAudioPreviewWAV(w, r, plan, "session_id", sessionID)
+}
+
+func (h *Handler) serveAudioPreviewWAV(w http.ResponseWriter, r *http.Request, plan service.DraftAudioPreviewPlan, logKey, logVal string) {
 	archiveDir := h.archiveDir()
 	if archiveDir == "" {
 		writeError(w, http.StatusNotFound, "audio archive is not configured")
@@ -892,15 +931,15 @@ func (h *Handler) handleDraftAudioPreview(w http.ResponseWriter, r *http.Request
 	}
 	absArchive, err := filepath.Abs(archiveDir)
 	if err != nil {
-		h.logger.Error("resolve archive dir for draft preview failed", "err", err)
+		h.logger.Error("resolve archive dir for audio preview failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	dataDir := filepath.Dir(absArchive)
 
-	tmpDir, err := os.MkdirTemp("", "heard-draft-preview-*")
+	tmpDir, err := os.MkdirTemp("", "heard-audio-preview-*")
 	if err != nil {
-		h.logger.Error("create draft preview temp dir failed", "err", err)
+		h.logger.Error("create audio preview temp dir failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
@@ -912,7 +951,7 @@ func (h *Handler) handleDraftAudioPreview(w http.ResponseWriter, r *http.Request
 	clipPath := filepath.Join(tmpDir, "preview.wav")
 	if err := voiceprint.ExtractPreviewClipWAV(
 		clipCtx,
-		"ffmpeg",
+		h.appSvc.FFmpegBin(),
 		dataDir,
 		plan.Session,
 		plan.Assets,
@@ -926,14 +965,14 @@ func (h *Handler) handleDraftAudioPreview(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusNotFound, "audio file not found")
 			return
 		}
-		h.logger.Warn("extract draft audio preview clip failed", "draft_id", draftID, "err", err)
+		h.logger.Warn("extract audio preview clip failed", logKey, logVal, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to extract representative audio preview")
 		return
 	}
 
 	wavBytes, err := os.ReadFile(clipPath)
 	if err != nil || len(wavBytes) <= 44 {
-		h.logger.Warn("read extracted draft preview clip failed", "draft_id", draftID, "err", err)
+		h.logger.Warn("read extracted audio preview clip failed", logKey, logVal, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to read representative audio preview")
 		return
 	}
@@ -1452,6 +1491,71 @@ func (h *Handler) handleVoiceprintBackfill(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		h.writeServiceError(w, "trigger voiceprint backfill", err)
 		return
+	}
+	if out.EnqueuedCount > 0 && h.jobsWakeFn != nil {
+		h.jobsWakeFn()
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleEmbeddingStatus(w http.ResponseWriter, r *http.Request) {
+	out, err := h.appSvc.GetEmbeddingStatus(r.Context())
+	if err != nil {
+		h.writeServiceError(w, "get embedding status", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleEmbeddingBackfill(w http.ResponseWriter, r *http.Request) {
+	var force bool
+	if r.Body != nil {
+		if r.ContentLength > maxDraftActionBodyBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxDraftActionBodyBytes)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			if _, isMax := errors.AsType[*http.MaxBytesError](err); isMax {
+				writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+				return
+			}
+			writeError(w, http.StatusBadRequest, "failed reading request body")
+			return
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) > 0 {
+			if trimmed[0] != '{' {
+				writeError(w, http.StatusBadRequest, "request body must be a JSON object")
+				return
+			}
+			var payload struct {
+				Force jsontext.Value `json:"force"`
+			}
+			if err := json.Unmarshal(trimmed, &payload, json.RejectUnknownMembers(true)); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid embedding backfill body")
+				return
+			}
+			if len(payload.Force) > 0 {
+				if payload.Force.Kind() != 't' && payload.Force.Kind() != 'f' {
+					writeError(w, http.StatusBadRequest, "force must be a boolean")
+					return
+				}
+				if err := json.Unmarshal(payload.Force, &force); err != nil {
+					writeError(w, http.StatusBadRequest, "invalid force field")
+					return
+				}
+			}
+		}
+	}
+	out, err := h.appSvc.TriggerEmbeddingBackfill(r.Context(), force)
+	if err != nil {
+		h.writeServiceError(w, "trigger embedding backfill", err)
+		return
+	}
+	if out.EnqueuedCount > 0 && h.jobsWakeFn != nil {
+		h.jobsWakeFn()
 	}
 	writeJSON(w, http.StatusOK, out)
 }

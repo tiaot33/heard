@@ -2669,6 +2669,9 @@ func (s *Store) CompleteStageRerunSummarizeJob(ctx context.Context, p PipelineCo
 			if err := replacePipelineDraftsTx(ctx, tx, p.SessionID, p.Drafts); err != nil {
 				return err
 			}
+			if _, err := RecomputeSessionSelfParticipatedTx(ctx, tx, p.SessionID, "", nowStr); err != nil {
+				return err
+			}
 		}
 
 		res, err := tx.ExecContext(ctx, `

@@ -372,6 +372,151 @@ func TestWorkerSelfParticipatedDualTrackAndMonoVoiceprint(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("mono_voiceprint_pending_self_draft_never_false_folds", func(t *testing.T) {
+		dataDir := t.TempDir()
+		store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+		if err != nil {
+			t.Fatalf("db.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		ing, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+		if err != nil {
+			t.Fatalf("ingest.NewService: %v", err)
+		}
+
+		now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		vecSelf, _ := voiceprint.NormalizeL2([]float32{1, 0, 0, 0})
+		vecColleague, _ := voiceprint.NormalizeL2([]float32{0, 1, 0, 0})
+		if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+			selfSpk, err := db.EnsureSelfSpeakerTx(ctx, tx, db.FormatTimestamp(now))
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO speakers (id, display_name, is_self, notes, created_at, updated_at)
+				VALUES ('spk-colleague', '齐升', 0, '', ?, ?)
+			`, db.FormatTimestamp(now), db.FormatTimestamp(now)); err != nil {
+				return err
+			}
+			for _, row := range []struct {
+				id, spkID, lbl string
+				vec            []float32
+			}{
+				{"emb-self-seed", selfSpk.ID, db.SelfSpeakerLabel, vecSelf},
+				{"emb-coll-seed", "spk-colleague", "spk_1", vecColleague},
+			} {
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO speaker_embeddings (
+						id, speaker_id, session_id, speaker_label, source_type, model_id,
+						dim, vector_blob, speech_ms, quality_score, verified,
+						sample_start_ms, sample_end_ms, created_at
+					) VALUES (?, ?, NULL, ?, 'offline_bean', 'wespeaker-v1', 4, ?, 20000, 0.95, 1, 0, 0, ?)
+				`, row.id, row.spkID, row.lbl, voiceprint.EncodeVectorBlob(row.vec), db.FormatTimestamp(now)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed gallery: %v", err)
+		}
+
+		wavPath := filepath.Join(t.TempDir(), "mono-lunch.wav")
+		writeSyntheticWAV(t, ffmpegBin, wavPath, false, "14")
+		wavBytes, _ := os.ReadFile(wavPath)
+		res := ingestWAVBytes(t, ctx, ing, wavBytes, "mono-lunch.wav", "offline_bean", "mono_mixed", now, 14000)
+
+		// spk_0 scores ~0.62 against [我] (below 0.72 auto-bind -> pending_review draft -> [我]);
+		// spk_1 scores ~0.85 against colleague. All speakers succeed -> attempt stage = 'done'.
+		vecSelfDraft, _ := voiceprint.NormalizeL2([]float32{0.62, 0.20, 0.7587, 0})
+		vecCollMatch, _ := voiceprint.NormalizeL2([]float32{0.10, 0.85, 0.5172, 0})
+		ext := customMapVPExtractor{
+			modelID: "wespeaker-v1",
+			byLabel: map[string][]float32{
+				"spk_0": vecSelfDraft,
+				"spk_1": vecCollMatch,
+			},
+		}
+
+		w, err := NewWorker(WorkerConfig{
+			Store:   store,
+			DataDir: dataDir,
+			ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+				return []provider.ASRSegment{
+					{StartMs: 200, EndMs: 6500, Speaker: "spk_0", Text: "点个乾隆白菜吧，顺便聊聊团队安排。"},
+					{StartMs: 7000, EndMs: 13500, Speaker: "spk_1", Text: "行啊，我再加两个菜。"},
+				}, nil
+			}},
+			Voiceprint: VoiceprintConfig{
+				Enabled:   true,
+				ModelID:   "wespeaker-v1",
+				Extractor: ext,
+			},
+			Now: func() time.Time { return now.Add(time.Minute) },
+		})
+		if err != nil {
+			t.Fatalf("NewWorker: %v", err)
+		}
+		for range 2 {
+			if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+				t.Fatalf("ProcessNext = (%v, %v)", ok, err)
+			}
+		}
+
+		var attemptStage string
+		if err := store.Reader().QueryRowContext(ctx, `
+			SELECT stage FROM voiceprint_attempts WHERE session_id = ? AND model_id = 'wespeaker-v1'
+		`, res.SessionID).Scan(&attemptStage); err != nil {
+			t.Fatalf("query voiceprint_attempts: %v", err)
+		}
+		if attemptStage != "done" {
+			t.Fatalf("voiceprint_attempts.stage = %q, want done", attemptStage)
+		}
+		var pendingSelfDrafts int
+		if err := store.Reader().QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM edit_drafts
+			WHERE session_id = ? AND edit_type = 'rename_speaker' AND status = 'pending_review'
+			  AND json_extract(payload_json, '$.display_name') = '我'
+		`, res.SessionID).Scan(&pendingSelfDrafts); err != nil {
+			t.Fatalf("count pending self drafts: %v", err)
+		}
+		if pendingSelfDrafts != 1 {
+			t.Fatalf("pendingSelfDrafts = %d, want 1", pendingSelfDrafts)
+		}
+		sess, err := store.GetSession(ctx, res.SessionID)
+		if err != nil {
+			t.Fatalf("GetSession: %v", err)
+		}
+		if !sess.SelfParticipated {
+			t.Fatal("mono session with completed voiceprint and pending -> [我] draft MUST stay self_participated=true")
+		}
+	})
+}
+
+type customMapVPExtractor struct {
+	modelID string
+	byLabel map[string][]float32
+}
+
+func (c customMapVPExtractor) Extract(_ context.Context, slices []voiceprint.SliceInput) (voiceprint.ExtractResponse, error) {
+	results := make([]voiceprint.EmbedResult, 0, len(slices))
+	for _, sl := range slices {
+		vec := c.byLabel[sl.SpeakerLabel]
+		results = append(results, voiceprint.EmbedResult{
+			SpeakerLabel: sl.SpeakerLabel,
+			Status:       voiceprint.StatusOK,
+			Vector:       vec,
+			SpeechMs:     6000,
+			WindowCount:  2,
+			QualityScore: 0.9,
+		})
+	}
+	return voiceprint.ExtractResponse{ModelID: c.modelID, Dim: 4, Results: results}, nil
+}
+
+func (c customMapVPExtractor) Health(_ context.Context) voiceprint.HealthStatus {
+	return voiceprint.HealthStatus{OK: true, Mode: "cli", ModelID: c.modelID, Message: "ok"}
 }
 
 type degradedVPExtractor struct {

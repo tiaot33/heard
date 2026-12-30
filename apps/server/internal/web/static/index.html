@@ -353,7 +353,6 @@
                   <div class="toolbar">
                     <button id="rerun-correct-btn" class="btn btn-ghost btn-sm" data-rerun-stage="correct" type="button">重跑校对</button>
                     <button id="rerun-summarize-btn" class="btn btn-ghost btn-sm" data-rerun-stage="summarize" type="button">重跑摘要</button>
-                    <button id="rerun-embed-btn" class="btn btn-ghost btn-sm" data-rerun-stage="embed" type="button">重跑向量</button>
                   </div>
                 </div>
                 <div id="detail-echo-banner" class="echo-banner hidden" role="status">
@@ -1170,6 +1169,18 @@
               </form>
             </div>
           </div>
+        </div>
+
+        <div class="ops-section">
+          <div class="panel-header">
+            <h2>语义向量索引状态与维护</h2>
+            <div class="toolbar">
+              <button id="emb-backfill-btn" class="btn btn-primary btn-sm" type="button">补齐缺失/旧模型向量</button>
+              <button id="emb-rebuild-btn" class="btn btn-ghost btn-sm" type="button">全量重建语义向量</button>
+              <button id="emb-status-refresh-btn" class="btn btn-ghost btn-sm" type="button">刷新状态</button>
+            </div>
+          </div>
+          <div id="embedding-ops-card" class="card"></div>
         </div>
 
         <div class="ops-section">

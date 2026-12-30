@@ -26,10 +26,16 @@ func TestWebVoiceprintStaticControlsAndNodeVM(t *testing.T) {
 		`id="drafts-batch-bar"`,
 		`id="voiceprint-ops-card"`,
 		`id="vp-backfill-btn"`,
+		`id="embedding-ops-card"`,
+		`id="emb-backfill-btn"`,
+		`id="emb-rebuild-btn"`,
 	} {
 		if !strings.Contains(string(indexHTML), token) {
 			t.Fatalf("index.html missing %q", token)
 		}
+	}
+	if strings.Contains(string(indexHTML), `id="rerun-embed-btn"`) {
+		t.Fatalf("index.html must not render per-session rerun-embed-btn in session detail")
 	}
 
 	jsResp, err := http.Get(fx.ts.URL + "/assets/app.js")
@@ -44,6 +50,8 @@ func TestWebVoiceprintStaticControlsAndNodeVM(t *testing.T) {
 		"/api/v1/speakers",
 		"/api/v1/voiceprint/status",
 		"/api/v1/voiceprint/backfill",
+		"/api/v1/ops/embeddings/status",
+		"/api/v1/ops/embeddings/backfill",
 		"/api/v1/drafts/batch-review",
 		"playInlineSamplePreview",
 	} {
@@ -197,6 +205,11 @@ let fetchHandler = async (url, opts) => {
   if (url === "/api/v1/drafts/batch-review") return jsonResp({ action: "approve", processed: 1, drafts: [] });
   if (url === "/api/v1/voiceprint/status") return jsonResp({ enabled: true, mode: "cli", model_id: "campplus-v1", health: { ok: true, mode: "cli", message: "ready" }, verified_embeddings: 3, unmatched_embeddings: 2, pending_backfill_sessions: 1, active_jobs: 0, failed_jobs: 0 });
   if (url === "/api/v1/voiceprint/backfill") return jsonResp({ enqueued_count: 1, skipped_count: 0, model_id: "campplus-v1" });
+  if (url === "/api/v1/ops/embeddings/status") return jsonResp({ enabled: true, model: "text-embedding-3-large", total_done_sessions: 5, indexed_sessions: 3, missing_vector_sessions: 1, stale_model_sessions: 1, pending_backfill_sessions: 2, indexed_chunks: 18, total_chunks: 24, active_jobs: 0, failed_jobs: 0 });
+  if (url === "/api/v1/ops/embeddings/backfill") {
+    const body = JSON.parse(opts.body || "{}");
+    return jsonResp({ model: "text-embedding-3-large", force: Boolean(body.force), enqueued_count: body.force ? 5 : 2, skipped_count: 0 });
+  }
   if (url.startsWith("/api/v1/jobs")) return jsonResp({ jobs: [{ job_id: "j-vp-1", session_id: "s-1", job_type: "voiceprint", status: "done", stage: "done", attempts: 1, max_attempts: 3 }] });
   if (url === "/api/v1/pullsync/status") return jsonResp({ sources: [] });
   if (url.startsWith("/api/v1/sessions?")) return jsonResp({ sessions: [{ session_id: "s-1", title: "Bean Meeting", kind: "conversation", status: "done", started_at: "2026-12-14T10:00:00Z", duration_ms: 30000 }] });
@@ -285,6 +298,16 @@ const flush = async () => {
   await getEl("vp-backfill-btn").dispatch("click");
   await flush();
   assert.ok(calls.some((c) => c.url === "/api/v1/voiceprint/backfill" && c.method === "POST"), "expected POST /api/v1/voiceprint/backfill");
+
+  const embTexts = collectTexts(getEl("embedding-ops-card")).join(" ");
+  assert.ok(embTexts.includes("text-embedding-3-large") && embTexts.includes("待补齐/重建 2 场"), "embedding ops card should render model and pending count");
+  assert.strictEqual(getEl("emb-backfill-btn").disabled, false, "emb-backfill-btn should be enabled when pending > 0");
+  await getEl("emb-backfill-btn").dispatch("click");
+  await flush();
+  assert.ok(calls.some((c) => c.url === "/api/v1/ops/embeddings/backfill" && c.method === "POST" && JSON.parse(c.body).force === false), "expected POST /api/v1/ops/embeddings/backfill force=false");
+  await getEl("emb-rebuild-btn").dispatch("click");
+  await flush();
+  assert.ok(calls.some((c) => c.url === "/api/v1/ops/embeddings/backfill" && c.method === "POST" && JSON.parse(c.body).force === true), "expected POST /api/v1/ops/embeddings/backfill force=true");
 
   await tabBtns.find((b) => b.dataset.tab === "sessions").dispatch("click");
   await flush();

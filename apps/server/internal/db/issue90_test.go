@@ -411,3 +411,179 @@ func TestAggregateClusterNameSuggestionsSQL(t *testing.T) {
 		t.Fatalf("cluster B tie-break suggestions = %+v, want 阿哲 ranked first", b)
 	}
 }
+
+func TestRecomputeSessionSelfParticipatedPendingSelfDrafts(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "self-part-drafts.db")
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	nowStr := FormatTimestamp(time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC))
+
+	// Seed canonical self speaker + verified self gallery for wespeaker-v1.
+	var selfID string
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-self-gallery', 'self gallery', 'offline_bean', ?, ?, 20000, 'done', ?, ?)
+	`, nowStr, nowStr, nowStr, nowStr); err != nil {
+		t.Fatalf("seed s-self-gallery: %v", err)
+	}
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		selfSpk, err := EnsureSelfSpeakerTx(ctx, tx, nowStr)
+		if err != nil {
+			return err
+		}
+		selfID = selfSpk.ID
+		return UpsertSpeakerEmbeddingTx(ctx, tx, SpeakerEmbedding{
+			ID: "emb-self-1", SpeakerID: selfID, SessionID: "s-self-gallery",
+			SpeakerLabel: SelfSpeakerLabel, SourceType: "offline_bean", ModelID: "wespeaker-v1",
+			Dim: 4, VectorBlob: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+			SpeechMs: 12000, QualityScore: 0.9, Verified: true, CreatedAt: nowStr,
+		}, 10)
+	}); err != nil {
+		t.Fatalf("seed self gallery: %v", err)
+	}
+
+	seedMonoDone := func(id, layout string) {
+		t.Helper()
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+			VALUES (?, ?, 'offline_bean', ?, ?, 60000, ?, 'done', ?, ?)
+		`, id, id, nowStr, nowStr, "a-"+id, nowStr, nowStr); err != nil {
+			t.Fatalf("seed session %s: %v", id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+			VALUES (?, ?, 'primary', 'offline_bean', ?, ?, ?, 60000, ?, 100, 'archive/a.ogg', '{}', ?)
+		`, "a-"+id, id, layout, nowStr, nowStr, "sha-"+id, nowStr); err != nil {
+			t.Fatalf("seed asset %s: %v", id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO session_speakers (session_id, speaker_label, display_name, talk_duration_ms, turn_count, talk_ratio, resolution_source, updated_at)
+			VALUES (?, 'spk_0', '', 30000, 10, 1.0, '', ?)
+		`, id, nowStr); err != nil {
+			t.Fatalf("seed speaker %s: %v", id, err)
+		}
+		if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+			return RecordVoiceprintAttemptTx(ctx, tx, id, "wespeaker-v1", "done", nowStr)
+		}); err != nil {
+			t.Fatalf("record vp attempt %s: %v", id, err)
+		}
+	}
+
+	addDraft := func(id, sid, editType, status, source, payload string) {
+		t.Helper()
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, diff_preview, reason, status, source, created_at)
+			VALUES (?, ?, ?, ?, 'diff', 'reason', ?, ?, ?)
+		`, id, sid, editType, payload, status, source, nowStr); err != nil {
+			t.Fatalf("seed draft %s: %v", id, err)
+		}
+	}
+
+	recompute := func(sid string) bool {
+		t.Helper()
+		var got bool
+		if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+			var err error
+			got, err = RecomputeSessionSelfParticipatedTx(ctx, tx, sid, "wespeaker-v1", nowStr)
+			return err
+		}); err != nil {
+			t.Fatalf("RecomputeSessionSelfParticipatedTx(%s): %v", sid, err)
+		}
+		return got
+	}
+
+	// 1. Direct pending rename_speaker draft targeting [我] (e.g. 0.62 below 0.72 auto-bind) -> stays true.
+	seedMonoDone("s-direct-self", "mono_mixed")
+	addDraft("d-direct-self", "s-direct-self", "rename_speaker", "pending_review", "voiceprint",
+		`{"speaker_label":"spk_0","display_name":"我","speaker_id":"`+selfID+`","confidence":0.6175,"margin":0.1}`)
+	if !recompute("s-direct-self") {
+		t.Fatal("mono session with pending voiceprint draft -> [我] must stay self_participated=true")
+	}
+
+	// 2. Contested runner-up [我] candidate within margin (noisy lunch: 0.5509 vs 0.5269, gap 0.024 <= 0.08) -> stays true.
+	seedMonoDone("s-contested-self", "mono_mixed")
+	addDraft("d-contested-self", "s-contested-self", "rename_speaker", "pending_review", "voiceprint",
+		`{"speaker_label":"spk_0","display_name":"蔺心所","speaker_id":"spk-other","confidence":0.5509,"margin":0.024,"candidates":[{"speaker_id":"spk-other","display_name":"蔺心所","score":0.5509},{"speaker_id":"`+selfID+`","display_name":"我","is_self":true,"score":0.5269}]}`)
+	if !recompute("s-contested-self") {
+		t.Fatal("mono session with contested runner-up [我] candidate (0.55 vs 0.53) must stay self_participated=true")
+	}
+
+	// 3. Runner-up [我] clearing draft threshold (0.57 >= 0.55) while #1 is below high threshold (0.68 < 0.72) -> stays true.
+	seedMonoDone("s-strong-runnerup", "mono_mixed")
+	addDraft("d-strong-runnerup", "s-strong-runnerup", "rename_speaker", "pending_review", "voiceprint",
+		`{"speaker_label":"spk_0","display_name":"同事","speaker_id":"spk-other","confidence":0.68,"margin":0.11,"candidates":[{"speaker_id":"spk-other","display_name":"同事","score":0.68},{"speaker_id":"`+selfID+`","display_name":"我","is_self":true,"score":0.57}]}`)
+	if !recompute("s-strong-runnerup") {
+		t.Fatal("mono session with runner-up [我] >= 0.55 and #1 < 0.72 must stay self_participated=true")
+	}
+
+	// 4. Genuine non-self session where [我] is far behind (0.76 vs 0.30) -> MUST fold to false.
+	seedMonoDone("s-clear-colleague", "mono_mixed")
+	addDraft("d-clear-colleague", "s-clear-colleague", "rename_speaker", "pending_review", "voiceprint",
+		`{"speaker_label":"spk_0","display_name":"蔺心所","speaker_id":"spk-other","confidence":0.7616,"margin":0.048,"candidates":[{"speaker_id":"spk-other","display_name":"蔺心所","score":0.7616},{"speaker_id":"`+selfID+`","display_name":"我","is_self":true,"score":0.30}]}`)
+	if recompute("s-clear-colleague") {
+		t.Fatal("mono session where [我] scored 0.30 vs 0.76 must fold to self_participated=false")
+	}
+
+	// 5. High-confidence non-self match (0.85 >= 0.72) beating [我] (0.56) by wide margin (0.29 > 0.08) -> MUST fold to false.
+	seedMonoDone("s-highconf-other", "mono_mixed")
+	addDraft("d-highconf-other", "s-highconf-other", "rename_speaker", "pending_review", "voiceprint",
+		`{"speaker_label":"spk_0","display_name":"同事","speaker_id":"spk-other","confidence":0.85,"margin":0.29,"candidates":[{"speaker_id":"spk-other","display_name":"同事","score":0.85},{"speaker_id":"`+selfID+`","display_name":"我","is_self":true,"score":0.56}]}`)
+	if recompute("s-highconf-other") {
+		t.Fatal("mono session with high-confidence non-self match (0.85 vs 0.56) must fold to self_participated=false")
+	}
+
+	// 6. Non-rename_speaker pending drafts (update_title) and rejected self drafts must NOT prevent folding.
+	seedMonoDone("s-rejected-self", "mono_mixed")
+	addDraft("d-rejected-self", "s-rejected-self", "rename_speaker", "rejected", "voiceprint",
+		`{"speaker_label":"spk_0","display_name":"我","speaker_id":"`+selfID+`","confidence":0.62}`)
+	addDraft("d-title", "s-rejected-self", "update_title", "pending_review", "pipeline", `{"title":"午饭"}`)
+	if recompute("s-rejected-self") {
+		t.Fatal("mono session with only rejected self draft and pending title draft must fold to self_participated=false")
+	}
+
+	// 7. Dual-track recording with silent [我] track still folds even if a pending rename draft exists.
+	seedMonoDone("s-dual-silent", "dual_me_remote")
+	addDraft("d-dual", "s-dual-silent", "rename_speaker", "pending_review", "external",
+		`{"speaker_label":"spk_0","display_name":"我"}`)
+	if recompute("s-dual-silent") {
+		t.Fatal("dual_me_remote with zero left-track speech must remain self_participated=false")
+	}
+
+	// 8. Startup schema reconciliation heals pre-existing DB rows that were wrongly folded to 0 before upgrade.
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE sessions SET self_participated = 0 WHERE id IN ('s-direct-self', 's-contested-self', 's-clear-colleague', 's-dual-silent')
+	`); err != nil {
+		t.Fatalf("simulate legacy folded rows: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close before reopen: %v", err)
+	}
+
+	reopened, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open: %v", err)
+	}
+	defer reopened.Close()
+
+	for _, tc := range []struct {
+		sid  string
+		want bool
+	}{
+		{"s-direct-self", true},
+		{"s-contested-self", true},
+		{"s-clear-colleague", false},
+		{"s-dual-silent", false},
+	} {
+		sess, err := reopened.GetSession(ctx, tc.sid)
+		if err != nil {
+			t.Fatalf("reopened GetSession(%s): %v", tc.sid, err)
+		}
+		if sess.SelfParticipated != tc.want {
+			t.Fatalf("after InitSchema reconcile, session %s self_participated=%v, want %v", tc.sid, sess.SelfParticipated, tc.want)
+		}
+	}
+}

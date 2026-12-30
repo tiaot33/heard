@@ -94,6 +94,7 @@ func RunRetroactiveMatchTx(
 
 	th := normalizeThresholds(thresholds)
 	created := 0
+	touchedSessions := make(map[string]bool)
 	for _, u := range unmatchedRows {
 		if u.SpeakerLabel == stats.SelfSpeakerLabel {
 			continue
@@ -217,7 +218,13 @@ func RunRetroactiveMatchTx(
 		`, uuid.NewV7().String(), u.SessionID, string(payloadBytes), diffPreview, reason, source, string(baseBytes), nowStr); err != nil {
 			return created, fmt.Errorf("insert retroactive rename draft: %w", err)
 		}
+		touchedSessions[u.SessionID] = true
 		created++
+	}
+	for sessID := range touchedSessions {
+		if _, err := db.RecomputeSessionSelfParticipatedTx(ctx, tx, sessID, modelID, nowStr); err != nil {
+			return created, err
+		}
 	}
 	return created, nil
 }

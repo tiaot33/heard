@@ -235,6 +235,21 @@ type EmbeddingProvider interface {
 	Embed(ctx context.Context, texts []string) (EmbeddingResult, error)
 }
 
+// EmbeddingModelName returns the configured model identifier for emb when the
+// provider exposes ModelName() string or Model() string, or "" otherwise.
+func EmbeddingModelName(emb EmbeddingProvider) string {
+	if emb == nil {
+		return ""
+	}
+	if named, ok := emb.(interface{ ModelName() string }); ok {
+		return strings.TrimSpace(named.ModelName())
+	}
+	if named, ok := emb.(interface{ Model() string }); ok {
+		return strings.TrimSpace(named.Model())
+	}
+	return ""
+}
+
 type TranscriptLine struct {
 	Speaker string `json:"speaker"`
 	StartMs int64  `json:"start_ms"`
