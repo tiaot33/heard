@@ -5,6 +5,7 @@ on:
     paths:
       - "apps/local-infer/**"
       - "apps/server/internal/provider/openai_asr.go"
+      - "apps/server/internal/provider/local_infer.go"
       - "apps/server/internal/provider/types.go"
       - ".github/workflows/local-infer-ci.yml"
   push:
@@ -13,6 +14,7 @@ on:
     paths:
       - "apps/local-infer/**"
       - "apps/server/internal/provider/openai_asr.go"
+      - "apps/server/internal/provider/local_infer.go"
       - "apps/server/internal/provider/types.go"
       - ".github/workflows/local-infer-ci.yml"
   workflow_dispatch:
@@ -26,31 +28,19 @@ permissions:
 
 jobs:
   check:
-    name: Linux Clippy & Tests (Rust + Go Compat)
+    name: Linux Lint & Tests (Python + Go Compat)
     runs-on: ubuntu-latest
-    env:
-      CARGO_TERM_COLOR: always
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux TLS headers and ffmpeg
+      - name: Install ffmpeg
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            ffmpeg \
-            libssl-dev \
-            pkg-config
+          sudo apt-get install -y --no-install-recommends ffmpeg
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Cargo builds
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "apps/local-infer -> target"
+      - name: Set up Python & uv
+        uses: astral-sh/setup-uv@v5
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -58,16 +48,13 @@ jobs:
           go-version-file: apps/server/go.mod
           cache-dependency-path: apps/server/go.sum
 
-      - name: Run clippy on apps/local-infer
+      - name: Sync dependencies and lint
+        working-directory: apps/local-infer
         run: |
-          cargo clippy \
-            --manifest-path apps/local-infer/Cargo.toml \
-            --locked \
-            --all-targets \
-            -- -D warnings
+          uv sync --extra dev --locked
+          uv run ruff check heard_local_infer tests
 
-      - name: Run apps/local-infer tests (including Go compatibility)
+      - name: Run pytest (including unmodified Go client compatibility)
+        working-directory: apps/local-infer
         run: |
-          cargo test \
-            --manifest-path apps/local-infer/Cargo.toml \
-            --locked
+          uv run pytest -v

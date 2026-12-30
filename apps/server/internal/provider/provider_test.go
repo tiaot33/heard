@@ -1848,7 +1848,7 @@ func TestOpenAICompatLLMCorrectTranscriptAudioGroundedInputAudio(t *testing.T) {
 		t.Fatalf("message count = %d, want 2", len(gotReq.Messages))
 	}
 	sysPrompt := gotReq.Messages[0].Content
-	for _, needle := range []string{"锁定时间戳", "start_ms", "words_json", "严禁擅改说话人", "speaker_label", "[Hard Speech]"} {
+	for _, needle := range []string{"锁定时间戳", "start_ms", "words_json", "严禁擅改说话人", "speaker_label", "[Hard Speech]", "[Unintelligible Speech]"} {
 		if !strings.Contains(sysPrompt, needle) {
 			t.Errorf("audio system prompt missing hard guardrail %q:\n%s", needle, sysPrompt)
 		}

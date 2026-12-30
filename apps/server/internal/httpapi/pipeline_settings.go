@@ -32,6 +32,7 @@ type PipelineSettingsManagerConfig struct {
 	Store             *db.Store
 	BaseConfig        config.Config
 	LocalInferMonitor *provider.LocalInferMonitor
+	LocalInferOps     *LocalInferOpsManager
 	ApplyHook         PipelineApplyHook
 	HTTPClient        *http.Client
 	Now               func() time.Time
@@ -41,6 +42,7 @@ type PipelineSettingsManager struct {
 	store             *db.Store
 	baseCfg           config.Config
 	localInferMonitor *provider.LocalInferMonitor
+	localInferOps     *LocalInferOpsManager
 	applyHook         PipelineApplyHook
 	httpClient        *http.Client
 	now               func() time.Time
@@ -63,6 +65,7 @@ func NewPipelineSettingsManager(cfg PipelineSettingsManagerConfig) (*PipelineSet
 		store:             cfg.Store,
 		baseCfg:           cfg.BaseConfig,
 		localInferMonitor: cfg.LocalInferMonitor,
+		localInferOps:     cfg.LocalInferOps,
 		applyHook:         cfg.ApplyHook,
 		httpClient:        cfg.HTTPClient,
 		now:               nowFn,
@@ -88,6 +91,16 @@ func (m *PipelineSettingsManager) SetLocalInferMonitor(mon *provider.LocalInferM
 	}
 	m.mu.Lock()
 	m.localInferMonitor = mon
+	m.mu.Unlock()
+}
+
+// SetLocalInferOps attaches the live local-infer pause/unload manager after initialization.
+func (m *PipelineSettingsManager) SetLocalInferOps(ops *LocalInferOpsManager) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.localInferOps = ops
 	m.mu.Unlock()
 }
 
@@ -461,6 +474,7 @@ func (m *PipelineSettingsManager) Snapshot() PipelineSettingsResponse {
 	eff := m.effective
 	updatedAt := m.updatedAt
 	mon := m.localInferMonitor
+	ops := m.localInferOps
 	m.mu.RUnlock()
 
 	var nodeStatus *LocalInferNodeStatus
@@ -470,6 +484,18 @@ func (m *PipelineSettingsManager) Snapshot() PipelineSettingsResponse {
 		liOnline = li.Online
 		liActive = li.Active
 		nodeStatus = LocalInferNodeStatusFromStatus(li)
+	}
+	if ops != nil {
+		pst := ops.PauseState()
+		if nodeStatus != nil {
+			ApplyLocalInferPauseState(nodeStatus, pst)
+		} else if pst.Paused {
+			nodeStatus = &LocalInferNodeStatus{
+				Paused:      true,
+				PausedAt:    pst.PausedAt,
+				PauseReason: pst.Reason,
+			}
+		}
 	}
 
 	effASR := eff.EffectiveASRProvider()
@@ -1127,6 +1153,7 @@ func (m *PipelineSettingsManager) snapshotLocked() PipelineSettingsResponse {
 	eff := m.effective
 	updatedAt := m.updatedAt
 	mon := m.localInferMonitor
+	ops := m.localInferOps
 
 	// Reuse Snapshot logic on copied values.
 	tmp := &PipelineSettingsManager{
@@ -1135,6 +1162,7 @@ func (m *PipelineSettingsManager) snapshotLocked() PipelineSettingsResponse {
 		effective:         eff,
 		updatedAt:         updatedAt,
 		localInferMonitor: mon,
+		localInferOps:     ops,
 	}
 	return tmp.Snapshot()
 }
@@ -1208,7 +1236,7 @@ func (m *PipelineSettingsManager) testLocalInfer(
 		}
 	}
 
-	backendDesc := cmp.Or(health.ASRBackend, "CrispASR")
+	backendDesc := cmp.Or(health.ASRBackend, "local-infer")
 	deviceDesc := cmp.Or(health.Device, "CPU")
 	msg := fmt.Sprintf("连接成功：heard-local-infer 在线（设备：%s · 后端：%s", deviceDesc, backendDesc)
 	if health.AlignerBackend != "" {

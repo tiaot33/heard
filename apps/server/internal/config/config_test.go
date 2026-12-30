@@ -1463,4 +1463,14 @@ func TestLocalInferMaxWindowDefaultsAndOverrides(t *testing.T) {
 	if _, err := Load([]string{"--local-infer-max-window", "-1m"}, nil); err == nil {
 		t.Fatal("expected negative --local-infer-max-window to fail validation")
 	}
+
+	// 4. EffectiveLocalInferASRTimeout defaults to 10m and honors explicit ASRTimeout override.
+	var defaultTimeoutCfg Config
+	if got := defaultTimeoutCfg.EffectiveLocalInferASRTimeout(); got != DefaultLocalInferASRTimeout {
+		t.Fatalf("defaultTimeoutCfg.EffectiveLocalInferASRTimeout() = %v, want %v", got, DefaultLocalInferASRTimeout)
+	}
+	explicitTimeoutCfg := Config{ASRTimeout: 14 * time.Minute}
+	if got := explicitTimeoutCfg.EffectiveLocalInferASRTimeout(); got != 14*time.Minute {
+		t.Fatalf("explicitTimeoutCfg.EffectiveLocalInferASRTimeout() = %v, want 14m", got)
+	}
 }

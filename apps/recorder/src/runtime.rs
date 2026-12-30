@@ -32,8 +32,9 @@ use crate::state::RecorderState;
 use crate::uploader::{ActiveUploadProgress, Uploader, UploaderConfig};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::uploader::{
-    ConnectionCheckStatus, PollJobOutcome, ServerConnectionReport, ServerOpsOutcome,
-    ServerOpsReport, classify_safe_error_summary, fetch_server_ops_status, probe_server_connection,
+    ConnectionCheckStatus, LocalInferControlOutcome, PollJobOutcome, ServerConnectionReport,
+    ServerOpsOutcome, ServerOpsReport, classify_safe_error_summary, fetch_server_ops_status,
+    pause_local_infer, probe_server_connection, resume_local_infer, unload_local_infer,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -947,6 +948,46 @@ impl RecorderRuntimeHandle {
         )
     }
 
+    pub fn pause_local_infer(
+        &self,
+        server_url: &str,
+        auth_token_draft: Option<&str>,
+        abort_in_flight: bool,
+    ) -> LocalInferControlOutcome {
+        self.control_local_infer_with_lookup_timeout(
+            server_url,
+            auth_token_draft,
+            INTERNAL_CMD_TIMEOUT,
+            |cfg| pause_local_infer(cfg, abort_in_flight),
+        )
+    }
+
+    pub fn resume_local_infer(
+        &self,
+        server_url: &str,
+        auth_token_draft: Option<&str>,
+    ) -> LocalInferControlOutcome {
+        self.control_local_infer_with_lookup_timeout(
+            server_url,
+            auth_token_draft,
+            INTERNAL_CMD_TIMEOUT,
+            resume_local_infer,
+        )
+    }
+
+    pub fn unload_local_infer(
+        &self,
+        server_url: &str,
+        auth_token_draft: Option<&str>,
+    ) -> LocalInferControlOutcome {
+        self.control_local_infer_with_lookup_timeout(
+            server_url,
+            auth_token_draft,
+            INTERNAL_CMD_TIMEOUT,
+            unload_local_infer,
+        )
+    }
+
     fn resolve_saved_probe_token(
         &self,
         normalized_url: &str,
@@ -1051,6 +1092,39 @@ impl RecorderRuntimeHandle {
                 normalized_url: Some(normalized_url),
                 outcome: ServerOpsOutcome::Unreachable { detail },
             },
+        }
+    }
+
+    fn control_local_infer_with_lookup_timeout(
+        &self,
+        server_url: &str,
+        auth_token_draft: Option<&str>,
+        lookup_timeout: Duration,
+        op: impl FnOnce(&UploaderConfig) -> LocalInferControlOutcome,
+    ) -> LocalInferControlOutcome {
+        let normalized_url = match normalize_server_url(server_url) {
+            Ok(url) => url,
+            Err(err) => {
+                return LocalInferControlOutcome::InvalidConfig {
+                    detail: err.to_string(),
+                };
+            }
+        };
+
+        if let Some(raw) = auth_token_draft
+            && (!raw.trim().is_empty() || raw.chars().any(char::is_control))
+        {
+            let cfg = UploaderConfig::new(normalized_url, raw);
+            return op(&cfg);
+        }
+
+        match self.resolve_saved_probe_token(&normalized_url, lookup_timeout) {
+            Ok(resolved_token) => {
+                let cfg =
+                    UploaderConfig::new(normalized_url, resolved_token.unwrap_or_default());
+                op(&cfg)
+            }
+            Err(detail) => LocalInferControlOutcome::Unreachable { detail },
         }
     }
 

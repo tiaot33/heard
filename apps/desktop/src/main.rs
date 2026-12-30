@@ -4,11 +4,12 @@ use heard_desktop::i18n::{DesktopPrefs, LanguagePreference, Locale};
 use heard_desktop::model::{
     AppRuleMembership, ConnectionTestState, ConnectionTestTone, DEFAULT_END_GRACE_PLACEHOLDER,
     DEFAULT_PREROLL_PLACEHOLDER, DEFAULT_WHITELIST_HOLD_PLACEHOLDER, EchoTipEvent,
-    EchoTipNotifierState, LocalInferCardPresentation, LocalInferPanelState, LocalInferPillTone,
-    LocalInferSlotCell, LocalInferStageState, OnboardingChecklistState, OutboxFlushTone,
-    OutboxFlushTransition, OutboxFlushUiState, ProbeContext, QuickStartDraft, SaveDoneOutcome,
-    SaveRequest, SettingsDraft, SettingsFormState, StatusTone, SummaryReadyNotifierState,
-    TokenEditAction, TrayPresentation, active_audio_app_rule_membership, app_rule_membership,
+    EchoTipNotifierState, LocalInferCardPresentation, LocalInferControlAction,
+    LocalInferPanelState, LocalInferPillTone, LocalInferSlotCell, LocalInferStageState,
+    LocalInferVisualMode, OnboardingChecklistState, OutboxFlushTone, OutboxFlushTransition,
+    OutboxFlushUiState, ProbeContext, QuickStartDraft, SaveDoneOutcome, SaveRequest,
+    SettingsDraft, SettingsFormState, StatusTone, SummaryReadyNotifierState, TokenEditAction,
+    TrayPresentation, active_audio_app_rule_membership, app_rule_membership,
     auto_detect_card_presentation, blocked_meeting_app_names, count_matching_installed_apps,
     draft_uses_discovered_loopback_token, effective_server_url_for_ui, exclusion_added_feedback,
     filter_active_audio_apps, filter_builtin_blacklist_entries, filter_builtin_meeting_apps,
@@ -38,7 +39,9 @@ use heard_recorder::runtime::{
     install_termination_handler,
 };
 use heard_recorder::uploader::{
-    ServerConnectionReport, ServerOpsReport, fetch_server_ops_status, probe_server_connection,
+    LocalInferControlOutcome, ServerConnectionReport, ServerOpsReport, UploaderConfig,
+    fetch_server_ops_status, pause_local_infer, probe_server_connection, resume_local_infer,
+    unload_local_infer,
 };
 use nsh_base::{button, switch, theme};
 use nsh_core::color::{rgb, rgba};
@@ -637,6 +640,71 @@ fn emit_local_infer_ops_done(host: &HostChannel, seq: u64, report: &ServerOpsRep
     }
 }
 
+fn emit_local_infer_control_done(
+    host: &HostChannel,
+    seq: u64,
+    action: LocalInferControlAction,
+    outcome: &LocalInferControlOutcome,
+) {
+    let payload = serde_json::json!({
+        "seq": seq,
+        "action": action,
+        "outcome": outcome,
+    });
+    if let Ok(json_val) = serde_json::from_value::<JsonValue>(payload) {
+        let _ = host.send("local_infer_control_done", json_val);
+    }
+}
+
+fn format_local_infer_control_feedback(
+    action: LocalInferControlAction,
+    outcome: &LocalInferControlOutcome,
+    locale: Locale,
+) -> (FeedbackTone, String) {
+    match outcome {
+        LocalInferControlOutcome::Ok {
+            aborted_jobs,
+            woken_jobs,
+            unloaded,
+            ..
+        } => match action {
+            LocalInferControlAction::Pause => {
+                (FeedbackTone::Normal, locale.fmt_li_control_paused(*aborted_jobs))
+            }
+            LocalInferControlAction::Resume => {
+                (FeedbackTone::Normal, locale.fmt_li_control_resumed(*woken_jobs))
+            }
+            LocalInferControlAction::Unload => {
+                (FeedbackTone::Normal, locale.fmt_li_control_unloaded(*unloaded))
+            }
+        },
+        LocalInferControlOutcome::Busy => (
+            FeedbackTone::Warning,
+            locale.fmt_li_control_busy().to_owned(),
+        ),
+        LocalInferControlOutcome::Unsupported { status } => (
+            FeedbackTone::Warning,
+            locale.fmt_li_control_unsupported(*status),
+        ),
+        LocalInferControlOutcome::AuthFailed { status } => {
+            (FeedbackTone::Error, locale.fmt_conn_auth_failed(*status))
+        }
+        LocalInferControlOutcome::Unreachable { detail } => {
+            (FeedbackTone::Error, locale.fmt_conn_unreachable(detail))
+        }
+        LocalInferControlOutcome::ServerError { status, detail } => match status {
+            Some(code) => (
+                FeedbackTone::Error,
+                locale.fmt_conn_server_error(*code, detail),
+            ),
+            None => (FeedbackTone::Error, locale.fmt_li_control_failed(detail)),
+        },
+        LocalInferControlOutcome::InvalidConfig { detail } => {
+            (FeedbackTone::Error, locale.fmt_conn_invalid_url(detail))
+        }
+    }
+}
+
 fn li_pill_fg(tone: LocalInferPillTone) -> AdaptiveColor {
     match tone {
         LocalInferPillTone::Ok => AdaptiveColor::rgb(0x15803d, 0x4ade80),
@@ -853,6 +921,8 @@ fn render_local_infer_stage_cell(
 fn render_local_infer_card(
     pres_sig: Memo<LocalInferCardPresentation>,
     locale_sig: Signal<Locale>,
+    on_toggle_pause: impl Fn() + Clone + 'static,
+    on_unload: impl Fn() + Clone + 'static,
     on_refresh: impl Fn() + 'static,
     on_toggle_expand: impl Fn() + Clone + 'static,
 ) -> nsh_core::element::View {
@@ -1068,6 +1138,73 @@ fn render_local_infer_card(
                                     )
                             },
                         ))
+                        // Unload resident models button (shown when online, loaded, and idle)
+                        .child(when(
+                            move || pres_sig.get().show_unload,
+                            move || {
+                                button()
+                                    .disabled(move || !pres_sig.get().unload_enabled)
+                                    .on_press(on_unload.clone())
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .bg(move || theme().background)
+                                    .child(
+                                        text(move || pres_sig.get().unload_label)
+                                            .text_size(px(11.5))
+                                            .text_color(move || {
+                                                if pres_sig.get().unload_enabled {
+                                                    theme().foreground
+                                                } else {
+                                                    theme().muted_foreground
+                                                }
+                                            }),
+                                    )
+                            },
+                        ))
+                        // Pause / Resume local inference button
+                        .child(when(
+                            move || pres_sig.get().show_pause_resume,
+                            move || {
+                                button()
+                                    .disabled(move || !pres_sig.get().pause_resume_enabled)
+                                    .on_press(on_toggle_pause.clone())
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(move || {
+                                        if pres_sig.get().is_paused {
+                                            li_pill_border(LocalInferPillTone::Warn)
+                                        } else {
+                                            theme().border
+                                        }
+                                    })
+                                    .bg(move || {
+                                        if pres_sig.get().is_paused {
+                                            li_pill_bg(LocalInferPillTone::Warn)
+                                        } else {
+                                            theme().background
+                                        }
+                                    })
+                                    .child(
+                                        text(move || pres_sig.get().pause_resume_label)
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if !pres_sig.get().pause_resume_enabled {
+                                                    theme().muted_foreground
+                                                } else if pres_sig.get().is_paused {
+                                                    li_pill_fg(LocalInferPillTone::Warn)
+                                                } else {
+                                                    theme().foreground
+                                                }
+                                            }),
+                                    )
+                            },
+                        ))
                         // Refresh / Retry Probe / Re-probe button
                         .child(
                             button()
@@ -1150,9 +1287,9 @@ fn render_local_infer_card(
                     )
             },
         ))
-        // 4-stage pipeline ribbon (VAD -> ASR -> Diarize -> Voiceprint)
+        // 3-stage local-infer ribbon (ASR -> Diarize -> Aligner)
         .child(when(
-            move || pres_sig.get().stages.len() == 4,
+            move || pres_sig.get().stages.len() == 3,
             move || {
                 view()
                     .flex_row()
@@ -1160,7 +1297,6 @@ fn render_local_infer_card(
                     .child(render_local_infer_stage_cell(pres_sig, 0))
                     .child(render_local_infer_stage_cell(pres_sig, 1))
                     .child(render_local_infer_stage_cell(pres_sig, 2))
-                    .child(render_local_infer_stage_cell(pres_sig, 3))
             },
         ))
         // Offline safe-queue reassurance line
@@ -1172,7 +1308,7 @@ fn render_local_infer_card(
                     .text_color(move || theme().muted_foreground)
             },
         ))
-        // Info box (pure-cloud mode / unconfigured server / checking / legacy)
+        // Info box (paused banner / pure-cloud mode / unconfigured server / checking / legacy)
         .child(when(
             move || pres_sig.get().info_title.is_some(),
             move || {
@@ -1181,17 +1317,38 @@ fn render_local_infer_card(
                     .gap(px(3.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(move || theme().border)
-                    .bg(li_subtle_surface)
+                    .border_color(move || {
+                        if pres_sig.get().mode == LocalInferVisualMode::Paused {
+                            li_pill_border(LocalInferPillTone::Warn)
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if pres_sig.get().mode == LocalInferVisualMode::Paused {
+                            li_pill_bg(LocalInferPillTone::Warn)
+                        } else {
+                            li_subtle_surface()
+                        }
+                    })
                     .child(
                         text(move || pres_sig.get().info_title.unwrap_or_default())
+                            .whitespace_normal()
                             .text_size(px(11.5))
-                            .text_color(move || theme().foreground),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if pres_sig.get().mode == LocalInferVisualMode::Paused {
+                                    li_pill_fg(LocalInferPillTone::Warn)
+                                } else {
+                                    theme().foreground
+                                }
+                            }),
                     )
                     .child(when(
                         move || pres_sig.get().info_hint.is_some(),
                         move || {
                             text(move || pres_sig.get().info_hint.unwrap_or_default())
+                                .whitespace_normal()
                                 .text_size(px(11.0))
                                 .text_color(move || theme().muted_foreground)
                         },
@@ -1373,7 +1530,7 @@ fn render_local_infer_card(
                                     )),
                             ),
                     )
-                    // Group 2: Four-Stage Models (2 rows x 2 cols = 4 items)
+                    // Group 2: Inference Models (3 rows: ASR, Diarizer, Aligner + server note)
                     .child(
                         view()
                             .p(px(10.0))
@@ -1390,59 +1547,8 @@ fn render_local_infer_card(
                                     .pb(px(2.0))
                                     .child(section_title(move || {
                                         locale_sig.get().t().local_infer_group_models
-                                    }))
-                                    .child(when(
-                                        move || {
-                                            pres_sig
-                                                .get()
-                                                .drawer
-                                                .and_then(|d| d.models.vp_dim_badge)
-                                                .is_some()
-                                        },
-                                        move || {
-                                            text(move || {
-                                                pres_sig
-                                                    .get()
-                                                    .drawer
-                                                    .and_then(|d| d.models.vp_dim_badge)
-                                                    .unwrap_or_default()
-                                            })
-                                            .px(px(6.0))
-                                            .py(px(1.5))
-                                            .rounded(px(999.0))
-                                            .border_1()
-                                            .border_color(move || {
-                                                AdaptiveColor::new(
-                                                    rgb(0xddd6fe),
-                                                    rgba(0xa78bfa57),
-                                                )
-                                            })
-                                            .bg(move || {
-                                                AdaptiveColor::new(
-                                                    rgb(0xf5f3ff),
-                                                    rgba(0x8b5cf629),
-                                                )
-                                            })
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .tabular_nums()
-                                            .text_color(move || {
-                                                AdaptiveColor::rgb(0x6d28d9, 0xc4b5fd)
-                                            })
-                                        },
-                                    )),
+                                    })),
                             )
-                            .child(li_mono_kv_row(
-                                move || locale_sig.get().t().li_kv_model_vad,
-                                move || {
-                                    pres_sig
-                                        .get()
-                                        .drawer
-                                        .map(|d| d.models.vad)
-                                        .unwrap_or_default()
-                                },
-                                true,
-                            ))
                             .child(li_mono_kv_row(
                                 move || locale_sig.get().t().li_kv_model_asr,
                                 move || {
@@ -1466,273 +1572,23 @@ fn render_local_infer_card(
                                 true,
                             ))
                             .child(li_mono_kv_row(
-                                move || locale_sig.get().t().li_kv_model_vp,
+                                move || locale_sig.get().t().li_kv_model_aligner,
                                 move || {
                                     pres_sig
                                         .get()
                                         .drawer
-                                        .map(|d| d.models.voiceprint)
+                                        .map(|d| d.models.aligner)
                                         .unwrap_or_default()
                                 },
                                 true,
-                            )),
-                    )
-                    // Group 3: Pipeline Parameters (11 Read-Only Items in 3 Sub-Cards)
-                    .child(
-                        view()
-                            .p(px(10.0))
-                            .gap(px(6.0))
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .bg(li_subtle_surface)
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(section_title(move || {
-                                        locale_sig.get().t().local_infer_group_pipeline
-                                    }))
-                                    .child(hint_text(move || {
-                                        locale_sig.get().t().local_infer_pipeline_readonly_hint
-                                    })),
-                            )
-                            .child(when(
-                                move || {
-                                    pres_sig
-                                        .get()
-                                        .drawer
-                                        .and_then(|d| d.pipeline)
-                                        .is_none()
-                                },
-                                move || {
-                                    hint_text(move || {
-                                        locale_sig.get().t().local_infer_pipeline_missing_hint
-                                    })
-                                },
                             ))
-                            .child(when(
-                                move || {
-                                    pres_sig
-                                        .get()
-                                        .drawer
-                                        .and_then(|d| d.pipeline)
-                                        .is_some()
-                                },
-                                move || {
-                                    view()
-                                        .flex_row()
-                                        .gap(px(8.0))
-                                        // Sub-card 1: VAD (4 items)
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .overflow_hidden()
-                                                .p(px(8.0))
-                                                .gap(px(2.0))
-                                                .rounded(px(6.0))
-                                                .border_1()
-                                                .border_color(move || theme().border)
-                                                .bg(move || theme().card)
-                                                .child(
-                                                    text(move || {
-                                                        locale_sig.get().t().li_pipe_group_vad
-                                                    })
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .pb(px(2.0))
-                                                    .text_color(move || theme().foreground),
-                                                )
-                                                .child(li_mono_kv_row(
-                                                    move || {
-                                                        locale_sig.get().t().li_p_vad_threshold
-                                                    },
-                                                    move || {
-                                                        pres_sig
-                                                            .get()
-                                                            .drawer
-                                                            .and_then(|d| d.pipeline)
-                                                            .map(|p| p.vad_threshold)
-                                                            .unwrap_or_default()
-                                                    },
-                                                    true,
-                                                ))
-                                                .child(li_mono_kv_row(
-                                                    move || {
-                                                        locale_sig.get().t().li_p_vad_min_speech
-                                                    },
-                                                    move || {
-                                                        pres_sig
-                                                            .get()
-                                                            .drawer
-                                                            .and_then(|d| d.pipeline)
-                                                            .map(|p| p.vad_min_speech_ms)
-                                                            .unwrap_or_default()
-                                                    },
-                                                    true,
-                                                ))
-                                                .child(li_mono_kv_row(
-                                                    move || {
-                                                        locale_sig.get().t().li_p_vad_min_silence
-                                                    },
-                                                    move || {
-                                                        pres_sig
-                                                            .get()
-                                                            .drawer
-                                                            .and_then(|d| d.pipeline)
-                                                            .map(|p| p.vad_min_silence_ms)
-                                                            .unwrap_or_default()
-                                                    },
-                                                    true,
-                                                ))
-                                                .child(li_mono_kv_row(
-                                                    move || {
-                                                        locale_sig.get().t().li_p_vad_speech_pad
-                                                    },
-                                                    move || {
-                                                        pres_sig
-                                                            .get()
-                                                            .drawer
-                                                            .and_then(|d| d.pipeline)
-                                                            .map(|p| p.vad_speech_pad_ms)
-                                                            .unwrap_or_default()
-                                                    },
-                                                    true,
-                                                )),
-                                        )
-                                        // Sub-card 2: ASR Chunking (3 items)
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .overflow_hidden()
-                                                .p(px(8.0))
-                                                .gap(px(2.0))
-                                                .rounded(px(6.0))
-                                                .border_1()
-                                                .border_color(move || theme().border)
-                                                .bg(move || theme().card)
-                                                .child(
-                                                    text(move || {
-                                                        locale_sig.get().t().li_pipe_group_asr
-                                                    })
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .pb(px(2.0))
-                                                    .text_color(move || theme().foreground),
-                                                )
-                                                .child(li_mono_kv_row(
-                                                    move || locale_sig.get().t().li_p_max_chunk,
-                                                    move || {
-                                                        pres_sig
-                                                            .get()
-                                                            .drawer
-                                                            .and_then(|d| d.pipeline)
-                                                            .map(|p| p.max_chunk_sec)
-                                                            .unwrap_or_default()
-                                                    },
-                                                    true,
-                                                ))
-                                                .child(li_mono_kv_row(
-                                                    move || locale_sig.get().t().li_p_merge_gap,
-                                                    move || {
-                                                        pres_sig
-                                                            .get()
-                                                            .drawer
-                                                            .and_then(|d| d.pipeline)
-                                                            .map(|p| p.merge_gap_sec)
-                                                            .unwrap_or_default()
-                                                    },
-                                                    true,
-                                                ))
-                                                .child(li_mono_kv_row(
-                                                    move || locale_sig.get().t().li_p_overlap,
-                                                    move || {
-                                                        pres_sig
-                                                            .get()
-                                                            .drawer
-                                                            .and_then(|d| d.pipeline)
-                                                            .map(|p| p.overlap_sec)
-                                                            .unwrap_or_default()
-                                                    },
-                                                    true,
-                                                )),
-                                        )
-                                        // Sub-card 3: Speaker Turn & Merge (4 items)
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .overflow_hidden()
-                                                .p(px(8.0))
-                                                .gap(px(2.0))
-                                                .rounded(px(6.0))
-                                                .border_1()
-                                                .border_color(move || theme().border)
-                                                .bg(move || theme().card)
-                                                .child(
-                                                    text(move || {
-                                                        locale_sig.get().t().li_pipe_group_turn
-                                                    })
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .pb(px(2.0))
-                                                    .text_color(move || theme().foreground),
-                                                )
-                                                .child(li_mono_kv_row(
-                                                    move || {
-                                                        locale_sig.get().t().li_p_turn_min_overlap
-                                                    },
-                                                    move || {
-                                                        pres_sig
-                                                            .get()
-                                                            .drawer
-                                                            .and_then(|d| d.pipeline)
-                                                            .map(|p| p.turn_min_overlap_sec)
-                                                            .unwrap_or_default()
-                                                    },
-                                                    true,
-                                                ))
-                                                .child(li_mono_kv_row(
-                                                    move || {
-                                                        locale_sig.get().t().li_p_turn_min_slice
-                                                    },
-                                                    move || {
-                                                        pres_sig
-                                                            .get()
-                                                            .drawer
-                                                            .and_then(|d| d.pipeline)
-                                                            .map(|p| p.turn_min_slice_sec)
-                                                            .unwrap_or_default()
-                                                    },
-                                                    true,
-                                                ))
-                                                .child(li_mono_kv_row(
-                                                    move || locale_sig.get().t().li_p_merge_pause,
-                                                    move || {
-                                                        pres_sig
-                                                            .get()
-                                                            .drawer
-                                                            .and_then(|d| d.pipeline)
-                                                            .map(|p| p.merge_pause_sec)
-                                                            .unwrap_or_default()
-                                                    },
-                                                    true,
-                                                ))
-                                                .child(li_mono_kv_row(
-                                                    move || locale_sig.get().t().li_p_max_merged,
-                                                    move || {
-                                                        pres_sig
-                                                            .get()
-                                                            .drawer
-                                                            .and_then(|d| d.pipeline)
-                                                            .map(|p| p.max_merged_sec)
-                                                            .unwrap_or_default()
-                                                    },
-                                                    true,
-                                                )),
-                                        )
-                                },
-                            )),
+                            .child(
+                                hint_text(move || {
+                                    locale_sig.get().t().local_infer_server_models_note
+                                })
+                                .pt(px(2.0))
+                                .whitespace_normal(),
+                            ),
                     )
             },
         ))
@@ -2394,6 +2250,65 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     }
                 };
                 emit_local_infer_ops_done(&host, seq, &report);
+            });
+        }
+    };
+
+    let trigger_local_infer_control = {
+        let g_ctrl = Arc::clone(&g);
+        move |action: LocalInferControlAction| {
+            let form = form_sig.get_untracked();
+            let status = status_sig.get_untracked();
+            let Some(raw_url) = effective_server_url_for_ui(&form.draft, &status) else {
+                return;
+            };
+            let probe_ctx = ProbeContext::from_state(&form, &status);
+            let mut started_seq = None;
+            local_infer_sig.update(|st| {
+                started_seq = st.begin_control(action, probe_ctx);
+            });
+            let Some(seq) = started_seq else {
+                return;
+            };
+            let token_action = form.draft.token_action();
+            let runtime = g_ctrl.runtime.clone();
+            let host = g_ctrl.host.clone();
+            let data_dir = g_ctrl.data_dir.clone();
+            let _ = thread::spawn(move || {
+                let outcome = match token_action {
+                    TokenEditAction::KeepExisting => match action {
+                        LocalInferControlAction::Pause => {
+                            runtime.pause_local_infer(&raw_url, None, true)
+                        }
+                        LocalInferControlAction::Resume => {
+                            runtime.resume_local_infer(&raw_url, None)
+                        }
+                        LocalInferControlAction::Unload => {
+                            runtime.unload_local_infer(&raw_url, None)
+                        }
+                    },
+                    TokenEditAction::SetNew(tok) => match action {
+                        LocalInferControlAction::Pause => {
+                            runtime.pause_local_infer(&raw_url, Some(&tok), true)
+                        }
+                        LocalInferControlAction::Resume => {
+                            runtime.resume_local_infer(&raw_url, Some(&tok))
+                        }
+                        LocalInferControlAction::Unload => {
+                            runtime.unload_local_infer(&raw_url, Some(&tok))
+                        }
+                    },
+                    TokenEditAction::ClearExplicitly => {
+                        let discovered = resolve_clear_explicitly_probe_token(&raw_url, &data_dir);
+                        let cfg = UploaderConfig::new(&raw_url, discovered.unwrap_or_default());
+                        match action {
+                            LocalInferControlAction::Pause => pause_local_infer(&cfg, true),
+                            LocalInferControlAction::Resume => resume_local_infer(&cfg),
+                            LocalInferControlAction::Unload => unload_local_infer(&cfg),
+                        }
+                    }
+                };
+                emit_local_infer_control_done(&host, seq, action, &outcome);
             });
         }
     };
@@ -3296,6 +3211,41 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     });
 
     {
+        let refresh_li_after_ctrl = trigger_local_infer_refresh.clone();
+        on_host_event("local_infer_control_done", move |val| {
+            if let Ok(json_val) = serde_json::to_value(val)
+                && let Some(seq) = json_val.get("seq").and_then(|v| v.as_u64())
+                && let Some(act_val) = json_val.get("action").cloned()
+                && let Ok(action) = serde_json::from_value::<LocalInferControlAction>(act_val)
+                && let Some(out_val) = json_val.get("outcome").cloned()
+                && let Ok(outcome) = serde_json::from_value::<LocalInferControlOutcome>(out_val)
+            {
+                let _ = action;
+                let current_ctx = ProbeContext::from_state(
+                    &form_sig.get_untracked(),
+                    &status_sig.get_untracked(),
+                );
+                let mut applied_action = None;
+                local_infer_sig.update(|st| {
+                    applied_action = st.finish_control(seq, &current_ctx, &outcome);
+                });
+                if let Some(done_action) = applied_action {
+                    let locale = locale_sig.get_untracked();
+                    let (tone, msg) =
+                        format_local_infer_control_feedback(done_action, &outcome, locale);
+                    set_feedback_tone(tone, FeedbackSource::Other, Some(msg));
+                    if matches!(
+                        outcome,
+                        LocalInferControlOutcome::Ok { .. } | LocalInferControlOutcome::Busy
+                    ) {
+                        refresh_li_after_ctrl(true);
+                    }
+                }
+            }
+        });
+    }
+
+    {
         let refresh_li_tick = trigger_local_infer_refresh.clone();
         on_host_event("local_infer_poll_tick", move |_| {
             if window_mode.get_untracked() == ActiveWindowMode::Settings {
@@ -3550,6 +3500,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let trigger_flush_win = trigger_outbox_flush.clone();
     let trigger_retry_failed_win = trigger_retry_failed_outbox.clone();
     let trigger_li_refresh_win = trigger_local_infer_refresh.clone();
+    let trigger_li_ctrl_win = trigger_local_infer_control.clone();
     let heard_window: Window = app_window()
         .id("settings")
         .title(move || {
@@ -3656,6 +3607,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             let trigger_flush_settings_outer = trigger_flush_win.clone();
             let trigger_retry_failed_settings_outer = trigger_retry_failed_win.clone();
             let trigger_li_refresh_outer = trigger_li_refresh_win.clone();
+            let trigger_li_ctrl_outer = trigger_li_ctrl_win.clone();
 
             view()
                 .flex_1()
@@ -3995,6 +3947,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         let trigger_retry_failed_settings =
                             trigger_retry_failed_settings_outer.clone();
                         let trigger_li_refresh_btn = trigger_li_refresh_outer.clone();
+                        let trigger_li_ctrl_pause = trigger_li_ctrl_outer.clone();
+                        let trigger_li_ctrl_unload = trigger_li_ctrl_outer.clone();
                         let local_infer_pres_sig = computed(move || {
                             local_infer_sig.get().presentation(
                                 &form_sig.get(),
@@ -5476,6 +5430,17 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         .child(render_local_infer_card(
                             local_infer_pres_sig,
                             locale_sig,
+                            move || {
+                                let action = if local_infer_pres_sig.get_untracked().is_paused {
+                                    LocalInferControlAction::Resume
+                                } else {
+                                    LocalInferControlAction::Pause
+                                };
+                                trigger_li_ctrl_pause(action);
+                            },
+                            move || {
+                                trigger_li_ctrl_unload(LocalInferControlAction::Unload);
+                            },
                             move || {
                                 trigger_li_refresh_btn(true);
                             },
@@ -8846,5 +8811,73 @@ mod tests {
             "recording",
             false
         ));
+    }
+
+    #[test]
+    fn format_local_infer_control_feedback_covers_all_outcomes_in_zh_and_en() {
+        let (t_pause_zh, msg_pause_zh) = format_local_infer_control_feedback(
+            LocalInferControlAction::Pause,
+            &LocalInferControlOutcome::Ok {
+                paused: Some(true),
+                aborted_jobs: Some(1),
+                woken_jobs: None,
+                unloaded: None,
+                local_infer: None,
+            },
+            Locale::ZhCn,
+        );
+        assert_eq!(t_pause_zh, FeedbackTone::Normal);
+        assert!(msg_pause_zh.contains("已暂停本地推理") && msg_pause_zh.contains("1"));
+
+        let (t_resume_en, msg_resume_en) = format_local_infer_control_feedback(
+            LocalInferControlAction::Resume,
+            &LocalInferControlOutcome::Ok {
+                paused: Some(false),
+                aborted_jobs: None,
+                woken_jobs: Some(2),
+                unloaded: None,
+                local_infer: None,
+            },
+            Locale::En,
+        );
+        assert_eq!(t_resume_en, FeedbackTone::Normal);
+        assert!(msg_resume_en.contains("Resumed") && msg_resume_en.contains("2"));
+
+        let (t_unload_zh, msg_unload_zh) = format_local_infer_control_feedback(
+            LocalInferControlAction::Unload,
+            &LocalInferControlOutcome::Ok {
+                paused: None,
+                aborted_jobs: None,
+                woken_jobs: None,
+                unloaded: Some(true),
+                local_infer: None,
+            },
+            Locale::ZhCn,
+        );
+        assert_eq!(t_unload_zh, FeedbackTone::Normal);
+        assert!(msg_unload_zh.contains("已释放"));
+
+        let (t_busy_zh, msg_busy_zh) = format_local_infer_control_feedback(
+            LocalInferControlAction::Unload,
+            &LocalInferControlOutcome::Busy,
+            Locale::ZhCn,
+        );
+        assert_eq!(t_busy_zh, FeedbackTone::Warning);
+        assert!(msg_busy_zh.contains("暂停推理"));
+
+        let (t_unsup_en, msg_unsup_en) = format_local_infer_control_feedback(
+            LocalInferControlAction::Pause,
+            &LocalInferControlOutcome::Unsupported { status: 404 },
+            Locale::En,
+        );
+        assert_eq!(t_unsup_en, FeedbackTone::Warning);
+        assert!(msg_unsup_en.contains("404") && msg_unsup_en.contains("Upgrade apps/server"));
+
+        let (t_auth_zh, _) = format_local_infer_control_feedback(
+            LocalInferControlAction::Pause,
+            &LocalInferControlOutcome::AuthFailed { status: 401 },
+            Locale::ZhCn,
+        );
+        assert_eq!(t_auth_zh, FeedbackTone::Error);
     }
 }

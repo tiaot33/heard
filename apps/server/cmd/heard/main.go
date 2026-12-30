@@ -222,12 +222,23 @@ func buildServiceVoiceprintConfig(cfg config.Config, vpResolved resolvedVoicepri
 	}
 }
 
-func buildCapabilitiesSnapshot(cfg config.Config, monitor *provider.LocalInferMonitor, vpResolved resolvedVoiceprint) httpapi.Capabilities {
+func buildCapabilitiesSnapshot(cfg config.Config, monitor *provider.LocalInferMonitor, vpResolved resolvedVoiceprint, pauseStates ...db.RuntimeLocalInferPauseState) httpapi.Capabilities {
+	var pauseState db.RuntimeLocalInferPauseState
+	if len(pauseStates) > 0 {
+		pauseState = pauseStates[0]
+	}
 	var li provider.LocalInferStatus
 	var nodeStatus *httpapi.LocalInferNodeStatus
 	if monitor != nil {
 		li = monitor.Status()
 		nodeStatus = httpapi.LocalInferNodeStatusFromStatus(li)
+		httpapi.ApplyLocalInferPauseState(nodeStatus, pauseState)
+	} else if pauseState.Paused {
+		nodeStatus = &httpapi.LocalInferNodeStatus{
+			Paused:      true,
+			PausedAt:    pauseState.PausedAt,
+			PauseReason: pauseState.Reason,
+		}
 	}
 	effASR := cfg.EffectiveASRProvider()
 	if effASR == "" && li.Active {
@@ -370,6 +381,40 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 
 	localInferMonitor := buildManagedLocalInferMonitor(effCfg, logger)
 	settingsMgr.SetLocalInferMonitor(localInferMonitor)
+	localInferOps, err := httpapi.NewLocalInferOpsManager(httpapi.LocalInferOpsManagerConfig{
+		Store: store,
+		ProbeImmediate: func(probeCtx context.Context) {
+			if localInferMonitor != nil && localInferMonitor.Status().URL != "" {
+				localInferMonitor.ProbeOnce(probeCtx)
+			}
+		},
+		ResolveTarget: func() httpapi.LocalInferTarget {
+			curCfg := settingsMgr.EffectiveConfig()
+			configured := curCfg.LocalInferConfigured() || curCfg.EffectiveASRProvider() == "local_infer"
+			var monSt provider.LocalInferStatus
+			if localInferMonitor != nil {
+				monSt = localInferMonitor.Status()
+			}
+			active := monSt.Active || configured
+			targetURL := strings.TrimSpace(monSt.URL)
+			if targetURL == "" && configured {
+				targetURL = cmp.Or(curCfg.NormalizedLocalInferURL(), defaultLocalInferDiscoveryURL)
+			}
+			return httpapi.LocalInferTarget{
+				URL:        targetURL,
+				APIKey:     strings.TrimSpace(curCfg.LocalInferAPIKey),
+				Active:     active,
+				Configured: configured,
+			}
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("init local_infer ops manager: %w", err)
+	}
+	if _, err := localInferOps.LoadInitial(ctx); err != nil {
+		return fmt.Errorf("load persisted local_infer pause state: %w", err)
+	}
+	settingsMgr.SetLocalInferOps(localInferOps)
 	if localInferMonitor.Status().URL != "" {
 		localInferMonitor.ProbeOnce(ctx)
 	}
@@ -438,7 +483,7 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		service.WithVoiceprint(buildServiceVoiceprintConfig(effCfg, vpResolved, vpThresholds)),
 		service.WithRuntimeStatus(func() service.PipelineRuntimeStatus {
 			curCfg := settingsMgr.EffectiveConfig()
-			caps := buildCapabilitiesSnapshot(curCfg, localInferMonitor, *currentVP.Load())
+			caps := buildCapabilitiesSnapshot(curCfg, localInferMonitor, *currentVP.Load(), localInferOps.PauseState())
 			return service.PipelineRuntimeStatus{
 				ASRConfigured:           caps.ASRConfigured,
 				ASRBackend:              caps.ASRBackend,
@@ -457,10 +502,12 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		return fmt.Errorf("init app service: %w", err)
 	}
 
-	pipelineWorker, err := buildManagedPipelineWorker(effCfg, store, emb, vpResolved, vpThresholds, resolvedONNX, localInferMonitor, appSvc, logger)
+	pipelineWorker, err := buildManagedPipelineWorkerWithPause(effCfg, store, emb, vpResolved, vpThresholds, resolvedONNX, localInferMonitor, localInferOps.IsPaused, appSvc, logger)
 	if err != nil {
 		return fmt.Errorf("init pipeline worker: %w", err)
 	}
+	localInferOps.SetWakeWorker(pipelineWorker.Wake)
+	localInferOps.SetAbortInFlight(pipelineWorker.AbortLocalInferTranscribeJobs)
 
 	settingsMgr.SetApplyHook(func(nextCfg config.Config) (func(), error) {
 		nextEmb, err := buildEmbeddingProvider(nextCfg)
@@ -474,7 +521,7 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		nextWorkerVP := buildWorkerVoiceprintConfig(nextCfg, nextVP, vpThresholds)
 		nextSvcVP := buildServiceVoiceprintConfig(nextCfg, nextVP, vpThresholds)
 
-		rp, monURL, monConfigured, err := buildRuntimeProviders(nextCfg, resolvedONNX, localInferMonitor)
+		rp, monURL, monConfigured, err := buildRuntimeProvidersWithPause(nextCfg, resolvedONNX, localInferMonitor, localInferOps.IsPaused)
 		if err != nil {
 			return nil, err
 		}
@@ -538,10 +585,11 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		httpapi.WithService(appSvc),
 		httpapi.WithPullSync(pullMgr),
 		httpapi.WithPipelineSettings(settingsMgr),
+		httpapi.WithLocalInferOps(localInferOps),
 		httpapi.WithInboxDir(effCfg.InboxDir),
 		httpapi.WithWebHandler(webHandler),
 		httpapi.WithCapabilities(func() httpapi.Capabilities {
-			return buildCapabilitiesSnapshot(settingsMgr.EffectiveConfig(), localInferMonitor, *currentVP.Load())
+			return buildCapabilitiesSnapshot(settingsMgr.EffectiveConfig(), localInferMonitor, *currentVP.Load(), localInferOps.PauseState())
 		}),
 		httpapi.WithLocalInferProbe(func(probeCtx context.Context) {
 			if localInferMonitor != nil {
@@ -590,12 +638,13 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 	})
 	if pipelineWorker != nil {
 		curCfg := settingsMgr.EffectiveConfig()
-		caps := buildCapabilitiesSnapshot(curCfg, localInferMonitor, vpResolved)
+		caps := buildCapabilitiesSnapshot(curCfg, localInferMonitor, vpResolved, localInferOps.PauseState())
 		logger.Info("pipeline worker enabled",
 			"asr_backend", cmp.Or(caps.ASRBackend, "none"),
 			"asr_configured", caps.ASRConfigured,
 			"local_infer_active", caps.LocalInferActive,
 			"local_infer_online", caps.LocalInferOnline,
+			"local_infer_paused", localInferOps.IsPaused(),
 			"vad_mode", curCfg.VADMode,
 			"workers", curCfg.PipelineWorkers,
 			"embedding_enabled", caps.EmbeddingConfigured,
@@ -890,6 +939,30 @@ func buildRuntimeProviders(
 	resolvedONNX config.ResolvedONNX,
 	localInferMonitor *provider.LocalInferMonitor,
 ) (pipeline.RuntimeProviders, string, bool, error) {
+	return buildRuntimeProvidersWithPause(cfg, resolvedONNX, localInferMonitor, nil)
+}
+
+func buildLocalInferASRReady(localInferMonitor *provider.LocalInferMonitor, isPaused func() bool) func() bool {
+	if localInferMonitor == nil && isPaused == nil {
+		return nil
+	}
+	return func() bool {
+		if isPaused != nil && isPaused() {
+			return false
+		}
+		if localInferMonitor != nil {
+			return localInferMonitor.IsOnline()
+		}
+		return true
+	}
+}
+
+func buildRuntimeProvidersWithPause(
+	cfg config.Config,
+	resolvedONNX config.ResolvedONNX,
+	localInferMonitor *provider.LocalInferMonitor,
+	isLocalInferPaused func() bool,
+) (pipeline.RuntimeProviders, string, bool, error) {
 	vadCfg := buildPipelineVADConfig(cfg, resolvedONNX)
 
 	var (
@@ -949,7 +1022,7 @@ func buildRuntimeProviders(
 			Language:         cfg.ASRLanguage,
 			ResponseFormat:   cfg.ASRResponseFormat,
 			AlwaysDiarize:    true,
-			Timeout:          cfg.ASRTimeout,
+			Timeout:          cfg.EffectiveLocalInferASRTimeout(),
 		})
 		if err != nil {
 			return pipeline.RuntimeProviders{}, "", false, err
@@ -960,9 +1033,7 @@ func buildRuntimeProviders(
 		maxWin := cfg.EffectiveLocalInferMaxWindow()
 		rp.DualTrackMaxWindow = maxWin
 		rp.SingleTrackMaxWindow = maxWin
-		if localInferMonitor != nil {
-			rp.ASRReady = localInferMonitor.IsOnline
-		}
+		rp.ASRReady = buildLocalInferASRReady(localInferMonitor, isLocalInferPaused)
 	case effASR == "openai_compat":
 		asr, err := provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
 			BaseURL:        cfg.ASRBaseURL,
@@ -1037,9 +1108,24 @@ func buildManagedPipelineWorker(
 	appSvc *service.Service,
 	logger *slog.Logger,
 ) (*pipeline.Worker, error) {
+	return buildManagedPipelineWorkerWithPause(cfg, store, emb, vpResolved, vpThresholds, resolvedONNX, localInferMonitor, nil, appSvc, logger)
+}
+
+func buildManagedPipelineWorkerWithPause(
+	cfg config.Config,
+	store *db.Store,
+	emb provider.EmbeddingProvider,
+	vpResolved resolvedVoiceprint,
+	vpThresholds voiceprint.MatchThresholds,
+	resolvedONNX config.ResolvedONNX,
+	localInferMonitor *provider.LocalInferMonitor,
+	isLocalInferPaused func() bool,
+	appSvc *service.Service,
+	logger *slog.Logger,
+) (*pipeline.Worker, error) {
 	vpCfg := buildWorkerVoiceprintConfig(cfg, vpResolved, vpThresholds)
 
-	rp, _, _, err := buildRuntimeProviders(cfg, resolvedONNX, localInferMonitor)
+	rp, _, _, err := buildRuntimeProvidersWithPause(cfg, resolvedONNX, localInferMonitor, isLocalInferPaused)
 	if err != nil {
 		return nil, err
 	}
@@ -1163,6 +1249,7 @@ func buildPipelineWorkerWithDeps(
 	}
 
 	var (
+		asrProviderName      string
 		asr                  provider.ASRProvider
 		asrReady             func() bool
 		sliceReady           func() bool
@@ -1173,6 +1260,7 @@ func buildPipelineWorkerWithDeps(
 	)
 	switch {
 	case effASR == "local_infer" || autoDiscoverLocalInfer:
+		asrProviderName = "local_infer"
 		rootURL := cmp.Or(cfg.NormalizedLocalInferURL(), defaultLocalInferDiscoveryURL)
 		if localInferMonitor != nil && localInferMonitor.Status().URL != "" {
 			rootURL = localInferMonitor.Status().URL
@@ -1186,7 +1274,7 @@ func buildPipelineWorkerWithDeps(
 			Language:         cfg.ASRLanguage,
 			ResponseFormat:   cfg.ASRResponseFormat,
 			AlwaysDiarize:    true,
-			Timeout:          cfg.ASRTimeout,
+			Timeout:          cfg.EffectiveLocalInferASRTimeout(),
 		})
 		serializeDualTrack = true
 		maxWin := cfg.EffectiveLocalInferMaxWindow()
@@ -1196,6 +1284,7 @@ func buildPipelineWorkerWithDeps(
 			asrReady = localInferMonitor.IsOnline
 		}
 	case effASR == "openai_compat":
+		asrProviderName = "openai_compat"
 		asr, err = provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
 			BaseURL:        cfg.ASRBaseURL,
 			APIKey:         cfg.ASRAPIKey,
@@ -1205,6 +1294,7 @@ func buildPipelineWorkerWithDeps(
 			Timeout:        cfg.ASRTimeout,
 		})
 	case effASR == "deepgram":
+		asrProviderName = "deepgram"
 		asr, err = provider.NewDeepgramASR(provider.DeepgramASRConfig{
 			BaseURL:  cfg.ASRBaseURL,
 			APIKey:   cfg.ASRAPIKey,
@@ -1212,6 +1302,7 @@ func buildPipelineWorkerWithDeps(
 			Language: cfg.ASRLanguage,
 		})
 	case effASR == "seed_asr":
+		asrProviderName = "seed_asr"
 		asr, err = provider.NewSeedASR(provider.SeedASRConfig{
 			BaseURL:    cfg.EffectiveSeedASRBaseURL(),
 			APIKey:     cfg.EffectiveSeedASRAPIKey(),
@@ -1232,6 +1323,7 @@ func buildPipelineWorkerWithDeps(
 	return pipeline.NewWorker(pipeline.WorkerConfig{
 		Store:                     store,
 		DataDir:                   cfg.DataDir,
+		ASRProviderName:           asrProviderName,
 		ASR:                       asr,
 		ASRReady:                  asrReady,
 		SliceReady:                sliceReady,

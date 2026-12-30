@@ -125,11 +125,15 @@ func IsHotwordSuggestionCandidate(from, to string) bool {
 	if len(strings.Fields(cleanTo)) > 2 {
 		return false
 	}
+	lowerFrom := NormalizeHotwordKey(cleanFrom)
+	if lowerFrom == "[hard speech]" || lowerFrom == "[unintelligible speech]" {
+		return false
+	}
 	lowerTo := NormalizeHotwordKey(cleanTo)
 	if lowerTo == "" || cleanTo == SelfSpeakerLabel || cleanTo == SelfDisplayName {
 		return false
 	}
-	if lowerTo == "[hard speech]" || speakerLabelPattern.MatchString(lowerTo) {
+	if lowerTo == "[hard speech]" || lowerTo == "[unintelligible speech]" || speakerLabelPattern.MatchString(lowerTo) {
 		return false
 	}
 	if isPunctOrSymbolOnly(cleanTo) || isNumericOnly(cleanTo) {

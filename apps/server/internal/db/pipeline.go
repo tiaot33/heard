@@ -811,6 +811,105 @@ func (s *Store) WakeDeferredJobs(ctx context.Context, now time.Time) (int64, err
 	return woken, err
 }
 
+// WakeLocalInferJobsOnResume clears future backoff timestamps on deferred queued
+// jobs and, when transitioning out of a paused state (wasPaused == true), counts
+// all runnable queued transcribe jobs released for immediate execution.
+func (s *Store) WakeLocalInferJobsOnResume(ctx context.Context, wasPaused bool, now time.Time) (int, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := FormatTimestamp(now.UTC())
+	var woken int64
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET lease_until = NULL,
+			    defer_count = 0,
+			    updated_at = ?
+			WHERE status = 'queued'
+			  AND (lease_until IS NOT NULL OR defer_count > 0)
+		`, nowStr)
+		if err != nil {
+			return fmt.Errorf("wake deferred jobs on local_infer resume: %w", err)
+		}
+		wokenDeferred, _ := res.RowsAffected()
+		woken = wokenDeferred
+		if wasPaused {
+			var queuedTranscribe int64
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*)
+				FROM jobs
+				WHERE status = 'queued' AND job_type = 'transcribe'
+			`).Scan(&queuedTranscribe); err != nil {
+				return fmt.Errorf("count queued transcribe jobs on local_infer resume: %w", err)
+			}
+			woken = max(wokenDeferred, queuedTranscribe)
+		}
+		return nil
+	})
+	return int(woken), err
+}
+
+// ReleaseJobOnPause atomically returns an active processing lease to 'queued'
+// without burning attempts when local_infer is paused with abort_in_flight=true.
+// If the lease was already completed, expired, or cancelled via CancelJob, it
+// returns (false, nil) without mutating the terminal row.
+func (s *Store) ReleaseJobOnPause(ctx context.Context, jobID, leaseToken string, now time.Time) (bool, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowUTC := now.UTC()
+	nowStr := FormatTimestamp(nowUTC)
+	var released bool
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, nowUTC)
+		if err != nil {
+			if errors.Is(err, ErrLeaseLost) {
+				return nil
+			}
+			return err
+		}
+		if owned.jobType == "transcribe" && (owned.assetRole != "primary" || owned.assetSessionID != owned.sessionID) {
+			if err := settleSupersededJobTx(ctx, tx, jobID, leaseToken, nowStr); err != nil && !errors.Is(err, ErrLeaseLost) {
+				return err
+			}
+			return nil
+		}
+		res, err := tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET status = 'queued',
+			    stage = 'queued',
+			    lease_until = NULL,
+			    lease_token = '',
+			    attempts = MAX(0, attempts - 1),
+			    updated_at = ?
+			WHERE id = ? AND status = 'processing' AND lease_token = ?
+		`, nowStr, jobID, leaseToken)
+		if err != nil {
+			return fmt.Errorf("release job on pause: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		released = true
+		if owned.jobType == "slice" {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE raw_recordings
+				SET status = 'queued', updated_at = ?
+				WHERE id = ? AND status != 'done'
+			`, nowStr, owned.rawRecordingID); err != nil {
+				return fmt.Errorf("sync raw recording status on pause: %w", err)
+			}
+			return nil
+		}
+		if owned.jobType == "voiceprint" || IsStageRerunJobType(owned.jobType) {
+			return nil
+		}
+		return syncPendingSessionStatusTx(ctx, tx, owned.sessionID, jobID, nowStr)
+	})
+	return released, err
+}
+
 func (s *Store) ReleaseJobOnShutdown(ctx context.Context, jobID, leaseToken string, now time.Time) error {
 	nowUTC := now.UTC()
 	nowStr := FormatTimestamp(nowUTC)

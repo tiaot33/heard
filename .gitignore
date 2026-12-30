@@ -24,6 +24,7 @@ coverage.txt
 /apps/local-infer/target/
 
 # Python
+/apps/local-infer/build/
 .venv/
 __pycache__/
 *.py[cod]

@@ -3,6 +3,7 @@ package pipeline
 import (
 	json "encoding/json/v2"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -897,5 +898,110 @@ func TestApplySparseCorrectionsPureTextRejectsHardSpeechOnLongSegments(t *testin
 	}, true)
 	if len(partialAudioConfirmed) != 0 {
 		t.Fatalf("partial edit touching [Hard Speech] must not pollute SessionGlossary: %+v", partialAudioConfirmed)
+	}
+}
+
+func TestApplySparseCorrectionsUnintelligibleSpeechGuardrailsAndProperty(t *testing.T) {
+	seg0Text := "甲甲甲甲甲甲[Unintelligible Speech]乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙"
+	seg1Text := "今天使用 MLX VibeVoice 转写飞数妙计的时候，中间有一句[unintelligible speech]需要结合原声复核参数设置与采样指标。"
+	window := []db.TranscriptSegment{
+		{Seq: 0, SpeakerLabel: "spk_0", StartMs: 0, EndMs: 5000, Text: seg0Text},
+		{Seq: 1, SpeakerLabel: "spk_1", StartMs: 5000, EndMs: 12000, Text: seg1Text},
+		{Seq: 2, SpeakerLabel: "spk_0", StartMs: 12000, EndMs: 18000, Text: "[Unintelligible Speech] 然后又 [Unintelligible Speech]"},
+		{Seq: 3, SpeakerLabel: "spk_0", StartMs: 18000, EndMs: 24000, Text: "英文技术文档里专门提到 Unintelligible Speech 的输出约定、段落时间轴保留策略以及后续多模态音频校准的回退边界说明。"},
+	}
+
+	// 1. Pure-text mode (audioAttached=false) MUST block full, padded, inner, and overlapping edits.
+	pureEdits := []provider.CorrectionEdit{
+		{Seq: 0, From: "[Unintelligible Speech]", To: "模型幻觉补全"},
+		{Seq: 0, From: "Unintelligible Speech", To: "模型幻觉补全"},
+		{Seq: 0, From: "[Unintel", To: "幻觉"},
+		{Seq: 0, From: "Speech]", To: "补全"},
+		{Seq: 1, From: "[unintelligible speech]", To: "幻觉内容"},
+		{Seq: 1, From: "一句[unintelligible speech]需", To: "一句幻觉内容需"},
+		{Seq: 1, From: "飞数妙计", To: "飞书妙记"},
+		{Seq: 3, From: "Unintelligible Speech", To: "Unintelligible-Speech"},
+	}
+	pureApplied, pureConfirmed, pureRejected := applySparseCorrectionsWithGlossary(window, pureEdits, false)
+	if _, ok := pureApplied[0]; ok {
+		t.Fatalf("pure-text mode must reject [Unintelligible Speech] edit on seq 0, got %q", pureApplied[0])
+	}
+	if pureApplied[1] != "今天使用 MLX VibeVoice 转写飞书妙记的时候，中间有一句[unintelligible speech]需要结合原声复核参数设置与采样指标。" {
+		t.Fatalf("pureApplied[1] = %q, expected typo fixed while [unintelligible speech] preserved", pureApplied[1])
+	}
+	if pureRejected != 6 {
+		t.Fatalf("pureRejected = %d, want 6", pureRejected)
+	}
+	wantGlossary := []provider.GlossaryEntry{
+		{From: "飞数妙计", To: "飞书妙记"},
+		{From: "Unintelligible Speech", To: "Unintelligible-Speech"},
+	}
+	if !slices.Equal(pureConfirmed, wantGlossary) {
+		t.Fatalf("pureConfirmed = %+v, want %+v", pureConfirmed, wantGlossary)
+	}
+
+	// 2. Audio-grounded mode (audioAttached=true) allows bounded restoration up to 160 runes,
+	// rejects >160 runes and duplicate occurrences, and never pollutes SessionGlossary.
+	longAudioRestore := strings.Repeat("原声听清", 30) // 120 runes (>32 normal cap, <=160 restore cap)
+	overlongRestore := strings.Repeat("超", maxHardSpeechAudioRestoreRunes+1)
+	audioApplied, audioConfirmed, audioRejected := applySparseCorrectionsWithGlossary(window, []provider.CorrectionEdit{
+		{Seq: 0, From: "[Unintelligible Speech]", To: longAudioRestore},
+		{Seq: 1, From: "[unintelligible speech]", To: "采样率是二十四千赫兹"},
+		{Seq: 2, From: "[Unintelligible Speech]", To: "歧义重复占位符"},
+		{Seq: 0, From: "[Unintelligible Speech]", To: overlongRestore},
+	}, true)
+	if audioApplied[0] != "甲甲甲甲甲甲"+longAudioRestore+"乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙" {
+		t.Fatalf("unexpected audioApplied[0]: %q", audioApplied[0])
+	}
+	if audioApplied[1] != "今天使用 MLX VibeVoice 转写飞数妙计的时候，中间有一句采样率是二十四千赫兹需要结合原声复核参数设置与采样指标。" {
+		t.Fatalf("unexpected audioApplied[1]: %q", audioApplied[1])
+	}
+	if _, ok := audioApplied[2]; ok {
+		t.Fatalf("duplicate [Unintelligible Speech] in seq 2 must be rejected, got %q", audioApplied[2])
+	}
+	if audioRejected != 2 {
+		t.Fatalf("audioRejected = %d, want 2", audioRejected)
+	}
+	if len(audioConfirmed) != 0 {
+		t.Fatalf("[Unintelligible Speech] restore must never enter SessionGlossary: %+v", audioConfirmed)
+	}
+
+	// 3. Randomized property check across all case variants and overlap attack modes.
+	rng := rand.New(rand.NewPCG(20261230, 117))
+	placeholders := []string{
+		"[Hard Speech]", "[hard speech]", "[HARD SPEECH]",
+		"[Unintelligible Speech]", "[unintelligible speech]", "[UNINTELLIGIBLE SPEECH]", "[UnInTeLlIgIbLe SpEeCh]",
+	}
+	for trial := range 400 {
+		prefixLen := 12 + rng.IntN(16)
+		suffixLen := 12 + rng.IntN(16)
+		ph := placeholders[rng.IntN(len(placeholders))]
+		segText := strings.Repeat("甲", prefixLen) + " " + ph + " " + strings.Repeat("乙", suffixLen)
+		win := []db.TranscriptSegment{{ID: 1, Seq: 0, SpeakerLabel: "spk_0", StartMs: 1000, EndMs: 5000, Text: segText}}
+
+		var from string
+		switch trial % 7 {
+		case 0:
+			from = ph
+		case 1:
+			from = " " + ph + " "
+		case 2:
+			from = "甲 " + ph + " 乙"
+		case 3:
+			from = ph[1 : len(ph)-1]
+		case 4:
+			from = ph[:6]
+		case 5:
+			from = ph[len(ph)-6:]
+		case 6:
+			from = "甲 " + ph[:5]
+		}
+		applied, confirmed, rejected := applySparseCorrectionsWithGlossary(win, []provider.CorrectionEdit{
+			{Seq: 0, From: from, To: "模型幻觉"},
+		}, false)
+		if len(applied) != 0 || len(confirmed) != 0 || rejected != 1 {
+			t.Fatalf("trial %d (ph=%q from=%q): pure-text mode accepted protected placeholder edit! applied=%+v confirmed=%+v rejected=%d",
+				trial, ph, from, applied, confirmed, rejected)
+		}
 	}
 }

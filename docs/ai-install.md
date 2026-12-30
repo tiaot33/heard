@@ -183,40 +183,35 @@ curl -fsS http://127.0.0.1:4327/api/v1/voiceprint/status \
 
 ---
 
-### 分支 3.2：档位 2 · 隐私纯本地（`local-infer` + CrispASR）
+### 分支 3.2：档位 2 · 隐私纯本地（Apple Silicon `local-infer` + MLX）
 
-先完成「分支 3.1 第 1 步」启动 `apps/server`（可暂不配置云端 ASR），再在 Apple Silicon Mac 或 GPU 主机部署 `apps/local-infer`。
+先完成「分支 3.1 第 1 步」启动 `apps/server`（可暂不配置云端 ASR），再在 Apple Silicon Mac 部署 `apps/local-infer`（基于极简 `uv` + FastAPI + `mlx-audio`）。
 
-#### 1. 编译或准备 `heard-local-infer`
+#### 1. 安装 `heard-local-infer`
 
 ```bash
-cargo build --manifest-path apps/local-infer/Cargo.toml --release
+uv tool install --force ./apps/local-infer
+heard-local-infer --version
 ```
 
-- **二进制位置**：`apps/local-infer/target/release/heard-local-infer`（可安装到 `/usr/local/bin/heard-local-infer`）。
-- **官方预编译 `CrispASR v0.8.61`（MIT，零 Python）**：
-  - macOS / Linux 保持默认 `models.auto_download: true`，首次非静音转写会自动拉取官方 `v0.8.61` 到 `~/.cache/heard-local-infer/crispasr/v0.8.61/`；
-  - 离线内网或 Windows 请从 `CrispStrobe/CrispASR` `v0.8.61` Releases 下载对应平台包解压（保留同目录动态库），并在 `config.yaml` 指定 `models.crispasr_bin`。
+- **命令位置**：`~/.local/bin/heard-local-infer`（独立隔离虚拟环境，原生启用 Apple MLX + Metal）。
 
 #### 2. 默认模型栈与架构/许可证核对
 
-`heard-local-infer` 默认缓存目录为 `~/.cache/heard-local-infer/models/`（中国大陆网络建议导出 `export HF_ENDPOINT=https://hf-mirror.com` 加速下载）：
+权重自动缓存至标准 HuggingFace 目录（`~/.cache/huggingface/hub/`，中国大陆网络建议导出 `export HF_ENDPOINT=https://hf-mirror.com` 加速首次拉取）：
 
 | 角色 | 默认模型 | 体积 | 许可证 | 运行机制 |
 | --- | --- | ---: | --- | --- |
-| **主 ASR + 原生说话人分离** | `cstr/vibevoice-asr-GGUF` → `vibevoice-asr-q4_k.gguf` | ~4.59 GB | **MIT** | 默认 `models.backend: vibevoice`，通过 **VibeVoice CLI 子进程** 原生 24 kHz 解码运行（主动规避 `v0.8.61 --server` 的 16k→24k 重采样 Bug）；追求极致精度可改为 `vibevoice-asr-q8_0.gguf`（~9.01 GB） |
-| **词级时间戳对齐** | `cstr/qwen3-forced-aligner-0.6b-GGUF` → `qwen3-forced-aligner-0.6b-q4_k.gguf` | ~504 MB | **Apache-2.0** | 仅对洁净非占位段调用 `crispasr --align-only`；遇到 `RC=10` 零时长坍缩时自动无损降级为段级时间戳 |
+| **主 ASR + 原生说话人分离** | `mlx-community/VibeVoice-ASR-8bit` | ~9.52 GB | **MIT** | 通过隔离 MLX Worker 原生 24 kHz 推理（M1 Max 实测 8 分钟 ~86s / 20 分钟单遍 ~242s）；低显存/求极致速度可选 `mlx-community/VibeVoice-ASR-4bit`（~5.71 GB） |
+| **词级时间戳对齐** | `mlx-community/Qwen3-ForcedAligner-0.6B-bf16` | ~1.75 GB | **Apache-2.0** | BF16 全精度仅对洁净非占位段对齐产出单调词级时间戳，单段异常自动无损降级为段级时间戳；`models.aligner_model: ""` 可关闭 |
 
 > Silero VAD 与 WeSpeaker 跨场声纹统一收口在 `apps/server` 侧（官方统一 Docker 镜像已内置），`heard-local-infer` 彻底零 ONNX、仅专注重型本地 ASR 与词级对齐。
-
-> **可选后处理分离器许可证说明**：默认 `backend: vibevoice` + `diarize_method: native` 仅使用上述 MIT / Apache-2.0 模型。仅当你主动切换为 16 kHz 通用后端（如 `qwen3`、`firered-asr`）并开启 `diarize_method: foxnose`（`wespeaker-resnet34-lm.gguf`，**CC-BY-4.0**）或 `diarize_method: sortformer`（`Nemotron-3-Diarization`，**OpenMDW-1.1**）时，才涉及对应非 MIT 权重许可。
 
 #### 3. 启动 `heard-local-infer` 并与 `apps/server` 联动
 
 - **同机运行（形态 A）**：直接零配置启动（默认绑定 `127.0.0.1:8090`，回环免密）：
   ```bash
-  HF_ENDPOINT="${HF_ENDPOINT:-https://huggingface.co}" \
-    ./apps/local-infer/target/release/heard-local-infer
+  HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}" heard-local-infer
   ```
   验证推理节点健康：
   ```bash

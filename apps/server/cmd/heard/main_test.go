@@ -1826,3 +1826,59 @@ func TestBuildPipelineVADConfigPreservesExplicitZeroNearfieldValues(t *testing.T
 		t.Fatalf("explicit zero nearfield config was overwritten: %+v", nf)
 	}
 }
+
+func TestBuildRuntimeProvidersWithPauseSurvivesHotSwapAndKeepsOnlineStatus(t *testing.T) {
+	ctx := t.Context()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","device":"metal","asr_backend":"mlx/vibevoice/VibeVoice-ASR-8bit","models_loaded":true}`))
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		ASRProvider:   "local_infer",
+		LocalInferURL: srv.URL,
+	}
+	mon := buildLocalInferMonitor(cfg, nil)
+	mon.ProbeOnce(ctx)
+
+	var paused atomic.Bool
+	paused.Store(true)
+
+	rp, _, _, err := buildRuntimeProvidersWithPause(cfg, config.ResolvedONNX{}, mon, paused.Load)
+	if err != nil {
+		t.Fatalf("buildRuntimeProvidersWithPause: %v", err)
+	}
+	if rp.ASRReady == nil || rp.ASRReady() {
+		t.Fatal("expected rp.ASRReady() == false while local_infer is paused even though node is online")
+	}
+
+	// Online probing and capabilities online flag MUST NOT falsely flip offline when paused!
+	capsPaused := buildCapabilitiesSnapshot(cfg, mon, resolvedVoiceprint{}, db.RuntimeLocalInferPauseState{
+		Paused:   true,
+		PausedAt: "2026-12-30T08:00:00Z",
+		Reason:   "手动暂停",
+	})
+	if !capsPaused.LocalInferOnline || capsPaused.LocalInfer == nil || !capsPaused.LocalInfer.Online || !capsPaused.LocalInfer.Paused || capsPaused.LocalInfer.PauseReason != "手动暂停" {
+		t.Fatalf("paused capabilities falsely reported offline or dropped pause metadata: %+v (node=%+v)", capsPaused, capsPaused.LocalInfer)
+	}
+
+	// Simulated runtime hot-swap (e.g. updating LLM settings) while still paused keeps ASRReady gated.
+	nextCfg := cfg
+	nextCfg.LLMBaseURL = "https://api.example.com/v1"
+	nextCfg.LLMAPIKey = "llm-key"
+	nextCfg.LLMModel = "gemini-2.5-flash"
+	rpSwapped, _, _, err := buildRuntimeProvidersWithPause(nextCfg, config.ResolvedONNX{}, mon, paused.Load)
+	if err != nil {
+		t.Fatalf("buildRuntimeProvidersWithPause(nextCfg): %v", err)
+	}
+	if rpSwapped.ASRReady == nil || rpSwapped.ASRReady() {
+		t.Fatal("expected hot-swapped runtime to stay gated while paused")
+	}
+
+	// Unpausing immediately restores ASRReady without needing another hot-swap.
+	paused.Store(false)
+	if !rpSwapped.ASRReady() {
+		t.Fatal("expected rpSwapped.ASRReady() == true immediately after resume")
+	}
+}

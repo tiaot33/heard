@@ -708,10 +708,24 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 	return applied, confirmed, rejected
 }
 
-const hardSpeechPlaceholderLower = "[hard speech]"
+const (
+	hardSpeechPlaceholderLower           = "[hard speech]"
+	unintelligibleSpeechPlaceholderLower = "[unintelligible speech]"
+)
+
+var speechUnintelligiblePlaceholdersLower = [...]string{
+	hardSpeechPlaceholderLower,
+	unintelligibleSpeechPlaceholderLower,
+}
 
 func isHardSpeechPlaceholder(s string) bool {
-	return equalFoldASCII(strings.TrimSpace(s), hardSpeechPlaceholderLower)
+	trimmed := strings.TrimSpace(s)
+	for _, ph := range speechUnintelligiblePlaceholdersLower {
+		if equalFoldASCII(trimmed, ph) {
+			return true
+		}
+	}
+	return false
 }
 
 func containsHardSpeechPlaceholder(s string) bool {
@@ -735,15 +749,21 @@ func equalFoldASCII(s, lowerASCII string) bool {
 }
 
 func findHardSpeechByteRanges(s string) [][2]int {
-	const n = len(hardSpeechPlaceholderLower)
-	if len(s) < n {
+	if len(s) < len(hardSpeechPlaceholderLower) {
 		return nil
 	}
 	var ranges [][2]int
-	for i := 0; i <= len(s)-n; i++ {
-		if s[i] == '[' && equalFoldASCII(s[i:i+n], hardSpeechPlaceholderLower) {
-			ranges = append(ranges, [2]int{i, i + n})
-			i += n - 1
+	for i := 0; i < len(s); i++ {
+		if s[i] != '[' {
+			continue
+		}
+		for _, ph := range speechUnintelligiblePlaceholdersLower {
+			n := len(ph)
+			if i+n <= len(s) && equalFoldASCII(s[i:i+n], ph) {
+				ranges = append(ranges, [2]int{i, i + n})
+				i += n - 1
+				break
+			}
 		}
 	}
 	return ranges

@@ -126,14 +126,19 @@ type workerRuntime struct {
 }
 
 type activeJobHandle struct {
-	leaseToken string
-	cancel     context.CancelCauseFunc
+	jobID           string
+	leaseToken      string
+	jobType         string
+	asrProviderName string
+	done            chan struct{}
+	cancel          context.CancelCauseFunc
 }
 
 type Worker struct {
 	store                     *db.Store
 	dataDir                   string
 	runtime                   atomic.Pointer[workerRuntime]
+	claimMu                   sync.Mutex
 	activeMu                  sync.Mutex
 	activeJobs                map[string]activeJobHandle
 	correctionMaxWindowTokens int
@@ -380,30 +385,118 @@ func (w *Worker) Wake() {
 	}
 }
 
-func (w *Worker) registerActiveJob(jobID, leaseToken string, cancel context.CancelCauseFunc) {
+func effectiveRuntimeASRProvider(rt *workerRuntime) string {
+	if rt == nil {
+		return ""
+	}
+	if name := strings.ToLower(strings.TrimSpace(rt.asrProviderName)); name != "" {
+		return name
+	}
+	idProv, _ := providerIdentity(rt.asr)
+	return strings.ToLower(strings.TrimSpace(idProv))
+}
+
+func isLocalInferTranscribeHandle(h activeJobHandle) bool {
+	jt := strings.ToLower(strings.TrimSpace(h.jobType))
+	return (jt == "" || jt == "transcribe") && h.asrProviderName == "local_infer"
+}
+
+func (w *Worker) registerActiveJob(jobID, leaseToken, jobType, asrProviderName string, cancel context.CancelCauseFunc) chan struct{} {
+	done := make(chan struct{})
 	if w == nil || jobID == "" || cancel == nil {
-		return
+		close(done)
+		return done
 	}
 	w.activeMu.Lock()
 	if w.activeJobs == nil {
 		w.activeJobs = make(map[string]activeJobHandle)
 	}
 	w.activeJobs[jobID] = activeJobHandle{
-		leaseToken: leaseToken,
-		cancel:     cancel,
+		jobID:           jobID,
+		leaseToken:      leaseToken,
+		jobType:         strings.ToLower(strings.TrimSpace(jobType)),
+		asrProviderName: strings.ToLower(strings.TrimSpace(asrProviderName)),
+		done:            done,
+		cancel:          cancel,
 	}
 	w.activeMu.Unlock()
+	return done
 }
 
 func (w *Worker) unregisterActiveJob(jobID, leaseToken string) {
 	if w == nil || jobID == "" {
 		return
 	}
+	var doneCh chan struct{}
 	w.activeMu.Lock()
 	if cur, ok := w.activeJobs[jobID]; ok && cur.leaseToken == leaseToken {
+		doneCh = cur.done
 		delete(w.activeJobs, jobID)
 	}
 	w.activeMu.Unlock()
+	if doneCh != nil {
+		close(doneCh)
+	}
+}
+
+// AbortLocalInferTranscribeJobs atomically returns all currently in-flight
+// local_infer transcribe job leases to status='queued' (with attempts unchanged)
+// and immediately cancels their execution contexts so downstream HTTP streams to
+// heard-local-infer disconnect (triggering 499 + MLX worker SIGKILL).
+// Caller MUST set the pause gate (so ASRReady returns false) BEFORE calling this
+// method; claimMu guarantees zero TOCTOU gap between new claims and lease scan.
+func (w *Worker) AbortLocalInferTranscribeJobs(ctx context.Context, now time.Time) (int, error) {
+	if w == nil || w.store == nil {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = w.now()
+	}
+
+	w.claimMu.Lock()
+	w.activeMu.Lock()
+	targets := make([]activeJobHandle, 0, len(w.activeJobs))
+	for _, h := range w.activeJobs {
+		if h.leaseToken != "" && h.cancel != nil && isLocalInferTranscribeHandle(h) {
+			targets = append(targets, h)
+		}
+	}
+	w.activeMu.Unlock()
+	w.claimMu.Unlock()
+
+	if len(targets) == 0 {
+		return 0, nil
+	}
+
+	var (
+		aborted  int
+		waitChs  []chan struct{}
+		firstErr error
+	)
+	for _, h := range targets {
+		released, err := w.store.ReleaseJobOnPause(ctx, h.jobID, h.leaseToken, now)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if w.CancelJobLease(h.jobID, h.leaseToken) && h.done != nil {
+			waitChs = append(waitChs, h.done)
+		}
+		if released {
+			aborted++
+		}
+	}
+
+	if len(waitChs) > 0 {
+		waitCtx, cancelWait := context.WithTimeout(ctx, time.Second)
+		defer cancelWait()
+		for _, ch := range waitChs {
+			select {
+			case <-ch:
+			case <-waitCtx.Done():
+			}
+		}
+	}
+	return aborted, firstErr
 }
 
 // CancelJobLease immediately cancels an in-flight job running in this worker
@@ -513,33 +606,37 @@ func (w *Worker) effectiveClaimTypes(rt *workerRuntime) []string {
 }
 
 func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
+	w.claimMu.Lock()
 	rt := w.runtime.Load()
 	claimTypes := w.effectiveClaimTypes(rt)
 	if len(claimTypes) == 0 {
+		w.claimMu.Unlock()
 		return false, nil
 	}
 	job, ok, err := w.store.ClaimNextJobOfTypes(ctx, w.now(), w.leaseTTL, claimTypes)
-	if err != nil {
-		return false, fmt.Errorf("claim next job: %w", err)
-	}
-	if !ok {
+	if err != nil || !ok {
+		w.claimMu.Unlock()
+		if err != nil {
+			return false, fmt.Errorf("claim next job: %w", err)
+		}
 		return false, nil
 	}
+	jobCtx, cancelJob := context.WithCancelCause(ctx)
+	jobCtx = withUsageJobContext(jobCtx, job.SessionID, job.ID)
+	w.registerActiveJob(job.ID, job.LeaseToken, job.JobType, effectiveRuntimeASRProvider(rt), cancelJob)
+	w.claimMu.Unlock()
 
-	if err := w.executeJob(ctx, rt, job); err != nil {
+	if err := w.executeClaimedJob(ctx, jobCtx, cancelJob, rt, job); err != nil {
 		return true, err
 	}
 	return true, nil
 }
 
-func (w *Worker) executeJob(ctx context.Context, rt *workerRuntime, job db.Job) error {
+func (w *Worker) executeClaimedJob(ctx, jobCtx context.Context, cancelJob context.CancelCauseFunc, rt *workerRuntime, job db.Job) error {
 	if rt == nil {
 		rt = w.runtime.Load()
 	}
-	jobCtx, cancelJob := context.WithCancelCause(ctx)
 	defer cancelJob(nil)
-	jobCtx = withUsageJobContext(jobCtx, job.SessionID, job.ID)
-	w.registerActiveJob(job.ID, job.LeaseToken, cancelJob)
 	defer w.unregisterActiveJob(job.ID, job.LeaseToken)
 
 	hbCtx, stopHB := context.WithCancel(context.Background())

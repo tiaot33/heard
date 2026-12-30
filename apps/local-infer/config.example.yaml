@@ -1,23 +1,19 @@
-# heard-local-infer configuration example
+# heard-local-infer configuration example (Apple Silicon MLX)
 #
 # Precedence: CLI flags (--listen-addr, etc.) > LOCAL_INFER_* env vars > YAML config > built-in defaults.
 # Default config file auto-discovery (when --config / LOCAL_INFER_CONFIG is omitted):
 #   1. ./config.yaml
-#   2. ~/.config/heard-local-infer/config.yaml (or %APPDATA%\heard-local-infer\config.yaml on Windows)
+#   2. ~/.config/heard-local-infer/config.yaml
 #   3. Built-in defaults with zero config file (binds 127.0.0.1:8090 in loopback no-key mode)
 #
 # Unknown YAML keys or invalid numeric settings fail fast at startup (exit code 2).
 # Note: Silero VAD and WeSpeaker cross-session voiceprint run inside apps/server;
-# heard-local-infer strictly hosts CrispASR GGUF transcription + optional word alignment.
-
-# ==============================================================================
-# Common settings (leave everything out for same-machine loopback zero-config)
-# ==============================================================================
+# heard-local-infer strictly hosts MLX VibeVoice-ASR + optional Qwen3-ForcedAligner.
 
 server:
-  # Bind listen address in host:port form (aligned with apps/server).
+  # Bind listen address in host:port form.
   # Use "127.0.0.1:8090" for same-machine zero-config (auth.api_key optional).
-  # Use a Tailscale IP (e.g. "100.x.y.z:8090") or "0.0.0.0:8090" for cross-host deployment
+  # Use a LAN/Tailscale IP or "0.0.0.0:8090" for cross-host deployment
   # (auth.api_key is REQUIRED whenever binding a non-loopback address).
   listen_addr: "127.0.0.1:8090"
 
@@ -27,55 +23,30 @@ auth:
   api_key: ""
 
 # ==============================================================================
-# Advanced tuning (optional; defaults use CrispASR v0.8.61 + VibeVoice-ASR Q4_K_M)
+# Advanced tuning (optional; defaults use MLX VibeVoice-ASR-8bit + ForcedAligner-bf16)
 # ==============================================================================
 #
 # server:
-#   # Isolated directory for streaming multipart uploads (cleaned unconditionally after every request).
-#   # Defaults to ~/.cache/heard-local-infer/tmp when omitted.
-#   temp_dir: "/var/lib/heard-local-infer/tmp"
-#   max_upload_bytes: 536870912    # 512 MiB hard upload ceiling (returns 413 on overflow)
+#   temp_dir: ""                   # Defaults to ~/.cache/heard-local-infer/tmp
+#   max_upload_bytes: 536870912    # 512 MiB hard upload ceiling (413 on overflow)
 #   upload_timeout_sec: 120        # Aborts stalled uploads with 408 Request Timeout
-#   max_queue_size: 1              # FIFO queue absorbing burst requests; overflow -> 503 + Retry-After: 5
-#   ffmpeg_bin: "ffmpeg"           # Fallback decoder for Ogg/WebM/Opus/M4A/MP3/FLAC & non-16kHz WAV
-#   preload: false                 # Default false: lazy-load/spawn on first non-silent request
-#   idle_unload_sec: 180           # Kill idle crispasr --server subprocess after 180s (0 disables)
-#   log_level: "info"              # trace | debug | info | warn | error
+#   max_queue_size: 1              # FIFO queue absorbing burst requests (overflow -> 503 + Retry-After: 5)
+#   ffmpeg_bin: "ffmpeg"           # Audio decoder to 24 kHz mono PCM16 WAV
+#   preload: false                 # Default false: lazy-load models on first non-silent request
+#   idle_unload_sec: 180           # Terminate idle MLX worker after 180s to return 100% GPU/RAM (0 disables)
+#   log_level: "info"              # debug | info | warn | error
 #
 # models:
-#   # Directory storing downloaded GGUF weights (defaults to ~/.cache/heard-local-infer/models).
-#   cache_dir: "/Users/you/.cache/heard-local-infer/models"
-#   # Optional explicit path to the official prebuilt CrispASR v0.8.61 binary (MIT, zero Python).
-#   # When omitted, searches cache_dir/../crispasr/v0.8.61, PATH, /usr/local/bin, or auto-downloads.
-#   crispasr_bin: "/usr/local/bin/crispasr"
+#   # HuggingFace repo ID or local snapshot directory (honors HF_ENDPOINT, e.g. https://hf-mirror.com).
+#   # Recommended default: "mlx-community/VibeVoice-ASR-8bit" (~9.5 GB, ~5x realtime on M1 Max, 20m in ~4m).
+#   # Optional lighter/faster: "mlx-community/VibeVoice-ASR-4bit" (~5.7 GB, ~7x realtime on M1 Max, 20m in ~3m).
+#   asr_model: "mlx-community/VibeVoice-ASR-8bit"
+#
+#   # Optional Apache-2.0 Qwen3-ForcedAligner for word-level timestamps (default BF16 full precision; set "" to disable).
+#   aligner_model: "mlx-community/Qwen3-ForcedAligner-0.6B-bf16"
+#
+#   # Output token cap scaling (clamped to [512, 32768]); 14.0 tok/s fits dense Mandarin+English dialogue.
+#   max_tokens_per_sec: 14.0
+#   repetition_penalty: 1.0
+#   prefill_step_size: 2048
 #   auto_download: true
-#   # Model downloads read standard HF_ENDPOINT (default https://huggingface.co) and optional HF_TOKEN from env.
-#   # Mirror HTTP 429 rate-limits automatically back off and retry (honoring Retry-After); if a mirror
-#   # (e.g. hf-mirror.com) keeps throttling, unset HF_ENDPOINT to fall back to direct huggingface.co.
-#
-#   # CrispASR ASR backend:
-#   #   - "vibevoice" (default): runs via CLI subprocess with 24 kHz native WAV input (avoids v0.8.61 --server 16k->24k bug)
-#   #   - 16 kHz backends (e.g. "qwen3", "qwen3-1.7b", "firered-asr", "parakeet"): runs via managed `crispasr --server`
-#   backend: "vibevoice"
-#   # CPU worker threads passed to CrispASR (0 = runtime default).
-#   threads: 0
-#
-#   # Default MIT VibeVoice-ASR GGUF — Apple Silicon Metal measured tier recommendations:
-#   #   - 16 GB unified memory: "vibevoice-asr-q4_k.gguf" (~4.59 GB, default safe baseline)
-#   #   - >=32 GB unified memory: "vibevoice-asr-q8_0.gguf" (~9.01 GB, ~2x faster on Metal & higher accuracy)
-#   model_repo: "cstr/vibevoice-asr-GGUF"
-#   model_file: "vibevoice-asr-q4_k.gguf"
-#   model_path: "/optional/local/override/vibevoice-asr-q4_k.gguf"
-#
-#   # Default Apache-2.0 Qwen3-ForcedAligner-0.6B GGUF (~504 MB) invoked via `--align-only` on clean
-#   # non-placeholder segments (with lossless fallback to segment timestamps on RC=10).
-#   # Set aligner_file: "" (and omit aligner_model_path) to disable word-level forced alignment.
-#   aligner_repo: "cstr/qwen3-forced-aligner-0.6b-GGUF"
-#   aligner_file: "qwen3-forced-aligner-0.6b-q4_k.gguf"
-#   aligner_model_path: "/optional/local/override/qwen3-forced-aligner-0.6b-q4_k.gguf"
-#
-#   # Diarization strategy:
-#   #   - "native"     (default): VibeVoice-ASR built-in diarization (MIT weights)
-#   #   - "foxnose"    : CrispASR WeSpeaker spectral clustering (uses wespeaker-resnet34-lm.gguf, CC-BY-4.0 weights)
-#   #   - "sortformer" : CrispASR Nemotron-3-Diarization post-processor (OpenMDW-1.1 weights)
-#   diarize_method: "native"

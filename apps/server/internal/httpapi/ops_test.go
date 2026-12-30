@@ -17,8 +17,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/tiaot33/heard/apps/server/internal/config"
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
@@ -1090,5 +1093,327 @@ func TestSkipSessionCancelJobAndResliceRawRecordingAPI(t *testing.T) {
 	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM speaker_embeddings WHERE id = 'emb-bob-d2' AND verified = 1`).Scan(&embCnt)
 	if spkCnt != 1 || embCnt != 1 {
 		t.Fatalf("speakers/voiceprint corrupted after reslice + detached delete: spk=%d emb=%d", spkCnt, embCnt)
+	}
+}
+
+func TestLocalInferPauseResumeUnloadEndpointsAndPersistence(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ingSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+	appSvc, err := service.New(store, nil)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	const nodeSecret = "mlx-tailscale-secret-9876"
+	var (
+		modelsLoaded atomic.Bool
+		unloadMode   atomic.Int32 // 0=ok, 1=409 busy, 2=302 redirect, 3=500 echoing secret
+		seenAuth     atomic.Value
+	)
+	modelsLoaded.Store(true)
+
+	mlxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/healthz":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{
+				"service":"heard-local-infer",
+				"status":"ok",
+				"device":"metal",
+				"asr_backend":"mlx/vibevoice/VibeVoice-ASR-8bit",
+				"diarizer_backend":"mlx/native",
+				"aligner_backend":"mlx/Qwen3-ForcedAligner-0.6B-bf16",
+				"models_loaded":%t,
+				"active_jobs":0,
+				"queued_jobs":0,
+				"max_queue_size":1,
+				"runtime":{"backend":"mlx","threads":0,"preload":false,"idle_unload_sec":180,"max_upload_bytes":536870912,"upload_timeout_sec":120,"auto_download":true}
+			}`, modelsLoaded.Load())
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/runtime/unload":
+			seenAuth.Store(r.Header.Get("Authorization"))
+			switch unloadMode.Load() {
+			case 0:
+				was := modelsLoaded.Swap(false)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"status":"ok","unloaded":%t}`, was)
+			case 1:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":{"message":"cannot unload while an inference job is active","type":"conflict_error"}}`))
+			case 2:
+				w.Header().Set("Location", "http://127.0.0.1:9/evil")
+				w.WriteHeader(http.StatusFound)
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = fmt.Fprintf(w, `{"error":{"message":"upstream failure with key %s"}}`, nodeSecret)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mlxSrv.Close()
+
+	baseCfg := config.Config{
+		DataDir:          dataDir,
+		ASRProvider:      "local_infer",
+		LocalInferURL:    mlxSrv.URL,
+		LocalInferAPIKey: nodeSecret,
+	}
+	mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
+		URL:          mlxSrv.URL,
+		Configured:   true,
+		ProbeTimeout: time.Second,
+	})
+	mon.ProbeOnce(ctx)
+
+	settingsMgr, err := NewPipelineSettingsManager(PipelineSettingsManagerConfig{
+		Store:             store,
+		BaseConfig:        baseCfg,
+		LocalInferMonitor: mon,
+	})
+	if err != nil {
+		t.Fatalf("NewPipelineSettingsManager: %v", err)
+	}
+	if _, err := settingsMgr.LoadInitial(ctx); err != nil {
+		t.Fatalf("settingsMgr.LoadInitial: %v", err)
+	}
+
+	var (
+		abortCalls atomic.Int32
+		wakeCalls  atomic.Int32
+		fixedNow   = time.Date(2026, 12, 30, 8, 30, 0, 0, time.UTC)
+	)
+	liOps, err := NewLocalInferOpsManager(LocalInferOpsManagerConfig{
+		Store: store,
+		Now:   func() time.Time { return fixedNow },
+		AbortInFlight: func(_ context.Context, _ time.Time) (int, error) {
+			abortCalls.Add(1)
+			return 2, nil
+		},
+		WakeWorker: func() {
+			wakeCalls.Add(1)
+		},
+		ProbeImmediate: func(probeCtx context.Context) {
+			mon.ProbeOnce(probeCtx)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLocalInferOpsManager: %v", err)
+	}
+	if _, err := liOps.LoadInitial(ctx); err != nil {
+		t.Fatalf("liOps.LoadInitial: %v", err)
+	}
+
+	h := NewHandler(
+		ingSvc,
+		"ops-secret",
+		10<<20,
+		nil,
+		WithService(appSvc),
+		WithPipelineSettings(settingsMgr),
+		WithLocalInferOps(liOps),
+		WithCapabilities(func() Capabilities {
+			return Capabilities{
+				Version:          "test",
+				ASRConfigured:    true,
+				ASRBackend:       "local_infer",
+				LocalInferActive: true,
+				LocalInferOnline: mon.IsOnline(),
+				LocalInfer:       LocalInferNodeStatusFromStatus(mon.Status()),
+			}
+		}),
+	)
+
+	doReq := func(method, path, body string, authed bool) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		if authed {
+			req.Header.Set("Authorization", "Bearer ops-secret")
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Auth required on all 3 new endpoints.
+	for _, ep := range []string{"/api/v1/ops/local-infer/pause", "/api/v1/ops/local-infer/resume", "/api/v1/ops/local-infer/unload"} {
+		if rec := doReq(http.MethodPost, ep, "{}", false); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauth %s = %d, want 401", ep, rec.Code)
+		}
+	}
+
+	// 2. Empty body on pause defaults abort_in_flight=true; verify ops/status, capabilities, and settings/pipeline all reflect paused state.
+	pauseRec := doReq(http.MethodPost, "/api/v1/ops/local-infer/pause", "", true)
+	if pauseRec.Code != http.StatusOK {
+		t.Fatalf("pause empty body = %d, want 200; body=%s", pauseRec.Code, pauseRec.Body.String())
+	}
+	var pauseResp LocalInferPauseResponse
+	if err := json.Unmarshal(pauseRec.Body.Bytes(), &pauseResp); err != nil {
+		t.Fatalf("decode pauseResp: %v", err)
+	}
+	if pauseResp.Status != "ok" || !pauseResp.Paused || pauseResp.AbortedJobs != 2 || abortCalls.Load() != 1 ||
+		pauseResp.PausedAt != "2026-12-30T08:30:00Z" || pauseResp.LocalInfer == nil || !pauseResp.LocalInfer.Paused || !pauseResp.LocalInfer.Online {
+		t.Fatalf("unexpected pauseResp: %+v (local_infer=%+v)", pauseResp, pauseResp.LocalInfer)
+	}
+
+	// Update pause with reason and abort_in_flight=false -> preserves paused_at, sets reason, does not call abortInFlight.
+	pauseRec2 := doReq(http.MethodPost, "/api/v1/ops/local-infer/pause", `{"abort_in_flight":false,"reason":"剪辑视频释放 GPU"}`, true)
+	if pauseRec2.Code != http.StatusOK || abortCalls.Load() != 1 {
+		t.Fatalf("pause abort=false status=%d abortCalls=%d body=%s", pauseRec2.Code, abortCalls.Load(), pauseRec2.Body.String())
+	}
+
+	for _, checkPath := range []string{"/api/v1/ops/status", "/api/v1/capabilities", "/api/v1/settings/pipeline"} {
+		rec := doReq(http.MethodGet, checkPath, "", true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", checkPath, rec.Code)
+		}
+		if checkPath == "/api/v1/settings/pipeline" {
+			var ps PipelineSettingsResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &ps); err != nil {
+				t.Fatalf("decode settings: %v", err)
+			}
+			if ps.LocalInfer.Node == nil || !ps.LocalInfer.Node.Paused || ps.LocalInfer.Node.PauseReason != "剪辑视频释放 GPU" || ps.LocalInfer.Node.PausedAt != "2026-12-30T08:30:00Z" {
+				t.Fatalf("settings.local_infer.node missing pause state: %+v", ps.LocalInfer.Node)
+			}
+		} else {
+			var env struct {
+				LocalInfer *LocalInferNodeStatus `json:"local_infer"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+				t.Fatalf("decode %s: %v", checkPath, err)
+			}
+			if env.LocalInfer == nil || !env.LocalInfer.Paused || env.LocalInfer.PauseReason != "剪辑视频释放 GPU" || !env.LocalInfer.Online {
+				t.Fatalf("%s local_infer mismatch: %+v", checkPath, env.LocalInfer)
+			}
+		}
+	}
+
+	// Verify restart persistence via fresh LocalInferOpsManager.LoadInitial.
+	restartedOps, err := NewLocalInferOpsManager(LocalInferOpsManagerConfig{Store: store})
+	if err != nil {
+		t.Fatalf("NewLocalInferOpsManager restart: %v", err)
+	}
+	reloadedSt, err := restartedOps.LoadInitial(ctx)
+	if err != nil || !reloadedSt.Paused || reloadedSt.Reason != "剪辑视频释放 GPU" || reloadedSt.PausedAt != "2026-12-30T08:30:00Z" {
+		t.Fatalf("restarted pause state = (%+v, %v)", reloadedSt, err)
+	}
+
+	// 3. Seed a queued transcribe job and resume -> clears pause state, wakes queued jobs, wakes worker.
+	ts := db.FormatTimestamp(fixedNow)
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-resume-1', '暂停期间录音', 'manual_import', ?, ?, 5000, 'queued', ?, ?)
+	`, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (
+			id, session_id, chunk_index, is_final_chunk, role, source_type, channel_layout,
+			sample_rate_hz, codec, started_at, ended_at, duration_ms, sha256, byte_size,
+			storage_path, original_filename, meta_json, created_at
+		) VALUES (
+			'a-resume-1', 's-resume-1', 0, 1, 'primary', 'manual_import', 'mono_mixed',
+			16000, 'wav', ?, ?, 5000, '0000000000000000000000000000000000000000000000000000000000000001', 1024,
+			'archive/2026/12/a1.wav', 'a1.wav', '{}', ?
+		)
+	`, ts, ts, ts); err != nil {
+		t.Fatalf("seed audio_asset: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, created_at, updated_at)
+		VALUES ('j-resume-1', 's-resume-1', 'a-resume-1', 'transcribe', 'queued', 'queued', 0, 3, ?, ?)
+	`, ts, ts); err != nil {
+		t.Fatalf("seed job: %v", err)
+	}
+
+	resumeRec := doReq(http.MethodPost, "/api/v1/ops/local-infer/resume", `{}`, true)
+	if resumeRec.Code != http.StatusOK {
+		t.Fatalf("resume = %d; body=%s", resumeRec.Code, resumeRec.Body.String())
+	}
+	var resumeResp LocalInferResumeResponse
+	if err := json.Unmarshal(resumeRec.Body.Bytes(), &resumeResp); err != nil {
+		t.Fatalf("decode resumeResp: %v", err)
+	}
+	if resumeResp.Status != "ok" || resumeResp.Paused || resumeResp.WokenJobs != 1 || wakeCalls.Load() != 1 ||
+		resumeResp.LocalInfer == nil || resumeResp.LocalInfer.Paused || resumeResp.LocalInfer.PausedAt != "" || resumeResp.LocalInfer.PauseReason != "" {
+		t.Fatalf("unexpected resumeResp: %+v (local_infer=%+v)", resumeResp, resumeResp.LocalInfer)
+	}
+
+	// 4. Unload: 200 OK forwards Bearer key and immediately probes /healthz so models_loaded flips to false.
+	unloadRec := doReq(http.MethodPost, "/api/v1/ops/local-infer/unload", `{}`, true)
+	if unloadRec.Code != http.StatusOK {
+		t.Fatalf("unload 1 = %d; body=%s", unloadRec.Code, unloadRec.Body.String())
+	}
+	if gotAuth, _ := seenAuth.Load().(string); gotAuth != "Bearer "+nodeSecret {
+		t.Fatalf("unload Authorization = %q, want Bearer <nodeSecret>", gotAuth)
+	}
+	var unloadResp LocalInferUnloadResponse
+	if err := json.Unmarshal(unloadRec.Body.Bytes(), &unloadResp); err != nil || !unloadResp.Unloaded || unloadResp.Status != "ok" {
+		t.Fatalf("unload 1 resp = (%+v, %v)", unloadResp, err)
+	}
+	if mon.Status().ModelsLoaded {
+		t.Fatal("expected immediate ProbeOnce after unload to refresh models_loaded=false")
+	}
+
+	// Second unload when models already unloaded -> 200 OK with unloaded=false.
+	unloadRec2 := doReq(http.MethodPost, "/api/v1/ops/local-infer/unload", "", true)
+	if unloadRec2.Code != http.StatusOK {
+		t.Fatalf("unload 2 = %d; body=%s", unloadRec2.Code, unloadRec2.Body.String())
+	}
+	if err := json.Unmarshal(unloadRec2.Body.Bytes(), &unloadResp); err != nil || unloadResp.Unloaded {
+		t.Fatalf("unload 2 resp = (%+v, %v), want unloaded=false", unloadResp, err)
+	}
+
+	// 409 Conflict when busy.
+	unloadMode.Store(1)
+	if rec := doReq(http.MethodPost, "/api/v1/ops/local-infer/unload", "{}", true); rec.Code != http.StatusConflict {
+		t.Fatalf("unload busy = %d, want 409; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 302 Redirect -> never followed -> 502 Bad Gateway.
+	unloadMode.Store(2)
+	if rec := doReq(http.MethodPost, "/api/v1/ops/local-infer/unload", "{}", true); rec.Code != http.StatusBadGateway {
+		t.Fatalf("unload redirect = %d, want 502; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 500 upstream echoing API key -> 502 Bad Gateway with key redacted!
+	unloadMode.Store(3)
+	rec500 := doReq(http.MethodPost, "/api/v1/ops/local-infer/unload", "{}", true)
+	if rec500.Code != http.StatusBadGateway {
+		t.Fatalf("unload 500 = %d, want 502; body=%s", rec500.Code, rec500.Body.String())
+	}
+	if strings.Contains(rec500.Body.String(), nodeSecret) {
+		t.Fatalf("unload 502 leaked local_infer API key! body=%s", rec500.Body.String())
+	}
+
+	// Unconfigured local_infer -> 400 Bad Request.
+	unconfiguredOps, _ := NewLocalInferOpsManager(LocalInferOpsManagerConfig{
+		Store:         store,
+		ResolveTarget: func() LocalInferTarget { return LocalInferTarget{} },
+	})
+	hUnconf := NewHandler(ingSvc, "ops-secret", 10<<20, nil, WithService(appSvc), WithLocalInferOps(unconfiguredOps))
+	unconfReq := httptest.NewRequest(http.MethodPost, "/api/v1/ops/local-infer/unload", strings.NewReader("{}"))
+	unconfReq.Header.Set("Authorization", "Bearer ops-secret")
+	unconfRec := httptest.NewRecorder()
+	hUnconf.ServeHTTP(unconfRec, unconfReq)
+	if unconfRec.Code != http.StatusBadRequest {
+		t.Fatalf("unload when unconfigured = %d, want 400; body=%s", unconfRec.Code, unconfRec.Body.String())
 	}
 }

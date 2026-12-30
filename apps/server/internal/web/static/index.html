@@ -558,14 +558,14 @@
               <div class="tier-card-head">
                 <label class="tier-select-label">
                   <input id="tier-radio-local" type="radio" name="asr_mode" value="local_infer">
-                  <span class="tier-title">档位 2 · 隐私纯本地（local-infer + CrispASR）</span>
+                  <span class="tier-title">档位 2 · 隐私纯本地（local-infer · MLX）</span>
                 </label>
                 <div class="toolbar">
                   <span id="src-asr-mode-local" class="badge badge-muted source-badge hidden"></span>
                   <span id="tier-local-badge" class="badge badge-muted">未选用</span>
                 </div>
               </div>
-              <p class="muted tier-desc">在自有 Mac / GPU 上运行 heard-local-infer（默认 VibeVoice-ASR + ForcedAligner），音频完全不出私网、零云端转写费用。</p>
+              <p class="muted tier-desc">在 Apple Silicon Mac 上运行 heard-local-infer（默认 MLX VibeVoice-ASR + Qwen3-ForcedAligner），音频完全不出私网、零云端转写费用。</p>
               <div id="tier-local-node-status" class="node-inline-status"></div>
               <div class="tier-fields">
                 <label class="field">
@@ -934,6 +934,7 @@
               <button id="jobs-refresh-btn" class="btn btn-ghost" type="button">刷新</button>
             </div>
           </div>
+          <div id="ops-local-infer-paused-banner" class="alert alert-paused banner-with-actions hidden" role="status"></div>
           <div id="jobs-cancel-confirm" class="confirm-bar hidden">
             <span id="jobs-cancel-confirm-text"></span>
             <div class="toolbar">

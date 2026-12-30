@@ -11,7 +11,73 @@ import (
 	"time"
 )
 
-const RuntimeSettingsKeyPipeline = "pipeline"
+const (
+	RuntimeSettingsKeyPipeline         = "pipeline"
+	RuntimeSettingsKeyLocalInferPaused = "local_infer_paused"
+)
+
+type RuntimeLocalInferPauseState struct {
+	Paused   bool   `json:"paused"`
+	PausedAt string `json:"paused_at,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+func (s *Store) GetRuntimeLocalInferPauseState(ctx context.Context) (RuntimeLocalInferPauseState, bool, error) {
+	var rawJSON string
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT value_json
+		FROM runtime_settings
+		WHERE key = ?
+	`, RuntimeSettingsKeyLocalInferPaused).Scan(&rawJSON)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return RuntimeLocalInferPauseState{}, false, nil
+		}
+		return RuntimeLocalInferPauseState{}, false, fmt.Errorf("load runtime local_infer_paused settings: %w", err)
+	}
+	var out RuntimeLocalInferPauseState
+	if strings.TrimSpace(rawJSON) != "" {
+		if err := json.Unmarshal([]byte(rawJSON), &out); err != nil {
+			return RuntimeLocalInferPauseState{}, false, fmt.Errorf("decode runtime local_infer_paused settings: %w", err)
+		}
+	}
+	if !out.Paused {
+		out.PausedAt = ""
+		out.Reason = ""
+	}
+	return out, true, nil
+}
+
+func (s *Store) SaveRuntimeLocalInferPauseState(ctx context.Context, state RuntimeLocalInferPauseState, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if !state.Paused {
+		state.PausedAt = ""
+		state.Reason = ""
+	} else {
+		state.PausedAt = strings.TrimSpace(state.PausedAt)
+		state.Reason = strings.TrimSpace(state.Reason)
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		return fmt.Errorf("encode runtime local_infer_paused settings: %w", err)
+	}
+	nowStr := FormatTimestamp(now.UTC())
+	if err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO runtime_settings (key, value_json, updated_at)
+			VALUES (?, ?, ?)
+			ON CONFLICT(key) DO UPDATE SET
+				value_json = excluded.value_json,
+				updated_at = excluded.updated_at
+		`, RuntimeSettingsKeyLocalInferPaused, string(raw), nowStr)
+		return err
+	}); err != nil {
+		return fmt.Errorf("save runtime local_infer_paused settings: %w", err)
+	}
+	return nil
+}
 
 type RuntimeSeedASRSettings struct {
 	APIKey     string `json:"api_key,omitempty"`

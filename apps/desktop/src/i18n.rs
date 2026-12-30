@@ -509,7 +509,7 @@ pub struct Strings {
     pub echo_tip_title: &'static str,
     pub echo_tip_message: &'static str,
 
-    // Local-infer compute node status & full read-only parameters card
+    // Local-infer compute node status, controls & read-only parameters card
     pub section_local_infer: &'static str,
     pub local_infer_refresh: &'static str,
     pub local_infer_refreshing: &'static str,
@@ -517,10 +517,17 @@ pub struct Strings {
     pub local_infer_retry_probe: &'static str,
     pub local_infer_expand_params: &'static str,
     pub local_infer_collapse_params: &'static str,
+    pub local_infer_btn_pause: &'static str,
+    pub local_infer_btn_resume: &'static str,
+    pub local_infer_btn_unload: &'static str,
+    pub local_infer_pausing: &'static str,
+    pub local_infer_resuming: &'static str,
+    pub local_infer_unloading: &'static str,
     pub local_infer_pill_saturated: &'static str,
     pub local_infer_pill_inferring: &'static str,
     pub local_infer_pill_loaded: &'static str,
     pub local_infer_pill_sleeping: &'static str,
+    pub local_infer_pill_paused: &'static str,
     pub local_infer_pill_offline: &'static str,
     pub local_infer_pill_cloud: &'static str,
     pub local_infer_pill_checking: &'static str,
@@ -533,17 +540,18 @@ pub struct Strings {
     pub local_infer_source_configured: &'static str,
     pub local_infer_source_discovered: &'static str,
     pub local_infer_slots_label: &'static str,
-    pub local_infer_stage_vad: &'static str,
     pub local_infer_stage_asr: &'static str,
     pub local_infer_stage_diar: &'static str,
-    pub local_infer_stage_vp: &'static str,
+    pub local_infer_stage_aligner: &'static str,
     pub local_infer_stage_badge_loaded: &'static str,
     pub local_infer_stage_badge_sleep: &'static str,
+    pub local_infer_stage_badge_paused: &'static str,
     pub local_infer_stage_badge_offline: &'static str,
     pub local_infer_stage_badge_disabled: &'static str,
     pub local_infer_cloud_title: &'static str,
     pub local_infer_no_asr_title: &'static str,
     pub local_infer_cloud_hint: &'static str,
+    pub local_infer_paused_reassurance: &'static str,
     pub local_infer_offline_reassurance: &'static str,
     pub local_infer_no_server_hint: &'static str,
     pub local_infer_unsaved_creds_hint: &'static str,
@@ -551,9 +559,7 @@ pub struct Strings {
     pub local_infer_checking_hint: &'static str,
     pub local_infer_group_runtime: &'static str,
     pub local_infer_group_models: &'static str,
-    pub local_infer_group_pipeline: &'static str,
-    pub local_infer_pipeline_readonly_hint: &'static str,
-    pub local_infer_pipeline_missing_hint: &'static str,
+    pub local_infer_server_models_note: &'static str,
     pub li_kv_url: &'static str,
     pub li_kv_backend_device: &'static str,
     pub li_kv_load_policy: &'static str,
@@ -564,24 +570,9 @@ pub struct Strings {
     pub li_kv_upload_timeout: &'static str,
     pub li_kv_auto_download: &'static str,
     pub li_kv_last_checked: &'static str,
-    pub li_kv_model_vad: &'static str,
     pub li_kv_model_asr: &'static str,
     pub li_kv_model_diar: &'static str,
-    pub li_kv_model_vp: &'static str,
-    pub li_pipe_group_vad: &'static str,
-    pub li_pipe_group_asr: &'static str,
-    pub li_pipe_group_turn: &'static str,
-    pub li_p_vad_threshold: &'static str,
-    pub li_p_vad_min_speech: &'static str,
-    pub li_p_vad_min_silence: &'static str,
-    pub li_p_vad_speech_pad: &'static str,
-    pub li_p_max_chunk: &'static str,
-    pub li_p_merge_gap: &'static str,
-    pub li_p_overlap: &'static str,
-    pub li_p_turn_min_overlap: &'static str,
-    pub li_p_turn_min_slice: &'static str,
-    pub li_p_merge_pause: &'static str,
-    pub li_p_max_merged: &'static str,
+    pub li_kv_model_aligner: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -873,10 +864,17 @@ const EN: Strings = Strings {
     local_infer_retry_probe: "Retry Probe",
     local_infer_expand_params: "Show All Parameters ▾",
     local_infer_collapse_params: "Hide Parameters ▴",
+    local_infer_btn_pause: "Pause",
+    local_infer_btn_resume: "Resume",
+    local_infer_btn_unload: "Unload Model",
+    local_infer_pausing: "Pausing…",
+    local_infer_resuming: "Resuming…",
+    local_infer_unloading: "Unloading…",
     local_infer_pill_saturated: "Busy · Queue Full",
     local_infer_pill_inferring: "Online · Inferring",
     local_infer_pill_loaded: "Online · Active",
     local_infer_pill_sleeping: "Online · On-Demand Sleep",
+    local_infer_pill_paused: "Paused",
     local_infer_pill_offline: "Offline · Waiting for Recovery",
     local_infer_pill_cloud: "Not Connected",
     local_infer_pill_checking: "Checking…",
@@ -889,55 +887,39 @@ const EN: Strings = Strings {
     local_infer_source_configured: "Configured",
     local_infer_source_discovered: "Auto-discovered",
     local_infer_slots_label: "Slots",
-    local_infer_stage_vad: "1 · VAD",
-    local_infer_stage_asr: "2 · ASR",
-    local_infer_stage_diar: "3 · Diarize",
-    local_infer_stage_vp: "4 · Voiceprint",
+    local_infer_stage_asr: "1 · ASR",
+    local_infer_stage_diar: "2 · Diarize",
+    local_infer_stage_aligner: "3 · Aligner",
     local_infer_stage_badge_loaded: "Worker active",
     local_infer_stage_badge_sleep: "On-demand",
+    local_infer_stage_badge_paused: "Paused",
     local_infer_stage_badge_offline: "Unreachable",
     local_infer_stage_badge_disabled: "Off",
     local_infer_cloud_title: "Your server is currently using a cloud ASR backend without a local inference node.",
     local_infer_no_asr_title: "Neither a local inference node nor a cloud ASR backend is active on your server yet.",
     local_infer_cloud_hint: "Start heard-local-infer on 127.0.0.1:8090 alongside the server, or configure local_infer.url in server config.yaml, to switch to live status and parameters.",
+    local_infer_paused_reassurance: "Recordings remain safely queued on your server and will transcribe automatically once you resume.",
     local_infer_offline_reassurance: "Recordings remain safely queued on your server and will transcribe automatically once the node recovers.",
     local_infer_no_server_hint: "Configure your heard server above to view aggregated local-infer node status and parameters.",
     local_infer_unsaved_creds_hint: "Server address or token was edited — click Test Connection, Refresh, or Save Settings to query the updated server.",
     local_infer_legacy_hint: "Connected heard server is an older version without local-infer status aggregation. Upgrade apps/server to inspect node status and parameters.",
     local_infer_checking_hint: "Querying local-infer node status via your heard server…",
     local_infer_group_runtime: "NODE & RUNTIME GOVERNANCE (RUNTIME)",
-    local_infer_group_models: "FOUR-STAGE MODELS (MODELS)",
-    local_infer_group_pipeline: "PIPELINE PARAMETERS (PIPELINE · 11 READ-ONLY)",
-    local_infer_pipeline_readonly_hint: "Read-only effective snapshot from node config.yaml",
-    local_infer_pipeline_missing_hint: "Current local-infer node version does not report the 11-item pipeline config snapshot yet. Upgrade heard-local-infer to inspect them here.",
+    local_infer_group_models: "INFERENCE MODELS (MODELS)",
+    local_infer_server_models_note: "Silero VAD & WeSpeaker voiceprint run on the server",
     li_kv_url: "Node URL",
     li_kv_backend_device: "Backend → Device",
     li_kv_load_policy: "Worker & load policy",
     li_kv_idle_unload: "Idle auto-unload",
-    li_kv_threads: "CPU threads",
+    li_kv_threads: "Compute threads",
     li_kv_concurrency: "Concurrency & queue",
     li_kv_max_upload: "Max file upload",
     li_kv_upload_timeout: "Upload / decode timeout",
     li_kv_auto_download: "Auto-download models",
     li_kv_last_checked: "Last health check",
-    li_kv_model_vad: "VAD",
     li_kv_model_asr: "ASR",
     li_kv_model_diar: "Diarizer",
-    li_kv_model_vp: "Voiceprint",
-    li_pipe_group_vad: "VAD Speech Detection",
-    li_pipe_group_asr: "ASR Chunking & Window",
-    li_pipe_group_turn: "Speaker Turn & Merge",
-    li_p_vad_threshold: "Threshold",
-    li_p_vad_min_speech: "Min speech",
-    li_p_vad_min_silence: "Min silence",
-    li_p_vad_speech_pad: "Speech pad",
-    li_p_max_chunk: "Max chunk",
-    li_p_merge_gap: "Merge gap",
-    li_p_overlap: "Overlap",
-    li_p_turn_min_overlap: "Min overlap",
-    li_p_turn_min_slice: "Min slice",
-    li_p_merge_pause: "Merge pause",
-    li_p_max_merged: "Max merged",
+    li_kv_model_aligner: "Aligner",
 };
 
 const ZH_CN: Strings = Strings {
@@ -1229,10 +1211,17 @@ const ZH_CN: Strings = Strings {
     local_infer_retry_probe: "重试探测",
     local_infer_expand_params: "展开全部参数 ▾",
     local_infer_collapse_params: "收起参数 ▴",
+    local_infer_btn_pause: "暂停推理",
+    local_infer_btn_resume: "恢复推理",
+    local_infer_btn_unload: "释放内存",
+    local_infer_pausing: "暂停中…",
+    local_infer_resuming: "恢复中…",
+    local_infer_unloading: "释放中…",
     local_infer_pill_saturated: "满载推理中",
     local_infer_pill_inferring: "在线 · 推理中",
     local_infer_pill_loaded: "在线 · 活跃",
     local_infer_pill_sleeping: "在线 · 按需休眠",
+    local_infer_pill_paused: "已暂停推理",
     local_infer_pill_offline: "离线 · 等待恢复",
     local_infer_pill_cloud: "未接入",
     local_infer_pill_checking: "探测中…",
@@ -1245,55 +1234,39 @@ const ZH_CN: Strings = Strings {
     local_infer_source_configured: "显式配置",
     local_infer_source_discovered: "本机自动发现",
     local_infer_slots_label: "槽位",
-    local_infer_stage_vad: "1 · VAD",
-    local_infer_stage_asr: "2 · ASR",
-    local_infer_stage_diar: "3 · 分离",
-    local_infer_stage_vp: "4 · 声纹",
+    local_infer_stage_asr: "1 · ASR",
+    local_infer_stage_diar: "2 · 分离",
+    local_infer_stage_aligner: "3 · 词级对齐",
     local_infer_stage_badge_loaded: "子进程活跃",
     local_infer_stage_badge_sleep: "按需加载",
+    local_infer_stage_badge_paused: "已暂停",
     local_infer_stage_badge_offline: "不可达",
     local_infer_stage_badge_disabled: "未启用",
     local_infer_cloud_title: "当前由服务端调用云端转写接口，未启用本地重算力节点。",
     local_infer_no_asr_title: "当前服务端尚未接入本地重算力节点（也未配置云端转写）。",
     local_infer_cloud_hint: "若在服务端同机 127.0.0.1:8090 启动 heard-local-infer，或在服务端 config.yaml 配置 local_infer.url，此处将自动切换为实时状态与全量参数视图。",
+    local_infer_paused_reassurance: "录音仍在服务端安全排队，点击「恢复推理」后将自动继续转写，不会丢稿。",
     local_infer_offline_reassurance: "录音仍在服务端安全排队，节点恢复上线后将自动续转，不会丢稿。",
     local_infer_no_server_hint: "请先在上方填写并连接 heard 服务端，桌面端将经服务端聚合展示算力节点状态与全量参数。",
     local_infer_unsaved_creds_hint: "服务端地址或 Token 有未保存改动 — 点击「测试连接」「刷新」或「保存设置」后刷新节点状态。",
     local_infer_legacy_hint: "当前连接的 heard 服务端版本较旧，暂未提供 local-infer 状态聚合接口；升级服务端后即可查看全量节点参数。",
     local_infer_checking_hint: "正在经 heard 服务端获取本地推理节点状态…",
     local_infer_group_runtime: "节点与运行治理（Runtime）",
-    local_infer_group_models: "四模型文件与标识（Models）",
-    local_infer_group_pipeline: "推理流水线参数（Pipeline · 11 项只读）",
-    local_infer_pipeline_readonly_hint: "来自节点生效配置快照（只读）",
-    local_infer_pipeline_missing_hint: "当前 local-infer 节点版本尚未上报 11 项流水线参数快照；升级节点二进制后即可在此查看。",
+    local_infer_group_models: "推理模型与标识（Models）",
+    local_infer_server_models_note: "Silero VAD 与 WeSpeaker 跨场声纹运行在服务端本机",
     li_kv_url: "节点地址",
     li_kv_backend_device: "推理后端",
     li_kv_load_policy: "子进程 / 加载策略",
     li_kv_idle_unload: "空闲自动卸载",
-    li_kv_threads: "CPU 线程数",
+    li_kv_threads: "计算线程",
     li_kv_concurrency: "并发与队列上限",
     li_kv_max_upload: "单文件上传上限",
     li_kv_upload_timeout: "上传 / 解码超时",
     li_kv_auto_download: "自动下载模型",
     li_kv_last_checked: "最近探活时间",
-    li_kv_model_vad: "VAD",
     li_kv_model_asr: "ASR",
     li_kv_model_diar: "Diarizer",
-    li_kv_model_vp: "Voiceprint",
-    li_pipe_group_vad: "VAD 语音检测",
-    li_pipe_group_asr: "ASR 分块与滑窗",
-    li_pipe_group_turn: "说话人轮次与合并",
-    li_p_vad_threshold: "语音阈值",
-    li_p_vad_min_speech: "最短语音",
-    li_p_vad_min_silence: "静音切分",
-    li_p_vad_speech_pad: "前后填充",
-    li_p_max_chunk: "最大分块",
-    li_p_merge_gap: "合并间隔",
-    li_p_overlap: "滑窗重叠",
-    li_p_turn_min_overlap: "最小重叠",
-    li_p_turn_min_slice: "最小切片",
-    li_p_merge_pause: "同人停顿",
-    li_p_max_merged: "最长合并",
+    li_kv_model_aligner: "Aligner",
 };
 
 impl Locale {
@@ -2350,9 +2323,12 @@ impl Locale {
         } else {
             format!("v{ver}")
         };
+        let li_paused = caps.local_infer.as_ref().is_some_and(|li| li.paused);
         let asr_tag = match self {
             Self::En => {
-                if caps.local_infer_active {
+                if li_paused {
+                    "Local ASR paused"
+                } else if caps.local_infer_active {
                     if caps.local_infer_online {
                         "Local ASR online"
                     } else {
@@ -2365,7 +2341,9 @@ impl Locale {
                 }
             }
             Self::ZhCn => {
-                if caps.local_infer_active {
+                if li_paused {
+                    "本地转写已暂停"
+                } else if caps.local_infer_active {
                     if caps.local_infer_online {
                         "本地转写在线"
                     } else {
@@ -2573,60 +2551,102 @@ impl Locale {
         }
     }
 
-    pub fn fmt_li_vp_dim_badge(self, dim: usize) -> String {
+    pub fn fmt_li_native_diarizer(self) -> &'static str {
         match self {
-            Self::En => format!("Voiceprint {dim}d"),
-            Self::ZhCn => format!("声纹 {dim}d"),
+            Self::En => "Native",
+            Self::ZhCn => "原生分离",
         }
     }
 
-    pub fn fmt_li_stage_vp_badge(self, loaded: bool, dim: Option<usize>) -> String {
-        match (self, loaded, dim) {
-            (Self::En, true, Some(d)) => format!("Loaded · {d}d"),
-            (Self::En, true, None) => self.t().local_infer_stage_badge_loaded.to_owned(),
-            (Self::En, false, Some(d)) => format!("On-demand · {d}d"),
-            (Self::En, false, None) => self.t().local_infer_stage_badge_sleep.to_owned(),
-            (Self::ZhCn, true, Some(d)) => format!("已常驻 · {d}d"),
-            (Self::ZhCn, true, None) => self.t().local_infer_stage_badge_loaded.to_owned(),
-            (Self::ZhCn, false, Some(d)) => format!("按需 · {d}d"),
-            (Self::ZhCn, false, None) => self.t().local_infer_stage_badge_sleep.to_owned(),
-        }
-    }
-
-    pub fn fmt_li_stage_vad_sub(self, threshold: f64, silence_ms: i32) -> String {
-        match self {
-            Self::En => format!("thr {threshold:.2} · sil {silence_ms}ms"),
-            Self::ZhCn => format!("阈值 {threshold:.2} · 静音 {silence_ms}ms"),
-        }
-    }
-
-    pub fn fmt_li_stage_asr_sub(self, quant: Option<&str>, max_chunk_sec: Option<f64>) -> String {
-        match (self, quant, max_chunk_sec) {
-            (Self::En, Some(q), Some(c)) => format!("{q} · max {c:.0}s"),
-            (Self::En, None, Some(c)) => format!("GGUF · max {c:.0}s"),
-            (Self::En, Some(q), None) => format!("{q} · GGUF"),
-            (Self::En, None, None) => "GGUF".to_owned(),
-            (Self::ZhCn, Some(q), Some(c)) => format!("{q} · 最大块 {c:.0}s"),
-            (Self::ZhCn, None, Some(c)) => format!("GGUF · 最大块 {c:.0}s"),
-            (Self::ZhCn, Some(q), None) => format!("{q} · GGUF"),
-            (Self::ZhCn, None, None) => "GGUF".to_owned(),
-        }
-    }
-
-    pub fn fmt_li_stage_diar_sub(
+    pub fn fmt_li_paused_title(
         self,
-        prec: Option<&str>,
-        turn_min_overlap_sec: Option<f64>,
+        pause_reason: Option<&str>,
+        paused_short_time: Option<&str>,
     ) -> String {
-        match (self, prec, turn_min_overlap_sec) {
-            (Self::En, Some(p), Some(t)) => format!("{p} · overlap {t:.2}s"),
-            (Self::En, None, Some(t)) => format!("GGUF · overlap {t:.2}s"),
-            (Self::En, Some(p), None) => format!("{p} · GGUF"),
-            (Self::En, None, None) => "GGUF".to_owned(),
-            (Self::ZhCn, Some(p), Some(t)) => format!("{p} · 重叠 {t:.2}s"),
-            (Self::ZhCn, None, Some(t)) => format!("GGUF · 重叠 {t:.2}s"),
-            (Self::ZhCn, Some(p), None) => format!("{p} · GGUF"),
-            (Self::ZhCn, None, None) => "GGUF".to_owned(),
+        let reason = pause_reason.map(str::trim).filter(|s| !s.is_empty());
+        let since = paused_short_time.map(str::trim).filter(|s| !s.is_empty());
+        match (self, reason, since) {
+            (Self::En, Some(r), Some(t)) => {
+                format!("Local inference is paused ({r} · since {t})")
+            }
+            (Self::En, Some(r), None) => format!("Local inference is paused ({r})"),
+            (Self::En, None, Some(t)) => format!("Local inference is paused (since {t})"),
+            (Self::En, None, None) => "Local inference is paused".to_owned(),
+            (Self::ZhCn, Some(r), Some(t)) => {
+                format!("已暂停向本地节点派发转写任务（{r} · {t}）")
+            }
+            (Self::ZhCn, Some(r), None) => {
+                format!("已暂停向本地节点派发转写任务（{r}）")
+            }
+            (Self::ZhCn, None, Some(t)) => {
+                format!("已暂停向本地节点派发转写任务（暂停于 {t}）")
+            }
+            (Self::ZhCn, None, None) => "已暂停向本地节点派发转写任务".to_owned(),
+        }
+    }
+
+    pub fn fmt_li_control_paused(self, aborted_jobs: Option<usize>) -> String {
+        let aborted = aborted_jobs.unwrap_or(0);
+        match (self, aborted > 0) {
+            (Self::En, true) => format!(
+                "Paused local inference (aborted {aborted} in-flight job(s); recordings stay queued on server)"
+            ),
+            (Self::En, false) => {
+                "Paused local inference; new recordings stay safely queued on your server"
+                    .to_owned()
+            }
+            (Self::ZhCn, true) => format!(
+                "已暂停本地推理（已中止 {aborted} 个进行中任务，录音保留在服务端队列）"
+            ),
+            (Self::ZhCn, false) => "已暂停本地推理，新录音将在服务端安全排队".to_owned(),
+        }
+    }
+
+    pub fn fmt_li_control_resumed(self, woken_jobs: Option<usize>) -> String {
+        let woken = woken_jobs.unwrap_or(0);
+        match (self, woken > 0) {
+            (Self::En, true) => format!("Resumed local inference (woke {woken} queued job(s))"),
+            (Self::En, false) => "Resumed local inference".to_owned(),
+            (Self::ZhCn, true) => format!("已恢复本地推理（已唤醒 {woken} 个排队任务）"),
+            (Self::ZhCn, false) => "已恢复本地推理".to_owned(),
+        }
+    }
+
+    pub fn fmt_li_control_unloaded(self, unloaded: Option<bool>) -> String {
+        match (self, unloaded) {
+            (Self::En, Some(false)) => "Local inference models are already unloaded".to_owned(),
+            (Self::En, _) => "Unloaded local inference models from memory".to_owned(),
+            (Self::ZhCn, Some(false)) => "本地推理模型当前未常驻内存，无需释放".to_owned(),
+            (Self::ZhCn, _) => "已释放本地推理模型内存".to_owned(),
+        }
+    }
+
+    pub fn fmt_li_control_busy(self) -> &'static str {
+        match self {
+            Self::En => {
+                "Node is busy running a job and can't unload right now (pause inference first to abort in-flight work)"
+            }
+            Self::ZhCn => {
+                "节点正在执行转写任务，暂无法释放内存（如需立即释放请先点击「暂停推理」）"
+            }
+        }
+    }
+
+    pub fn fmt_li_control_unsupported(self, status: u16) -> String {
+        match self {
+            Self::En => format!(
+                "Connected heard server is an older version (HTTP {status}) without remote local-infer controls. Upgrade apps/server to use Pause/Unload."
+            ),
+            Self::ZhCn => format!(
+                "当前连接的 heard 服务端版本较旧（HTTP {status}），暂不支持远程暂停或释放本地推理节点；请升级 apps/server"
+            ),
+        }
+    }
+
+    pub fn fmt_li_control_failed(self, detail: &str) -> String {
+        match self {
+            Self::En => format!("Local-infer control request failed: {detail}"),
+            Self::ZhCn => format!("操作本地推理节点失败：{detail}"),
         }
     }
 
@@ -2673,7 +2693,13 @@ impl Locale {
         }
     }
 
-    pub fn fmt_li_threads(self, threads: i32) -> String {
+    pub fn fmt_li_threads(self, backend: &str, threads: i32) -> String {
+        if backend.trim().eq_ignore_ascii_case("mlx") && threads <= 0 {
+            return match self {
+                Self::En => "Metal (auto)".to_owned(),
+                Self::ZhCn => "Metal 自动调度".to_owned(),
+            };
+        }
         match (self, threads) {
             (Self::En, 0) => "0 (auto)".to_owned(),
             (Self::En, n) => n.to_string(),

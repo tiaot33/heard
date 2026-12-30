@@ -184,6 +184,17 @@ impl UploaderConfig {
     pub fn base_url(&self) -> String {
         self.server_url.trim().trim_end_matches('/').to_owned()
     }
+
+    pub fn effective_auth_token(&self) -> Option<String> {
+        let trimmed = self.auth_token.trim();
+        if !trimmed.is_empty() {
+            Some(trimmed.to_owned())
+        } else if let Some(ref data_dir) = self.loopback_token_data_dir {
+            crate::cli::discover_loopback_auth_token(&self.server_url, data_dir)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -583,13 +594,7 @@ impl Uploader {
     }
 
     fn effective_auth_token(&self) -> Option<String> {
-        if !self.config.auth_token.is_empty() {
-            Some(self.config.auth_token.clone())
-        } else if let Some(ref data_dir) = self.config.loopback_token_data_dir {
-            crate::cli::discover_loopback_auth_token(&self.config.server_url, data_dir)
-        } else {
-            None
-        }
+        self.config.effective_auth_token()
     }
 
     pub fn upload_entry(&self, entry: &OutboxEntry) -> Result<UploadAttemptOutcome> {
@@ -1163,14 +1168,6 @@ where
         .filter(|s| !s.is_empty()))
 }
 
-fn eq_f64_total(a: f64, b: f64) -> bool {
-    if a == 0.0 && b == 0.0 {
-        true
-    } else {
-        a.to_bits() == b.to_bits()
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalInferRuntimeParams {
     #[serde(default)]
@@ -1188,50 +1185,6 @@ pub struct LocalInferRuntimeParams {
     #[serde(default)]
     pub auto_download: bool,
 }
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct LocalInferPipelineParams {
-    #[serde(default)]
-    pub vad_threshold: f64,
-    #[serde(default)]
-    pub vad_min_speech_ms: i32,
-    #[serde(default)]
-    pub vad_min_silence_ms: i32,
-    #[serde(default)]
-    pub vad_speech_pad_ms: i32,
-    #[serde(default)]
-    pub max_chunk_sec: f64,
-    #[serde(default)]
-    pub merge_gap_sec: f64,
-    #[serde(default)]
-    pub overlap_sec: f64,
-    #[serde(default)]
-    pub turn_min_overlap_sec: f64,
-    #[serde(default)]
-    pub turn_min_slice_sec: f64,
-    #[serde(default)]
-    pub merge_pause_sec: f64,
-    #[serde(default)]
-    pub max_merged_sec: f64,
-}
-
-impl PartialEq for LocalInferPipelineParams {
-    fn eq(&self, other: &Self) -> bool {
-        eq_f64_total(self.vad_threshold, other.vad_threshold)
-            && self.vad_min_speech_ms == other.vad_min_speech_ms
-            && self.vad_min_silence_ms == other.vad_min_silence_ms
-            && self.vad_speech_pad_ms == other.vad_speech_pad_ms
-            && eq_f64_total(self.max_chunk_sec, other.max_chunk_sec)
-            && eq_f64_total(self.merge_gap_sec, other.merge_gap_sec)
-            && eq_f64_total(self.overlap_sec, other.overlap_sec)
-            && eq_f64_total(self.turn_min_overlap_sec, other.turn_min_overlap_sec)
-            && eq_f64_total(self.turn_min_slice_sec, other.turn_min_slice_sec)
-            && eq_f64_total(self.merge_pause_sec, other.merge_pause_sec)
-            && eq_f64_total(self.max_merged_sec, other.max_merged_sec)
-    }
-}
-
-impl Eq for LocalInferPipelineParams {}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalInferNodeStatus {
@@ -1260,12 +1213,6 @@ pub struct LocalInferNodeStatus {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_non_empty_opt_string"
     )]
-    pub vad_backend: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_non_empty_opt_string"
-    )]
     pub asr_backend: Option<String>,
     #[serde(
         default,
@@ -1273,6 +1220,12 @@ pub struct LocalInferNodeStatus {
         deserialize_with = "deserialize_non_empty_opt_string"
     )]
     pub diarizer_backend: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_empty_opt_string"
+    )]
+    pub aligner_backend: Option<String>,
     #[serde(default)]
     pub models_loaded: bool,
     #[serde(default)]
@@ -1283,18 +1236,22 @@ pub struct LocalInferNodeStatus {
     pub max_queue_size: usize,
     #[serde(default)]
     pub queue_depth: usize,
+    #[serde(default)]
+    pub paused: bool,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_non_empty_opt_string"
     )]
-    pub voiceprint_model_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub voiceprint_dim: Option<usize>,
+    pub paused_at: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_empty_opt_string"
+    )]
+    pub pause_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<LocalInferRuntimeParams>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pipeline: Option<LocalInferPipelineParams>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1311,6 +1268,41 @@ pub struct LocalInferNodeStatus {
     /// `local_infer_active`/`local_infer_online` without the nested `local_infer` object.
     #[serde(default, skip_serializing_if = "is_false")]
     pub legacy_summary_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalInferControlOutcome {
+    Ok {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paused: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aborted_jobs: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        woken_jobs: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unloaded: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_infer: Option<LocalInferNodeStatus>,
+    },
+    Busy,
+    Unsupported {
+        status: u16,
+    },
+    AuthFailed {
+        status: u16,
+    },
+    ServerError {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
+        detail: String,
+    },
+    Unreachable {
+        detail: String,
+    },
+    InvalidConfig {
+        detail: String,
+    },
 }
 
 fn is_false(v: &bool) -> bool {
@@ -2123,6 +2115,197 @@ pub fn fetch_server_ops_status_with_timeout(
         normalized_url: Some(normalized_url),
         outcome,
     }
+}
+
+#[derive(Deserialize)]
+struct LocalInferControlBody {
+    #[serde(default)]
+    paused: Option<bool>,
+    #[serde(default)]
+    aborted_jobs: Option<usize>,
+    #[serde(default)]
+    woken_jobs: Option<usize>,
+    #[serde(default)]
+    unloaded: Option<bool>,
+    #[serde(default)]
+    local_infer: Option<LocalInferNodeStatus>,
+}
+
+fn parse_local_infer_control_body(body: &[u8]) -> Option<LocalInferControlOutcome> {
+    let val = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let obj = val.as_object()?;
+    if obj.get("status").and_then(|s| s.as_str()) != Some("ok") {
+        return None;
+    }
+    if let Some(li) = obj.get("local_infer")
+        && !li.is_null()
+        && !li.is_object()
+    {
+        return None;
+    }
+    let parsed: LocalInferControlBody = serde_json::from_value(val).ok()?;
+    Some(LocalInferControlOutcome::Ok {
+        paused: parsed.paused,
+        aborted_jobs: parsed.aborted_jobs,
+        woken_jobs: parsed.woken_jobs,
+        unloaded: parsed.unloaded,
+        local_infer: parsed.local_infer,
+    })
+}
+
+fn build_control_agent(cfg: &UploaderConfig) -> ureq::Agent {
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    let connect_timeout = cfg.connect_timeout.min(DEFAULT_POLL_TIMEOUT);
+    let global_timeout = cfg.request_timeout.min(DEFAULT_POLL_TIMEOUT);
+    let agent_cfg = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_connect(Some(connect_timeout))
+        .timeout_global(Some(global_timeout))
+        .build();
+    ureq::Agent::new_with_config(agent_cfg)
+}
+
+fn post_local_infer_control(
+    cfg: &UploaderConfig,
+    endpoint_path: &str,
+    payload: &serde_json::Value,
+) -> LocalInferControlOutcome {
+    let normalized_url = match crate::cli::normalize_server_url(&cfg.server_url) {
+        Ok(url) => url,
+        Err(err) => {
+            return LocalInferControlOutcome::InvalidConfig {
+                detail: err.to_string(),
+            };
+        }
+    };
+
+    if cfg.auth_token.chars().any(char::is_control) {
+        return LocalInferControlOutcome::InvalidConfig {
+            detail: "auth token contains invalid control characters".to_owned(),
+        };
+    }
+    let clean_token = if !cfg.auth_token.trim().is_empty() {
+        Some(cfg.auth_token.trim().to_owned())
+    } else if let Some(ref data_dir) = cfg.loopback_token_data_dir {
+        crate::cli::discover_loopback_auth_token(&normalized_url, data_dir)
+    } else {
+        None
+    };
+    if let Some(ref tok) = clean_token
+        && tok.chars().any(char::is_control)
+    {
+        return LocalInferControlOutcome::InvalidConfig {
+            detail: "auth token contains invalid control characters".to_owned(),
+        };
+    }
+
+    let body_bytes = match serde_json::to_vec(payload) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return LocalInferControlOutcome::InvalidConfig {
+                detail: format!("failed to serialize control request payload: {err}"),
+            };
+        }
+    };
+
+    let agent = build_control_agent(cfg);
+    let url = format!("{normalized_url}{endpoint_path}");
+    let mut req = agent
+        .post(&url)
+        .header("Content-Type", "application/json");
+    if let Some(ref tok) = clean_token {
+        req = req.header("Authorization", &format!("Bearer {tok}"));
+    }
+
+    let resp = match req.send(&body_bytes[..]) {
+        Ok(resp) => resp,
+        Err(ureq::Error::TooManyRedirects) => {
+            return LocalInferControlOutcome::ServerError {
+                status: None,
+                detail: format!("unexpected HTTP redirect from {endpoint_path}"),
+            };
+        }
+        Err(err) => {
+            return LocalInferControlOutcome::Unreachable {
+                detail: describe_probe_transport_error(&err),
+            };
+        }
+    };
+
+    let status = resp.status().as_u16();
+    match status {
+        200 => match read_bounded_body(
+            resp.into_body().into_reader(),
+            MAX_PROBE_AUTH_BODY_BYTES,
+        ) {
+            Err(io_err) => LocalInferControlOutcome::Unreachable {
+                detail: describe_probe_io_error(&io_err),
+            },
+            Ok((_, true)) => LocalInferControlOutcome::ServerError {
+                status: Some(status),
+                detail: format!("{endpoint_path} response exceeded 1 MiB limit"),
+            },
+            Ok((body, false)) => match parse_local_infer_control_body(&body) {
+                Some(outcome) => outcome,
+                None => LocalInferControlOutcome::ServerError {
+                    status: Some(status),
+                    detail: format!("{endpoint_path} did not return expected Heard JSON"),
+                },
+            },
+        },
+        409 => LocalInferControlOutcome::Busy,
+        404 | 405 | 501 => LocalInferControlOutcome::Unsupported { status },
+        401 | 403 => LocalInferControlOutcome::AuthFailed { status },
+        300..=399 => LocalInferControlOutcome::ServerError {
+            status: Some(status),
+            detail: format!("unexpected redirect (HTTP {status}) from {endpoint_path}"),
+        },
+        other => LocalInferControlOutcome::ServerError {
+            status: Some(other),
+            detail: format!("{endpoint_path} returned HTTP {other}"),
+        },
+    }
+}
+
+/// Requests `apps/server` to pause dispatching transcription jobs to `heard-local-infer`
+/// (`POST /api/v1/ops/local-infer/pause`), optionally aborting any in-flight local-infer jobs so
+/// recordings return safely to the server queue.
+pub fn pause_local_infer(cfg: &UploaderConfig, abort_in_flight: bool) -> LocalInferControlOutcome {
+    pause_local_infer_with_reason(cfg, abort_in_flight, None)
+}
+
+pub fn pause_local_infer_with_reason(
+    cfg: &UploaderConfig,
+    abort_in_flight: bool,
+    reason: Option<&str>,
+) -> LocalInferControlOutcome {
+    let payload = match reason.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => serde_json::json!({
+            "abort_in_flight": abort_in_flight,
+            "reason": r,
+        }),
+        None => serde_json::json!({
+            "abort_in_flight": abort_in_flight,
+        }),
+    };
+    post_local_infer_control(cfg, "/api/v1/ops/local-infer/pause", &payload)
+}
+
+/// Requests `apps/server` to resume dispatching queued transcription jobs to `heard-local-infer`
+/// (`POST /api/v1/ops/local-infer/resume`).
+pub fn resume_local_infer(cfg: &UploaderConfig) -> LocalInferControlOutcome {
+    post_local_infer_control(cfg, "/api/v1/ops/local-infer/resume", &serde_json::json!({}))
+}
+
+/// Requests `apps/server` to unload resident `heard-local-infer` models from memory when idle
+/// (`POST /api/v1/ops/local-infer/unload`). Returns [`LocalInferControlOutcome::Busy`] on `409`.
+pub fn unload_local_infer(cfg: &UploaderConfig) -> LocalInferControlOutcome {
+    post_local_infer_control(cfg, "/api/v1/ops/local-infer/unload", &serde_json::json!({}))
 }
 
 #[cfg(test)]
@@ -3918,9 +4101,10 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_parses_nested_local_infer_node_runtime_and_pipeline() {
-        let raw = br#"{
-            "version": "0.1.3",
+    fn capabilities_parses_mlx_local_infer_node_and_tolerates_legacy_fields() {
+        // 1. Modern MLX payload with aligner_backend + paused metadata.
+        let mlx_raw = r#"{
+            "version": "0.3.0",
             "max_upload_bytes": 536870912,
             "timezone": "Asia/Shanghai",
             "asr_configured": true,
@@ -3932,20 +4116,21 @@ mod tests {
                 "discovered": false,
                 "active": true,
                 "online": true,
-                "url": "http://100.64.0.10:8090",
+                "url": "http://192.168.5.20:8090",
                 "device": "metal",
-                "vad_backend": "transcribe.cpp/silero-vad-v6.2-F32.gguf",
-                "asr_backend": "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf",
-                "diarizer_backend": "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf",
+                "asr_backend": "mlx/vibevoice/VibeVoice-ASR-8bit",
+                "diarizer_backend": "mlx/native",
+                "aligner_backend": "mlx/Qwen3-ForcedAligner-0.6B-bf16",
                 "models_loaded": true,
-                "active_jobs": 1,
+                "active_jobs": 0,
                 "queued_jobs": 0,
                 "max_queue_size": 1,
                 "queue_depth": 0,
-                "voiceprint_model_id": "wespeaker-cnceleb-resnet34-lm-v1",
-                "voiceprint_dim": 256,
+                "paused": true,
+                "paused_at": "2026-12-30T01:00:00Z",
+                "pause_reason": "  释放 Mac GPU  ",
                 "runtime": {
-                    "backend": "auto",
+                    "backend": "mlx",
                     "threads": 0,
                     "preload": false,
                     "idle_unload_sec": 180,
@@ -3953,51 +4138,37 @@ mod tests {
                     "upload_timeout_sec": 120,
                     "auto_download": true
                 },
-                "pipeline": {
-                    "vad_threshold": 0.5,
-                    "vad_min_speech_ms": 150,
-                    "vad_min_silence_ms": 800,
-                    "vad_speech_pad_ms": 200,
-                    "max_chunk_sec": 28.0,
-                    "merge_gap_sec": 3.0,
-                    "overlap_sec": 1.5,
-                    "turn_min_overlap_sec": 0.1,
-                    "turn_min_slice_sec": 0.08,
-                    "merge_pause_sec": 0.8,
-                    "max_merged_sec": 30.0
-                },
-                "last_checked_at": "2026-12-26T04:56:40Z",
+                "last_checked_at": "2026-12-30T00:36:08Z",
                 "last_error": "   "
             },
             "llm_configured": true,
             "correction_enabled": true,
             "embedding_configured": true,
             "voiceprint_enabled": true
-        }"#;
+        }"#
+        .as_bytes();
 
-        let caps = parse_capabilities_body(raw).expect("valid capabilities JSON");
+        let caps = parse_capabilities_body(mlx_raw).expect("valid MLX capabilities JSON");
         let node = caps.local_infer.as_ref().expect("nested local_infer");
         assert!(node.configured && node.active && node.online && node.models_loaded);
-        assert_eq!(node.url.as_deref(), Some("http://100.64.0.10:8090"));
+        assert_eq!(node.url.as_deref(), Some("http://192.168.5.20:8090"));
         assert_eq!(node.device.as_deref(), Some("metal"));
         assert_eq!(
-            node.vad_backend.as_deref(),
-            Some("transcribe.cpp/silero-vad-v6.2-F32.gguf")
-        );
-        assert_eq!(
             node.asr_backend.as_deref(),
-            Some("transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf")
+            Some("mlx/vibevoice/VibeVoice-ASR-8bit")
         );
+        assert_eq!(node.diarizer_backend.as_deref(), Some("mlx/native"));
         assert_eq!(
-            node.diarizer_backend.as_deref(),
-            Some("transcribe.cpp/Nemotron-3-Diarization-BF16.gguf")
+            node.aligner_backend.as_deref(),
+            Some("mlx/Qwen3-ForcedAligner-0.6B-bf16")
         );
-        assert_eq!(node.voiceprint_dim, Some(256));
-        // Whitespace-only optional strings normalize cleanly to None.
+        assert!(node.paused);
+        assert_eq!(node.paused_at.as_deref(), Some("2026-12-30T01:00:00Z"));
+        assert_eq!(node.pause_reason.as_deref(), Some("释放 Mac GPU"));
         assert_eq!(node.last_error, None);
 
         let rt = node.runtime.as_ref().expect("runtime snapshot");
-        assert_eq!(rt.backend, "auto");
+        assert_eq!(rt.backend, "mlx");
         assert_eq!(rt.threads, 0);
         assert!(!rt.preload);
         assert_eq!(rt.idle_unload_sec, 180);
@@ -4005,12 +4176,238 @@ mod tests {
         assert_eq!(rt.upload_timeout_sec, 120);
         assert!(rt.auto_download);
 
-        let pl = node.pipeline.as_ref().expect("pipeline snapshot");
-        assert_eq!(pl.vad_min_speech_ms, 150);
-        assert_eq!(pl.vad_min_silence_ms, 800);
-        assert_eq!(pl.vad_speech_pad_ms, 200);
-        assert!((pl.max_chunk_sec - 28.0).abs() < 1e-9);
-        assert!((pl.max_merged_sec - 30.0).abs() < 1e-9);
+        // 2. Legacy server payload with dead unknown fields (`vad_backend`, `voiceprint_*`,
+        //    `pipeline`) and omitting `aligner_backend`/`paused` must still deserialize cleanly.
+        let legacy_raw = br#"{
+            "version": "0.1.3",
+            "max_upload_bytes": 536870912,
+            "asr_configured": true,
+            "asr_backend": "local_infer",
+            "local_infer_active": true,
+            "local_infer_online": true,
+            "local_infer": {
+                "configured": true,
+                "active": true,
+                "online": true,
+                "url": "http://100.64.0.10:8090",
+                "device": "metal",
+                "vad_backend": "transcribe.cpp/silero-vad-v6.2-F32.gguf",
+                "asr_backend": "crispasr/vibevoice/vibevoice-asr-q8_0.gguf",
+                "diarizer_backend": "crispasr/native",
+                "models_loaded": false,
+                "voiceprint_model_id": "wespeaker-cnceleb-resnet34-lm-v1",
+                "voiceprint_dim": 256,
+                "pipeline": {
+                    "vad_threshold": 0.5,
+                    "max_chunk_sec": 28.0
+                }
+            }
+        }"#;
+        let legacy_caps =
+            parse_capabilities_body(legacy_raw).expect("legacy unknown fields ignored");
+        let legacy_node = legacy_caps
+            .local_infer
+            .as_ref()
+            .expect("legacy nested local_infer");
+        assert_eq!(
+            legacy_node.asr_backend.as_deref(),
+            Some("crispasr/vibevoice/vibevoice-asr-q8_0.gguf")
+        );
+        assert_eq!(legacy_node.diarizer_backend.as_deref(), Some("crispasr/native"));
+        assert_eq!(legacy_node.aligner_backend, None);
+        assert!(!legacy_node.paused);
+        assert_eq!(legacy_node.paused_at, None);
+        assert_eq!(legacy_node.pause_reason, None);
+    }
+
+    #[test]
+    fn local_infer_control_helpers_handle_pause_resume_unload_busy_unsupported_and_auth() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let mode = Arc::new(AtomicUsize::new(0));
+        let seen_requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+
+        let mode_srv = Arc::clone(&mode);
+        let seen_srv = Arc::clone(&seen_requests);
+        let srv = thread::spawn(move || {
+            for _ in 0..7 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+                let mut auth = String::new();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("authorization") {
+                            auth = v.trim().to_owned();
+                        } else if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body_buf = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body_buf);
+                }
+                let req_body = String::from_utf8_lossy(&body_buf).into_owned();
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push((format!("{method} {path}"), req_body));
+
+                let cur_mode = mode_srv.load(Ordering::SeqCst);
+                let (status, extra_hdr, resp_body) = if auth != "Bearer ops-tok" {
+                    (
+                        "401 Unauthorized",
+                        "",
+                        r#"{"error":"unauthorized"}"#.to_owned(),
+                    )
+                } else {
+                    match (cur_mode, path.as_str()) {
+                        (0, "/api/v1/ops/local-infer/pause") => (
+                            "200 OK",
+                            "",
+                            r#"{"status":"ok","paused":true,"aborted_jobs":1,"local_infer":{"configured":true,"active":true,"online":true,"device":"metal","asr_backend":"mlx/vibevoice/VibeVoice-ASR-8bit","diarizer_backend":"mlx/native","aligner_backend":"mlx/Qwen3-ForcedAligner-0.6B-bf16","models_loaded":false,"paused":true,"pause_reason":"释放 Mac GPU"}}"#
+                                .to_owned(),
+                        ),
+                        (0, "/api/v1/ops/local-infer/resume") => (
+                            "200 OK",
+                            "",
+                            r#"{"status":"ok","paused":false,"woken_jobs":2,"local_infer":{"configured":true,"active":true,"online":true,"device":"metal","asr_backend":"mlx/vibevoice/VibeVoice-ASR-8bit","diarizer_backend":"mlx/native","paused":false}}"#
+                                .to_owned(),
+                        ),
+                        (0, "/api/v1/ops/local-infer/unload") => (
+                            "200 OK",
+                            "",
+                            r#"{"status":"ok","unloaded":true}"#.to_owned(),
+                        ),
+                        (1, "/api/v1/ops/local-infer/unload") => (
+                            "409 Conflict",
+                            "",
+                            r#"{"error":"active job running"}"#.to_owned(),
+                        ),
+                        (2, _) => ("404 Not Found", "", "not found".to_owned()),
+                        (3, _) => (
+                            "302 Found",
+                            "Location: http://127.0.0.1:9/evil\r\n",
+                            String::new(),
+                        ),
+                        _ => ("500 Internal Server Error", "", "boom".to_owned()),
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\n{extra_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        // Invalid config fails fast without network I/O.
+        let bad_cfg = UploaderConfig::new("ftp://invalid", "ops-tok");
+        assert!(matches!(
+            pause_local_infer(&bad_cfg, true),
+            LocalInferControlOutcome::InvalidConfig { .. }
+        ));
+
+        let cfg = UploaderConfig::new(&base_url, "ops-tok");
+
+        // 1. Pause with abort_in_flight=true.
+        match pause_local_infer(&cfg, true) {
+            LocalInferControlOutcome::Ok {
+                paused,
+                aborted_jobs,
+                local_infer,
+                ..
+            } => {
+                assert_eq!(paused, Some(true));
+                assert_eq!(aborted_jobs, Some(1));
+                let li = local_infer.expect("returned local_infer snapshot");
+                assert!(li.paused);
+                assert_eq!(li.pause_reason.as_deref(), Some("释放 Mac GPU"));
+                assert_eq!(
+                    li.aligner_backend.as_deref(),
+                    Some("mlx/Qwen3-ForcedAligner-0.6B-bf16")
+                );
+            }
+            other => panic!("expected Ok on pause, got {other:?}"),
+        }
+
+        // 2. Resume.
+        match resume_local_infer(&cfg) {
+            LocalInferControlOutcome::Ok {
+                paused,
+                woken_jobs,
+                local_infer,
+                ..
+            } => {
+                assert_eq!(paused, Some(false));
+                assert_eq!(woken_jobs, Some(2));
+                assert!(!local_infer.expect("local_infer").paused);
+            }
+            other => panic!("expected Ok on resume, got {other:?}"),
+        }
+
+        // 3. Unload (200 OK).
+        match unload_local_infer(&cfg) {
+            LocalInferControlOutcome::Ok { unloaded, .. } => {
+                assert_eq!(unloaded, Some(true));
+            }
+            other => panic!("expected Ok on unload, got {other:?}"),
+        }
+
+        // 4. Unload when busy (409 Conflict).
+        mode.store(1, Ordering::SeqCst);
+        assert_eq!(unload_local_infer(&cfg), LocalInferControlOutcome::Busy);
+
+        // 5. Legacy server returning 404 -> Unsupported.
+        mode.store(2, Ordering::SeqCst);
+        assert_eq!(
+            pause_local_infer(&cfg, true),
+            LocalInferControlOutcome::Unsupported { status: 404 }
+        );
+
+        // 6. Auth failure (401).
+        let wrong_cfg = UploaderConfig::new(&base_url, "wrong-tok");
+        assert_eq!(
+            resume_local_infer(&wrong_cfg),
+            LocalInferControlOutcome::AuthFailed { status: 401 }
+        );
+
+        // 7. Redirect is never followed (protects Bearer token).
+        mode.store(3, Ordering::SeqCst);
+        assert!(matches!(
+            unload_local_infer(&cfg),
+            LocalInferControlOutcome::ServerError {
+                status: Some(302),
+                ..
+            }
+        ));
+
+        drop(srv);
+        let reqs = seen_requests.lock().unwrap();
+        assert_eq!(reqs[0].0, "POST /api/v1/ops/local-infer/pause");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reqs[0].1).unwrap(),
+            serde_json::json!({"abort_in_flight": true})
+        );
+        assert_eq!(reqs[1].0, "POST /api/v1/ops/local-infer/resume");
+        assert_eq!(reqs[1].1, "{}");
+        assert_eq!(reqs[2].0, "POST /api/v1/ops/local-infer/unload");
+        assert_eq!(reqs[2].1, "{}");
     }
 
     #[test]

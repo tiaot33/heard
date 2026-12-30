@@ -108,6 +108,14 @@ type Service struct {
 	now              func() time.Time
 }
 
+// Store returns the underlying SQLite Store backing this Service.
+func (s *Service) Store() *db.Store {
+	if s == nil {
+		return nil
+	}
+	return s.store
+}
+
 // UpdateEmbedder atomically replaces the semantic search embedding provider after a runtime config hot-swap.
 func (s *Service) UpdateEmbedder(embedder provider.EmbeddingProvider) {
 	if s == nil || s.searcher == nil {

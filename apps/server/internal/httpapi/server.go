@@ -92,6 +92,9 @@ type LocalInferNodeStatus struct {
 	QueuedJobs      int                      `json:"queued_jobs"`
 	MaxQueueSize    int                      `json:"max_queue_size"`
 	QueueDepth      int                      `json:"queue_depth"`
+	Paused          bool                     `json:"paused"`
+	PausedAt        string                   `json:"paused_at,omitempty"`
+	PauseReason     string                   `json:"pause_reason,omitempty"`
 	Runtime         *LocalInferRuntimeStatus `json:"runtime,omitempty"`
 	LastCheckedAt   string                   `json:"last_checked_at,omitempty"`
 	LastError       string                   `json:"last_error,omitempty"`
@@ -159,6 +162,12 @@ func WithPipelineSettings(mgr *PipelineSettingsManager) HandlerOption {
 	}
 }
 
+func WithLocalInferOps(mgr *LocalInferOpsManager) HandlerOption {
+	return func(h *Handler) {
+		h.localInferOps = mgr
+	}
+}
+
 func WithInboxDir(inboxDir string) HandlerOption {
 	return func(h *Handler) {
 		h.inboxDir = strings.TrimSpace(inboxDir)
@@ -178,6 +187,7 @@ type Handler struct {
 	appSvc                *service.Service
 	pullSync              *pullsync.Manager
 	pipelineSettings      *PipelineSettingsManager
+	localInferOps         *LocalInferOpsManager
 	capabilitiesFn        func() Capabilities
 	localInferProbeFn     func(context.Context)
 	jobsWakeFn            func()
@@ -210,9 +220,27 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 			opt(h)
 		}
 	}
+	if h.localInferOps == nil && h.appSvc != nil && h.appSvc.Store() != nil {
+		if autoOps, err := NewLocalInferOpsManager(LocalInferOpsManagerConfig{
+			Store:          h.appSvc.Store(),
+			WakeWorker:     h.jobsWakeFn,
+			ProbeImmediate: h.localInferProbeFn,
+		}); err == nil {
+			_, _ = autoOps.LoadInitial(context.Background())
+			h.localInferOps = autoOps
+		}
+	}
+	if h.pipelineSettings != nil && h.localInferOps != nil {
+		h.pipelineSettings.SetLocalInferOps(h.localInferOps)
+	}
 	h.mux.HandleFunc("GET /healthz", h.handleHealthz)
 	h.mux.HandleFunc("GET /api/v1/capabilities", h.requireAuth(h.handleCapabilities))
 	h.mux.HandleFunc("GET /api/v1/ops/status", h.requireAuth(h.handleOpsStatus))
+	if h.localInferOps != nil {
+		h.mux.HandleFunc("POST /api/v1/ops/local-infer/pause", h.requireAuth(h.handlePauseLocalInfer))
+		h.mux.HandleFunc("POST /api/v1/ops/local-infer/resume", h.requireAuth(h.handleResumeLocalInfer))
+		h.mux.HandleFunc("POST /api/v1/ops/local-infer/unload", h.requireAuth(h.handleUnloadLocalInfer))
+	}
 	h.mux.HandleFunc("POST /api/v1/ingest/upload", h.requireAuth(h.handleUpload))
 	h.mux.HandleFunc("GET /api/v1/jobs/{job_id}", h.requireAuth(h.handleGetJob))
 	h.mux.HandleFunc("GET /api/v1/inbox/failed", h.requireAuth(h.handleListInboxFailed))
@@ -365,6 +393,22 @@ func (h *Handler) currentCapabilities() Capabilities {
 	}
 	if caps.Timezone == "" {
 		caps.Timezone = time.Local.String()
+	}
+	if h.localInferOps != nil {
+		pst := h.localInferOps.PauseState()
+		if caps.LocalInfer != nil {
+			cloned := *caps.LocalInfer
+			ApplyLocalInferPauseState(&cloned, pst)
+			caps.LocalInfer = &cloned
+		} else if pst.Paused {
+			caps.LocalInfer = &LocalInferNodeStatus{
+				Active:      caps.LocalInferActive,
+				Online:      caps.LocalInferOnline,
+				Paused:      true,
+				PausedAt:    pst.PausedAt,
+				PauseReason: pst.Reason,
+			}
+		}
 	}
 	return caps
 }

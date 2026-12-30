@@ -29,6 +29,7 @@ const (
 	DefaultLocalInferLoopbackURL     = "http://127.0.0.1:8090"
 	DefaultLocalInferModel           = "heard-local-infer"
 	DefaultLocalInferMaxWindow       = 10 * time.Minute
+	DefaultLocalInferASRTimeout      = 10 * time.Minute
 	DefaultASRLanguage               = "zh"
 	DefaultSeedASRBaseURL            = "https://openspeech.bytedance.com/api/v3/auc/bigmodel"
 	DefaultSeedASRResourceID         = "volc.seedasr.auc"
@@ -344,6 +345,13 @@ func (c Config) EffectiveLocalInferMaxWindow() time.Duration {
 		return c.LocalInferMaxWindow
 	}
 	return DefaultLocalInferMaxWindow
+}
+
+func (c Config) EffectiveLocalInferASRTimeout() time.Duration {
+	if c.ASRTimeout > 0 {
+		return c.ASRTimeout
+	}
+	return DefaultLocalInferASRTimeout
 }
 
 func (c Config) hasCloudASRFields() bool {

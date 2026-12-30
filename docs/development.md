@@ -67,9 +67,8 @@ python3 apps/desktop/scripts/check-licenses.py
 # 4. apps/server/tools/onnx-helper（Python 声纹与 VAD Helper 单测）
 (cd apps/server/tools/onnx-helper && uv run pytest)
 
-# 5. apps/local-infer（单测、HTTP 集成测试、Go 兼容契约测试）
-cargo test --manifest-path apps/local-infer/Cargo.toml --locked
-cargo clippy --manifest-path apps/local-infer/Cargo.toml --locked --all-targets -- -D warnings
+# 5. apps/local-infer（Python MLX 单测、HTTP 集成测试、Go 兼容契约测试）
+(cd apps/local-infer && uv sync --extra dev --locked && uv run ruff check heard_local_infer tests && uv run pytest -v)
 ```
 
 ---
@@ -78,11 +77,10 @@ cargo clippy --manifest-path apps/local-infer/Cargo.toml --locked --all-targets 
 
 在本地同时联调 **`apps/local-infer` + `apps/server` + `apps/desktop`（或 `apps/recorder`）** 时，使用独立的 `/tmp/heard-e2e/` 数据目录与测试密钥，完全隔离日常数据：
 
-### 终端 1：启动本地推理节点（可选，回环零配置免密）
+### 终端 1：启动本地推理节点（可选，Apple Silicon Mac 回环零配置免密）
 
 ```bash
-LOCAL_INFER_LISTEN_ADDR="127.0.0.1:8090" \
-  cargo run --manifest-path apps/local-infer/Cargo.toml --release
+(cd apps/local-infer && LOCAL_INFER_LISTEN_ADDR="127.0.0.1:8090" uv run heard-local-infer)
 ```
 
 ### 终端 2：启动 Go 服务端（同机自动探测本机 `local-infer`，或显式设 `HEARD_LOCAL_INFER_URL`）

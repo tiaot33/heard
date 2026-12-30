@@ -112,4 +112,29 @@ func TestRuntimePipelineSettingsPersistenceAndSessionMetadata(t *testing.T) {
 	if sess.ASRProvider != "seed_asr" || sess.CorrectionMode != "audio_grounded" {
 		t.Fatalf("session processing metadata = (%q, %q), want (seed_asr, audio_grounded)", sess.ASRProvider, sess.CorrectionMode)
 	}
+
+	// LocalInfer pause state round-trip & clear.
+	pauseSt, pauseOK, err := store.GetRuntimeLocalInferPauseState(ctx)
+	if err != nil || pauseOK || pauseSt.Paused {
+		t.Fatalf("initial GetRuntimeLocalInferPauseState = (%+v, %v, %v), want empty", pauseSt, pauseOK, err)
+	}
+	pauseAtStr := now1.UTC().Format(time.RFC3339)
+	if err := store.SaveRuntimeLocalInferPauseState(ctx, RuntimeLocalInferPauseState{
+		Paused:   true,
+		PausedAt: pauseAtStr,
+		Reason:   "释放 Mac GPU",
+	}, now1); err != nil {
+		t.Fatalf("SaveRuntimeLocalInferPauseState(paused=true): %v", err)
+	}
+	pauseSt, pauseOK, err = store.GetRuntimeLocalInferPauseState(ctx)
+	if err != nil || !pauseOK || !pauseSt.Paused || pauseSt.PausedAt != pauseAtStr || pauseSt.Reason != "释放 Mac GPU" {
+		t.Fatalf("loaded GetRuntimeLocalInferPauseState = (%+v, %v, %v)", pauseSt, pauseOK, err)
+	}
+	if err := store.SaveRuntimeLocalInferPauseState(ctx, RuntimeLocalInferPauseState{Paused: false, PausedAt: "stale", Reason: "stale"}, now2); err != nil {
+		t.Fatalf("SaveRuntimeLocalInferPauseState(paused=false): %v", err)
+	}
+	pauseSt, pauseOK, err = store.GetRuntimeLocalInferPauseState(ctx)
+	if err != nil || !pauseOK || pauseSt.Paused || pauseSt.PausedAt != "" || pauseSt.Reason != "" {
+		t.Fatalf("cleared GetRuntimeLocalInferPauseState = (%+v, %v, %v)", pauseSt, pauseOK, err)
+	}
 }

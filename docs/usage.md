@@ -130,26 +130,26 @@ curl -fsS http://127.0.0.1:4327/healthz
 
 采用**方案 C**（或方案 A 中想用本机 Apple Silicon / GPU 跑免费离线转写）时，按**先推理端、后服务端**的两步顺序配置：
 
-### 5.1 在推理节点启动 `heard-local-infer`
+### 5.1 在 Apple Silicon Mac 推理节点启动 `heard-local-infer`
 
-- **同机零配置（场景 1）**：在 Mac / GPU 主机直接运行 `./apps/local-infer/target/release/heard-local-infer`（0 参数、0 配置文件），默认监听 `127.0.0.1:8090` 并免 `api_key`；本机 `heard serve` 会自动安全探测并连接，无需任何配置。
-- **跨机部署（场景 2：VPS + 家里 Mac）**：构建并在推理节点准备 `~/.config/heard-local-infer/config.yaml`（启动自动发现，无需传 `--config`）：
+- **同机零配置（场景 1）**：在 Apple Silicon Mac 上运行 `uv tool install --force ./apps/local-infer && heard-local-infer`（0 参数、0 配置文件），默认监听 `127.0.0.1:8090` 并免 `api_key`；本机 `heard serve` 会自动安全探测并连接，无需任何配置。
+- **跨机部署（场景 2：VPS / PVE + 家里 Mac）**：安装并在 Mac 推理节点准备 `~/.config/heard-local-infer/config.yaml`（启动自动发现，无需传 `--config`）：
 
 ```bash
-cargo build --manifest-path apps/local-infer/Cargo.toml --release
+uv tool install --force ./apps/local-infer
 mkdir -p ~/.config/heard-local-infer
 cp apps/local-infer/config.example.yaml ~/.config/heard-local-infer/config.yaml
 chmod 600 ~/.config/heard-local-infer/config.yaml
 ```
 
 编辑**推理节点上的** `~/.config/heard-local-infer/config.yaml`：
-- `server.listen_addr`：同机默认 `"127.0.0.1:8090"`；跨机填**推理节点本机**的 Tailscale / WireGuard 虚拟网卡地址（如 `"100.x.y.z:8090"`，**切勿填公网 IP**）。
+- `server.listen_addr`：同机默认 `"127.0.0.1:8090"`；跨机填**推理节点本机**的 Tailscale / 局域网地址（如 `"100.x.y.z:8090"` 或 `"0.0.0.0:8090"`，**切勿暴露到公网**）。
 - `auth.api_key`：非回环地址部署时必填一把独立随机密钥。
 
 启动并验证：
 
 ```bash
-./apps/local-infer/target/release/heard-local-infer
+HF_ENDPOINT=https://hf-mirror.com heard-local-infer
 curl -fsS http://127.0.0.1:8090/healthz
 ```
 
@@ -163,7 +163,7 @@ local_infer:
   api_key: "replace-with-local-infer-secret"
 ```
 
-> `heard-local-infer` 空闲满 180 秒会自动退出推理子进程归还 GPU/内存（待机约 7.7 MB RSS）；若 Mac 合盖休眠，录音收件箱、Web 管理台与历史检索均不受影响，唤醒后可在 Web 管理台「任务与同步」一键重试积压任务。更多常驻与 Docker CUDA 配置见 [`apps/local-infer/docs/usage.md`](../apps/local-infer/docs/usage.md)。
+> `heard-local-infer` 空闲满 180 秒会自动终止隔离 MLX Worker 子进程归还 100% GPU/内存（主 HTTP 进程常驻约 30 MB）；若 Mac 合盖休眠，录音收件箱、Web 管理台与历史检索均不受影响，唤醒后可在 Web 管理台「任务与同步」一键重试积压任务。更多 LaunchAgent 常驻配置见 [`apps/local-infer/docs/usage.md`](../apps/local-infer/docs/usage.md)。
 
 ---
 

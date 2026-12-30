@@ -125,7 +125,7 @@
 
   const ASR_PROVIDER_LABELS = {
     seed_asr: "Seed-ASR 2.0",
-    local_infer: "本地 CrispASR",
+    local_infer: "本地推理 (local-infer)",
     openai_compat: "云端 ASR",
     deepgram: "Deepgram",
   };
@@ -270,6 +270,10 @@
     inlinePreviewReqSeq: 0,
     voiceprintStatusReqSeq: 0,
     opsStatusReqSeq: 0,
+    localInferAbortInFlight: true,
+    localInferActionBusy: false,
+    localInferActionFeedback: "",
+    localInferActionTone: "",
     usageReqSeq: 0,
     pipelineSettingsReqSeq: 0,
     hotwordsReqSeq: 0,
@@ -593,7 +597,7 @@
       el(
         "span",
         "",
-        "未配置转写方案（ASR）：当前录音和收件箱音频仍会正常归档排队，选择并配置云端 Seed-ASR 2.0 或本地 CrispASR 后将自动开始转写。"
+        "未配置转写方案（ASR）：当前录音和收件箱音频仍会正常归档排队，选择并配置云端 Seed-ASR 2.0 或本地推理 (local-infer) 后将自动开始转写。"
       )
     );
     const actions = el("div", "toolbar");
@@ -4594,8 +4598,11 @@
       return;
     }
     box.appendChild(el("span", node.online ? "badge badge-ok" : "badge badge-err", node.online ? "节点在线" : "节点离线"));
+    if (node.paused) {
+      box.appendChild(el("span", "badge badge-warn", "已暂停"));
+    }
     if (node.online) {
-      const backendLabel = (node.asr_backend || "").trim() || "CrispASR";
+      const backendLabel = (node.asr_backend || "").trim() || "local-infer";
       const deviceText = node.device ? `设备：${node.device} · ` : "";
       box.appendChild(el("span", "", `${deviceText}后端：${backendLabel}`));
       const alignerLabel = (node.aligner_backend || "").trim();
@@ -5034,13 +5041,14 @@
     }
   }
 
-  async function loadOpsStatus({ silent = false } = {}) {
+  async function loadOpsStatus({ silent = false, probe = false } = {}) {
     if (!state.token) return;
     const seq = ++state.opsStatusReqSeq;
     const container = $("compute-node-ops-card");
     if (!container) return;
     try {
-      const data = await apiFetch("/api/v1/ops/status");
+      const endpoint = probe ? "/api/v1/ops/status?probe=1" : "/api/v1/ops/status";
+      const data = await apiFetch(endpoint);
       if (seq !== state.opsStatusReqSeq || !state.token) return;
       state.opsStatus = data;
       if (data && data.budget) {
@@ -5048,6 +5056,7 @@
         renderBudgetBanner(data.budget, state.usageReport && state.usageReport.usd_to_cny);
       }
       renderComputeNodeStatus();
+      renderOpsPausedBanner();
     } catch (err) {
       if (seq !== state.opsStatusReqSeq || !state.token) return;
       if (!silent) {
@@ -5055,6 +5064,176 @@
         container.appendChild(el("div", "draft-error", `加载算力节点状态失败：${err.message}`));
       }
     }
+  }
+
+  function formatLocalInferStageInfo(stageKind, rawVal, online) {
+    const raw = String(rawVal || "").trim();
+    if (!raw) {
+      if (stageKind === "aligner") {
+        return { title: online ? "未启用" : "待探活获取", raw: "", muted: true };
+      }
+      if (stageKind === "asr") {
+        return { title: online ? "local-infer" : "待探活获取", raw: "", muted: !online };
+      }
+      return { title: online ? "未报告" : "待探活获取", raw: "", muted: true };
+    }
+    const lower = raw.toLowerCase();
+    const parts = raw.split("/").filter(Boolean);
+    const tail = parts[parts.length - 1] || raw;
+    if (stageKind === "diarizer") {
+      if (lower === "mlx/native") {
+        return { title: "原生分离 · MLX", raw, muted: false };
+      }
+      if (lower.endsWith("/native") && parts.length >= 2) {
+        return { title: `原生分离 · ${parts[0]}`, raw, muted: false };
+      }
+    }
+    if (lower.startsWith("mlx/")) {
+      return { title: `${tail} · MLX`, raw, muted: false };
+    }
+    if (parts.length >= 2) {
+      return { title: `${tail} · ${parts[0]}`, raw, muted: false };
+    }
+    return { title: raw, raw: "", muted: false };
+  }
+
+  function setLocalInferActionFeedback(msg, tone = "muted") {
+    state.localInferActionFeedback = String(msg || "");
+    state.localInferActionTone = tone;
+  }
+
+  async function handlePauseLocalInfer() {
+    if (!state.token || state.localInferActionBusy) return;
+    state.localInferActionBusy = true;
+    setLocalInferActionFeedback("正在暂停推理...", "muted");
+    renderComputeNodeStatus();
+    try {
+      const abortInFlight = Boolean(state.localInferAbortInFlight);
+      const res = await apiFetch("/api/v1/ops/local-infer/pause", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ abort_in_flight: abortInFlight }),
+      });
+      if (state.opsStatus && res && res.local_infer) {
+        state.opsStatus = { ...state.opsStatus, local_infer: res.local_infer };
+      }
+      const aborted = Number(res && res.aborted_jobs) || 0;
+      setLocalInferActionFeedback(
+        aborted > 0 ? `已暂停推理（已中止 ${aborted} 条在途任务并退回队列）` : "已暂停本地推理",
+        "ok"
+      );
+      renderComputeNodeStatus();
+      renderOpsPausedBanner();
+      await Promise.all([
+        loadOpsStatus({ silent: true }),
+        loadJobs({ silent: true }),
+        loadCapabilities(),
+      ]);
+    } catch (err) {
+      setLocalInferActionFeedback(`暂停失败：${err.message}`, "err");
+      showAlert(`暂停本地推理失败：${err.message}`);
+    } finally {
+      state.localInferActionBusy = false;
+      renderComputeNodeStatus();
+      renderOpsPausedBanner();
+    }
+  }
+
+  async function handleResumeLocalInfer() {
+    if (!state.token || state.localInferActionBusy) return;
+    state.localInferActionBusy = true;
+    setLocalInferActionFeedback("正在恢复推理...", "muted");
+    renderComputeNodeStatus();
+    renderOpsPausedBanner();
+    try {
+      const res = await apiFetch("/api/v1/ops/local-infer/resume", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (state.opsStatus && res && res.local_infer) {
+        state.opsStatus = { ...state.opsStatus, local_infer: res.local_infer };
+      }
+      const woken = Number(res && res.woken_jobs) || 0;
+      setLocalInferActionFeedback(
+        woken > 0 ? `已恢复推理（已唤醒 ${woken} 条排队任务）` : "已恢复本地推理",
+        "ok"
+      );
+      renderComputeNodeStatus();
+      renderOpsPausedBanner();
+      await Promise.all([
+        loadOpsStatus({ silent: true }),
+        loadJobs({ silent: true }),
+        loadCapabilities(),
+      ]);
+    } catch (err) {
+      setLocalInferActionFeedback(`恢复失败：${err.message}`, "err");
+      showAlert(`恢复本地推理失败：${err.message}`);
+    } finally {
+      state.localInferActionBusy = false;
+      renderComputeNodeStatus();
+      renderOpsPausedBanner();
+    }
+  }
+
+  async function handleUnloadLocalInfer() {
+    if (!state.token || state.localInferActionBusy) return;
+    state.localInferActionBusy = true;
+    setLocalInferActionFeedback("正在释放模型内存...", "muted");
+    renderComputeNodeStatus();
+    try {
+      const res = await apiFetch("/api/v1/ops/local-infer/unload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (res && res.unloaded) {
+        setLocalInferActionFeedback("已释放（MLX 模型进程已卸载，GPU/内存已归还）", "ok");
+      } else {
+        setLocalInferActionFeedback("模型本就未加载", "muted");
+      }
+      await loadOpsStatus({ silent: true, probe: true });
+    } catch (err) {
+      if (err && err.status === 409) {
+        setLocalInferActionFeedback("任务在途，无法卸载", "warn");
+        await loadOpsStatus({ silent: true, probe: true });
+      } else {
+        setLocalInferActionFeedback(`释放失败：${err.message}`, "err");
+        showAlert(`释放本地模型内存失败：${err.message}`);
+      }
+    } finally {
+      state.localInferActionBusy = false;
+      renderComputeNodeStatus();
+    }
+  }
+
+  function renderOpsPausedBanner() {
+    const banner = $("ops-local-infer-paused-banner");
+    if (!banner) return;
+    const li = state.opsStatus && state.opsStatus.local_infer;
+    if (!li || !li.paused) {
+      banner.classList.add("hidden");
+      banner.replaceChildren();
+      banner.textContent = "";
+      return;
+    }
+    banner.replaceChildren();
+    banner.className = "alert alert-paused banner-with-actions";
+    const left = el("div", "");
+    left.appendChild(el("span", "", "本地推理已暂停：录音采集、归档与切片正常，恢复后自动继续转写"));
+    if (li.pause_reason) {
+      left.appendChild(el("span", "muted", `（原因：${li.pause_reason}）`));
+    }
+    banner.appendChild(left);
+
+    const actions = el("div", "toolbar");
+    const resumeBtn = el("button", "btn btn-primary btn-sm", "恢复推理");
+    resumeBtn.type = "button";
+    resumeBtn.dataset.localInferAction = "banner-resume";
+    resumeBtn.disabled = Boolean(state.localInferActionBusy);
+    resumeBtn.addEventListener("click", handleResumeLocalInfer);
+    actions.appendChild(resumeBtn);
+    banner.appendChild(actions);
   }
 
   function renderComputeNodeStatus() {
@@ -5070,10 +5249,10 @@
     const li = st.local_infer || null;
     const head = el("div", "pullsync-card-head");
     const badges = el("div", "toolbar");
-    if (!li || (!li.configured && !li.active)) {
+    if (!li || (!li.configured && !li.active && !li.paused)) {
       badges.appendChild(el("span", "badge badge-muted", "未接入 local-infer"));
       if (st.asr_backend) {
-        badges.appendChild(el("span", "badge badge-muted", `ASR 后端: ${st.asr_backend}`));
+        badges.appendChild(el("span", "badge badge-muted", `ASR 后端: ${ASR_PROVIDER_LABELS[st.asr_backend] || st.asr_backend}`));
       }
       head.appendChild(badges);
       container.appendChild(head);
@@ -5081,26 +5260,105 @@
       return;
     }
 
-    badges.appendChild(el("span", li.online ? "badge badge-ok" : "badge badge-err", li.online ? "在线" : "离线（等待自动唤醒）"));
+    const activeJobs = Number(li.active_jobs) || 0;
+    const queuedJobs = Number(li.queued_jobs ?? li.queue_depth) || 0;
+    if (li.paused) {
+      badges.appendChild(el("span", "badge badge-warn", "已暂停"));
+      badges.appendChild(
+        el(
+          "span",
+          li.online ? "badge badge-ok" : "badge badge-err",
+          li.online ? "节点在线" : "离线（等待自动唤醒）"
+        )
+      );
+    } else if (!li.online) {
+      badges.appendChild(el("span", "badge badge-err", "离线（等待自动唤醒）"));
+    } else if (activeJobs > 0) {
+      badges.appendChild(el("span", "badge badge-semantic-rec", "推理中"));
+    } else {
+      badges.appendChild(el("span", "badge badge-ok", "在线"));
+    }
+
     badges.appendChild(el("span", "badge badge-muted", li.configured ? "显式配置" : "本机自动发现"));
-    badges.appendChild(el("span", li.models_loaded ? "badge badge-ok" : "badge badge-muted", li.models_loaded ? "模型已常驻" : "模型待按需加载"));
-    if (li.online) {
-      if (li.aligner_backend) {
-        badges.appendChild(el("span", "badge badge-ok", `词级对齐: ${li.aligner_backend}`));
-      } else {
-        badges.appendChild(el("span", "badge badge-muted", "词级对齐: 未启用"));
-      }
+    badges.appendChild(
+      el(
+        "span",
+        li.models_loaded ? "badge badge-ok" : "badge badge-muted",
+        li.models_loaded ? "模型已常驻" : "模型待按需加载"
+      )
+    );
+    if (li.device) {
+      badges.appendChild(el("span", "badge badge-vp", `设备: ${li.device}`));
     }
     head.appendChild(badges);
     container.appendChild(head);
 
+    if (li.paused && (li.paused_at || li.pause_reason)) {
+      const parts = [];
+      if (li.paused_at) parts.push(`暂停时间：${formatDateTime(li.paused_at)}`);
+      if (li.pause_reason) parts.push(`原因：${li.pause_reason}`);
+      container.appendChild(el("div", "compute-pause-meta", parts.join(" · ")));
+    }
+
+    // 3-stage MLX pipeline strip
+    const strip = el("div", "compute-stage-strip");
+    for (const [stepLabel, stageKind, rawVal] of [
+      ["1 · ASR", "asr", li.asr_backend],
+      ["2 · 场内分离", "diarizer", li.diarizer_backend],
+      ["3 · 词级对齐", "aligner", li.aligner_backend],
+    ]) {
+      const info = formatLocalInferStageInfo(stageKind, rawVal, Boolean(li.online));
+      const card = el("div", info.muted ? "compute-stage-card compute-stage-card-muted" : "compute-stage-card");
+      card.appendChild(el("div", "compute-stage-step", stepLabel));
+      card.appendChild(
+        el(
+          "div",
+          info.muted ? "compute-stage-title compute-stage-title-muted" : "compute-stage-title",
+          info.title
+        )
+      );
+      if (info.raw) {
+        card.appendChild(el("div", "compute-stage-raw", info.raw));
+      }
+      strip.appendChild(card);
+    }
+    container.appendChild(strip);
+    container.appendChild(
+      el("div", "compute-boundary-note", "Silero VAD 与 WeSpeaker 跨场声纹统一在服务端本机执行。")
+    );
+
+    // Full Runtime Governance Grid
+    const rt = li.runtime || null;
+    const backendToDevice =
+      rt && rt.backend && li.device
+        ? `${rt.backend} → ${li.device}`
+        : (rt && rt.backend) || li.device || "—";
+    const loadStrategy = rt
+      ? `${rt.preload ? "启动预加载 (preload)" : "按需懒加载"} · ${li.models_loaded ? "当前已常驻" : "当前未加载"}`
+      : (li.models_loaded ? "当前已常驻" : "按需加载");
+    const idleUnloadText = rt
+      ? (Number(rt.idle_unload_sec) > 0 ? `${rt.idle_unload_sec} 秒` : "不自动卸载")
+      : "—";
+    const queueLimitText = li.max_queue_size !== undefined && li.max_queue_size !== null
+      ? `上限 ${li.max_queue_size}`
+      : "上限 —";
+    const queueSummary = `${activeJobs} 运行 / ${queuedJobs} 排队（${queueLimitText}）`;
+    const maxUploadText = rt && Number(rt.max_upload_bytes) > 0 ? formatBytes(Number(rt.max_upload_bytes)) : "—";
+    const uploadTimeoutText = rt && Number(rt.upload_timeout_sec) > 0 ? `${rt.upload_timeout_sec} 秒` : "—";
+    const autoDownloadText = rt ? (rt.auto_download ? "已开启" : "已关闭") : "—";
+    const lastCheckedText = li.last_checked_at ? formatDateTime(li.last_checked_at) : "—";
+
     const grid = el("div", "vp-ops-grid");
-    const queueSummary = `${li.active_jobs || 0} 运行 / ${li.queued_jobs ?? li.queue_depth ?? 0} 排队${li.max_queue_size ? ` (上限 ${li.max_queue_size})` : ""}`;
     for (const [label, val] of [
       ["节点地址", li.url || "—"],
-      ["推理设备", li.device || "—"],
-      ["当前负载", queueSummary],
-      ["最近探活时间", li.last_checked_at ? formatDateTime(li.last_checked_at) : "—"],
+      ["推理后端 → 设备", backendToDevice],
+      ["加载策略", loadStrategy],
+      ["空闲自动卸载", idleUnloadText],
+      ["当前负载与队列上限", queueSummary],
+      ["单文件上传上限", maxUploadText],
+      ["上传/解码超时", uploadTimeoutText],
+      ["自动下载", autoDownloadText],
+      ["最近探活时间", lastCheckedText],
     ]) {
       const m = el("div", "vp-ops-metric");
       m.appendChild(el("div", "vp-ops-metric-label", label));
@@ -5112,6 +5370,70 @@
     if (!li.online && li.last_error) {
       container.appendChild(el("div", "draft-error compute-node-err", `最近探活错误：${li.last_error}`));
     }
+
+    // Management Action Controls
+    const actionBar = el("div", "compute-node-actions");
+    const leftActions = el("div", "compute-node-actions-left");
+    if (li.paused) {
+      const resumeBtn = el("button", "btn btn-primary btn-sm", "恢复推理");
+      resumeBtn.type = "button";
+      resumeBtn.dataset.localInferAction = "resume";
+      resumeBtn.disabled = Boolean(state.localInferActionBusy);
+      resumeBtn.addEventListener("click", handleResumeLocalInfer);
+      leftActions.appendChild(resumeBtn);
+    } else {
+      const pauseBtn = el("button", "btn btn-ghost btn-sm", "暂停推理");
+      pauseBtn.type = "button";
+      pauseBtn.dataset.localInferAction = "pause";
+      pauseBtn.disabled = Boolean(state.localInferActionBusy);
+      pauseBtn.addEventListener("click", handlePauseLocalInfer);
+      leftActions.appendChild(pauseBtn);
+
+      const abortLabel = el("label", "fold-toggle-label");
+      const abortCheckbox = el("input");
+      abortCheckbox.type = "checkbox";
+      abortCheckbox.checked = Boolean(state.localInferAbortInFlight);
+      abortCheckbox.disabled = Boolean(state.localInferActionBusy);
+      abortCheckbox.dataset.localInferAbortToggle = "1";
+      abortCheckbox.addEventListener("change", () => {
+        state.localInferAbortInFlight = Boolean(abortCheckbox.checked);
+      });
+      abortLabel.appendChild(abortCheckbox);
+      abortLabel.appendChild(el("span", "", "同时中止在途任务以立即释放 GPU/内存"));
+      leftActions.appendChild(abortLabel);
+    }
+    actionBar.appendChild(leftActions);
+
+    const rightActions = el("div", "compute-node-actions-right");
+    if (state.localInferActionFeedback) {
+      const toneCls =
+        state.localInferActionTone === "ok"
+          ? "compute-action-feedback compute-action-feedback-ok"
+          : state.localInferActionTone === "warn"
+            ? "compute-action-feedback compute-action-feedback-warn"
+            : state.localInferActionTone === "err"
+              ? "compute-action-feedback compute-action-feedback-err"
+              : "compute-action-feedback muted";
+      rightActions.appendChild(el("span", toneCls, state.localInferActionFeedback));
+    }
+
+    const canUnload = Boolean(li.online && li.models_loaded && activeJobs === 0);
+    const unloadBtn = el("button", "btn btn-ghost btn-sm", "立即释放模型内存");
+    unloadBtn.type = "button";
+    unloadBtn.dataset.localInferAction = "unload";
+    unloadBtn.disabled = !canUnload || Boolean(state.localInferActionBusy);
+    if (!li.online) {
+      unloadBtn.title = "节点离线";
+    } else if (activeJobs > 0) {
+      unloadBtn.title = "有任务在途，无法卸载";
+    } else if (!li.models_loaded) {
+      unloadBtn.title = "当前模型未常驻内存";
+    }
+    unloadBtn.addEventListener("click", handleUnloadLocalInfer);
+    rightActions.appendChild(unloadBtn);
+
+    actionBar.appendChild(rightActions);
+    container.appendChild(actionBar);
   }
 
   async function loadJobs({ silent = false } = {}) {
@@ -6887,7 +7209,7 @@
       });
     });
     const computeNodeRefreshBtn = $("compute-node-refresh-btn");
-    if (computeNodeRefreshBtn) computeNodeRefreshBtn.addEventListener("click", () => loadOpsStatus());
+    if (computeNodeRefreshBtn) computeNodeRefreshBtn.addEventListener("click", () => loadOpsStatus({ probe: true }));
     bindUsageEvents();
     const jobsRetryFailedBtn = $("jobs-retry-failed-btn");
     if (jobsRetryFailedBtn) jobsRetryFailedBtn.addEventListener("click", retryAllFailedJobs);

@@ -1,14 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  macOS LaunchAgent template for heard-local-infer (Apple Silicon Metal).
+  macOS LaunchAgent template for heard-local-infer (Apple Silicon MLX).
 
   Install:
-    1. Copy binary to /usr/local/bin/heard-local-infer (and optional libtranscribe bundle to /usr/local/lib/heard-local-infer/).
+    1. Sync the isolated uv environment inside apps/local-infer:
+         (cd /path/to/heard/apps/local-infer && uv sync)
+       Or install as a uv tool:
+         uv tool install --force /path/to/heard/apps/local-infer
     2. For same-machine loopback (127.0.0.1:8090), no config file is required.
        For cross-host (Tailscale / LAN), create ~/.config/heard-local-infer/config.yaml (chmod 600)
-       with server.listen_addr (e.g. "100.x.y.z:8090") and a strong auth.api_key — heard-local-infer
-       auto-discovers ~/.config/heard-local-infer/config.yaml automatically.
+       with server.listen_addr (e.g. "0.0.0.0:8090") and a strong auth.api_key.
     3. Replace /Users/YOUR_USERNAME below, copy this plist to ~/Library/LaunchAgents/app.heard.local-infer.plist, then run:
          launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/app.heard.local-infer.plist
          launchctl kickstart -k gui/$(id -u)/app.heard.local-infer
@@ -20,13 +22,13 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/heard-local-infer</string>
+        <string>/Users/YOUR_USERNAME/.local/bin/heard-local-infer</string>
     </array>
 
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <string>/Users/YOUR_USERNAME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
         <key>HOME</key>
         <string>/Users/YOUR_USERNAME</string>
         <!-- Optional HuggingFace mirror for first-time auto-download:
@@ -35,7 +37,7 @@
         -->
     </dict>
 
-    <!-- Avoid macOS Background QoS GPU/ANE throttling during 45-minute meeting bursts -->
+    <!-- Avoid macOS Background QoS GPU throttling during long meeting bursts -->
     <key>ProcessType</key>
     <string>Standard</string>
 
