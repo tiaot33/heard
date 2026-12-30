@@ -2861,7 +2861,7 @@ impl LocalInferPanelState {
             if let Some(next_node) = local_infer {
                 match &mut self.snapshot {
                     Some(ServerOpsOutcome::Available { status }) => {
-                        status.local_infer = Some(next_node.clone());
+                        status.local_infer = Some(next_node.as_ref().clone());
                     }
                     _ => {
                         self.snapshot = Some(ServerOpsOutcome::Available {
@@ -2869,7 +2869,7 @@ impl LocalInferPanelState {
                                 asr_configured: true,
                                 asr_backend: "local_infer".to_owned(),
                                 voiceprint_enabled: false,
-                                local_infer: Some(next_node.clone()),
+                                local_infer: Some(next_node.as_ref().clone()),
                             }),
                         });
                     }
@@ -3005,6 +3005,7 @@ impl LocalInferPanelState {
             && effective_server_url_for_ui(&form.draft, status).is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn inactive_card(
         mode: LocalInferVisualMode,
         pill_tone: LocalInferPillTone,
@@ -8693,7 +8694,7 @@ mod tests {
                     aborted_jobs: Some(1),
                     woken_jobs: None,
                     unloaded: None,
-                    local_infer: Some(paused_node),
+                    local_infer: Some(Box::new(paused_node)),
                 },
             ),
             Some(LocalInferControlAction::Pause)

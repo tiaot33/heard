@@ -1283,7 +1283,7 @@ pub enum LocalInferControlOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unloaded: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        local_infer: Option<LocalInferNodeStatus>,
+        local_infer: Option<Box<LocalInferNodeStatus>>,
     },
     Busy,
     Unsupported {
@@ -2149,7 +2149,7 @@ fn parse_local_infer_control_body(body: &[u8]) -> Option<LocalInferControlOutcom
         aborted_jobs: parsed.aborted_jobs,
         woken_jobs: parsed.woken_jobs,
         unloaded: parsed.unloaded,
-        local_infer: parsed.local_infer,
+        local_infer: parsed.local_infer.map(Box::new),
     })
 }
 
