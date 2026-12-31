@@ -89,17 +89,17 @@ flowchart LR
 flowchart TD
     S0["1. 音频入库\n电脑双轨 HTTPS 上传 / inbox 监控 / 硬件拉取 / Web 上传\n按 SHA-256 幂等单份归档至 archive/"] --> S1{"是否为单轨连续长录音?\n(默认 >= 20 分钟)"}
 
-    S1 -->|"是"| Slice["2. 异步长录音切分 (slice)\nSilero VAD CLI (单线程) 或自动回退 ffmpeg\n写入 raw_recordings 并生成逻辑会话 sessions\n仅记录偏移映射 speech_map_json（磁盘零副本复制）"]
+    S1 -->|"是"| Slice["2. 异步长录音切分 (slice)\nSilero VAD CLI (单线程) 或自动回退 ffmpeg\n写入 raw_recordings 并生成逻辑会话 sessions\n仅记录偏移映射 active_spans_json（磁盘零副本复制）"]
     S1 -->|"否"| ASR
 
-    Slice --> ASR["3. 异步转写 (transcribe)\n• 双轨：ffmpeg 拆左 [我] (verbose_json) + 右远端 (diarized_json)\n• 单轨：按需裁剪内部静音后发 diarized_json 吐 spk_0 / spk_1\n• 后端：云端 OpenAI 兼容 / Deepgram 或可选 apps/local-infer\n• 自动透传个人热词表"]
+    Slice --> ASR["3. 异步转写与跨窗缝合 (transcribe)\n• 双轨：ffmpeg 拆左 [我] (verbose_json) + 右远端 (diarized_json)\n• 单轨：按需裁剪后发 diarized_json 吐 spk_0 / spk_1\n• 超窗切分后自动执行 L2 跨窗声纹缝合（失败静默降级）\n• 后端：云端 Seed-ASR / OpenAI 兼容 / Deepgram 或可选 apps/local-infer"]
 
-    ASR --> Post["4. 校对、向量化与摘要\n• 可选 LLM 稀疏词级校对仅写 corrected_text（原文 text 永不修改）\n• 切 300~500 字语义块并调 Embedding 存入 SQLite 向量 BLOB\n• 归类 kind (meeting/conversation/voice_note/media_or_noise)\n• 短片段走轻量路径，常规会话生成摘要、关键结论与待审草稿"]
+    ASR --> Post["4. 校对、预匹配、向量化与摘要\n• 可选 LLM 稀疏词级校对仅写 corrected_text（原文 text 永不修改）\n• 摘要前 5s 同步只读声纹预匹配，将高置信真名注入纪要上下文\n• 切 300~500 字语义块并调 Embedding 存入 SQLite 向量 BLOB\n• 归类 kind (meeting/conversation/voice_note/media_or_noise) 并生成摘要与草稿"]
 
     Post --> Dedup["5. 写事务内跨设备文本去重\n±5m 窗口内混合词元锚点投票估计时钟偏移 Δt\n时间单调覆盖 + 窗外对话保护 + 左右轨竞争归属\n被电脑双轨完整覆盖的外部会话无损标记 duplicate_of_session_id 折叠"]
 
     Dedup --> VP{"已开启跨场声纹\n且非 media_or_noise?"}
-    VP -->|"是"| VPJob["6. 异步自闭环声纹任务 (voiceprint，不阻塞检索)\n裁剪代表语音 -> 同机 ONNX Helper 提向量 -> 多原型余弦匹配\n双轨左轨与跨设备强对齐自动冷启动 [我]\n三区间决策 + LLM 交叉印证 -> 预绑定或待审草稿 + 历史追认"]
+    VP -->|"是"| VPJob["6. 异步自闭环声纹与聚簇 (voiceprint，不阻塞检索)\nL1 洁净切片 + 子窗离群过滤 -> 同机 ONNX Helper 提向量\n双轨左轨与跨设备强对齐自动冷启动 [我]\nL3 同设备加权 Top-3 匹配 + 均衡淘汰 + 历史追认；L4 未命名读时聚类 + 跨场名字推荐"]
     VP -->|"否"| Serve["7. 对外服务\nStreamable HTTP MCP (POST /mcp) + 离线 Web 管理台 (GET /)"]
     VPJob --> Serve
 ```

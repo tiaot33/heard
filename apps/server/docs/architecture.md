@@ -31,7 +31,7 @@ flowchart LR
 
     subgraph Compute["按需调用的外部/伴生算力"]
         CloudAPI["云端 API\nASR / Embedding / LLM"]
-        LocalInfer["apps/local-infer (可选, Rust)\n本地 ASR + 场内说话人分离"]
+        LocalInfer["apps/local-infer (可选, Python MLX)\n本地 ASR + 场内说话人分离"]
         Helper["同机伴生工具\nffmpeg / Silero VAD / heard-onnx-helper"]
     end
 
@@ -87,7 +87,7 @@ flowchart TB
         Search["internal/search\nFTS5 + 内存向量缓存与 RRF"]
         Stats["internal/stats\n发言时长与本人归口聚合"]
         Dedup["internal/dedup\n文本锚点 + Δt 去重算法"]
-        VP["internal/voiceprint\n切片 / Extractor / 多原型匹配 / 追认"]
+        VP["internal/voiceprint\n切片 / Extractor / 多原型匹配 / 读时聚类 / 追认"]
         Prov["internal/provider\nASR / 官方 OpenAI v3 & Gemini SDK 客户端与统一工厂"]
         DB["internal/db\nSQLite 双池 / Schema / 事务 DAO"]
         Cfg["internal/config\n四层配置与严格校验"]
@@ -125,14 +125,14 @@ flowchart TD
 
     Route -->|"否 (含电脑双轨与常规单轨)"| TransJob
 
-    TransJob --> ASR["3. 异步 transcribe 任务\n双轨: ffmpeg 拆单声道 Ogg Opus (纯静音左轨跳过 ASR)\n单轨/切片: <20m 单轨 Opus 0-ffmpeg 原件直发；长录音按 [source_offset_ms, source_end_ms] 截取单声道 Opus\n透传热词表 (OpenAI prompt / Deepgram keyterm)"]
+    TransJob --> ASR["3. 异步 transcribe 任务\n双轨: ffmpeg 拆单声道 Ogg Opus (纯静音左轨跳过 ASR)\n单轨/切片: <20m 单轨 Opus 0-ffmpeg 原件直发；长录音按 [source_offset_ms, source_end_ms] 截取单声道 Opus\n超窗转写产出 w0_*/w1_* 后触发 L2 跨窗声纹缝合；透传热词表"]
     ASR --> Corr["可选校对 / 音频精校\n纯文本: 稀疏校对写 corrected_text\n音频精校: 双 SDK 锚点驱动 ops (rewrite/split/drop)\n冻结不可变 raw_transcript_segments 底稿"]
-    Corr --> Post["4. 终结阶段 (全部主切片完成后)\n语义切块 (300~500 字) -> Embedding 向量化\n统计聚合 -> 短片段轻量摘要 或 LLM 摘要与草稿"]
+    Corr --> Post["4. 终结阶段 (全部主切片完成后)\n摘要前 5s 只读声纹预匹配 -> 语义切块 (300~500 字) + Embedding\n统计聚合 -> 短片段轻量摘要 或 LLM 摘要与草稿"]
     Post --> DedupTx["5. 写事务内跨设备去重\n±5m 宽窗口混合词元锚点投票估计 Δt\n时间单调覆盖 + 窗外对话保护 + 左右轨竞争归属\n完全覆盖则标记 duplicate_of_session_id 无损折叠"]
 
     DedupTx --> VPCheck{"声纹已启用\n(auto/cli/http) 且非 media_or_noise?"}
     VPCheck -->|"否"| Done["完成: 可供 MCP / Web 检索与审阅"]
-    VPCheck -->|"是"| VPJob["6. 异步 voiceprint 任务 (不阻塞转写)\n提取纯净单人切片 -> ONNX Helper 提向量\n双轨左轨 & 跨设备强对齐自动冷启动 [我]\n多原型余弦匹配 + LLM 交叉印证 -> 预绑定或待审草稿\n新确认样本入库后触发历史追认"]
+    VPCheck -->|"是"| VPJob["6. 异步 voiceprint 任务 (不阻塞转写)\nL1 洁净切片 + 子窗离群过滤 -> ONNX Helper 提向量\n双轨左轨 & 跨设备强对齐自动冷启动 [我]\nL3 同设备加权 Top-3 匹配 + 均衡淘汰 + 历史追认；L4 读时聚类与名字聚合推荐"]
     VPJob --> Done
 ```
 
@@ -143,9 +143,11 @@ flowchart TD
 1. **全链路统一 Opus 与长录音零磁盘复制**：外部通道（HTTP / `inbox/` / Web / `pullsync`）导入的 `.wav` 会在入库归档前自动转码为紧凑 Ogg Opus（`.ogg`，24 kbps 单声道 / 48 kbps 双声道）落盘，数据库以原件 `sha256` 幂等去重、以 `archive_sha256` 校验归档文件完整性，实现全库零 WAV 归档与零 WAV 网络转写传输。8~24 小时全天单轨录音只保留一份 `archive/` 原件，`slice` 任务仅为每个切出的 `sessions` 记录 `source_offset_ms` 与 `source_end_ms`；送 ASR 前按单一连续区间 `[source_offset_ms, source_end_ms]` 精确截出单声道 Ogg Opus（`< 20m` 单轨 Opus 直接原件送检，0 次 `ffmpeg`），双轨拆轨则检测左轨 `[我]` 音量，纯静音左轨直接跳过 ASR。
 2. **多切片会话聚合**：同一场电脑内录产生的多个切片通过 `session_client_id` 聚合到同一条 `sessions` 记录；单个切片转写完成后仅标记 `asr_done=1`，待该会话全部主切片均完成（`AllPrimaryDone`）后统一执行切块、向量化、统计、摘要与去重。
 3. **转写后去重与双向收敛**：`db.ReconcileSessionDuplicatesTx` 在会话完成、删除或变更 `kind` 的同一个 SQLite 写事务内执行。若外部录音包含双轨时间窗外的独立对话，或存在未被双轨覆盖的实质文本，则保持独立会话不被折叠；若主双轨会话后续被删除或标记为杂音，则自动重新评估并解绑。
-4. **跨场声纹防污染与三区间决策**：
-   - 只有人工确认、双轨左声道 `[我]`、或经跨设备强文本对齐验证的 `[我]` 样本才允许写入 `verified = 1` 底库；
-   - 匹配时按 `same_device` 优先取 Top-K（默认 `3`）平均余弦分：低于 `low_threshold` 保留原 `spk_X`；达到 `high_threshold` 且与第二名差值 `>= margin`、命中本人且无 LLM 冲突且允许 `auto_bind_self` 时预绑定（`verified` 仍为 `0`）；其余命中生成带置信度、候选人列表、冲突提示与代表语音试听区间的 `rename_speaker` 待审草稿。
+4. **四层自闭环声纹识别与防污染护栏**（详细算法与数据契约见 [`docs/local-infer-architecture.md`](../../../docs/local-infer-architecture.md)）：
+   - **L1 洁净切片与离群过滤**：按声道隔离去重叠、`150 ms` 内缩并优先贴齐词边界，凑齐 `15~30s` 切片；Helper 侧 Silero VAD 净化后对 `> 12s` 语音切 3~5 子窗剔除离群窗并检查一致性；
+   - **L2 同场跨 ASR 窗口缝合**：超窗转写产出 `w0_spk_0` / `w1_spk_0` 后，在落库前以「种子 + 动态质心双门槛（默认 `0.72`）、同窗互斥、一对一贪心」尽力归并同一说话人，失败或超时静默降级不阻塞主转写；
+   - **L3 摘要前 5s 预匹配与防污染多原型匹配**：摘要前用 `5s` 只读超时快速将高置信真名注入纪要上下文；异步入库仅允许人工确认、双轨左轨 `[我]` 或跨设备强文本对齐 `[我]` 写 `verified = 1`，采用同设备加权 Top-3 打分与按 `source_type` 均衡淘汰（默认上限 20 条）；删除/撤销样本写入 `voiceprint_revocations` 防回流，会话尝试记入 `voiceprint_attempts` 支撑回填去重与单轨 `self_participated` 保守防误折；
+   - **L4 未命名读时聚类与跨场语义推荐**：`GET /api/v1/voiceprint/clusters` 在内存对未命名样本做双门槛、同场互斥的确定性聚簇（不落新表），并纯 SQL 聚合各场次已有 LLM `rename_speaker` 草稿输出跨场名字推荐，供前端试听一键认领并触发历史追认。
 
 ---
 
@@ -157,7 +159,7 @@ flowchart TD
 |---|---|---|
 | **音频与会话主干** | `raw_recordings`、`sessions`、`audio_assets` | 原始长录音档案、逻辑会话（含 `kind`、摘要、统计 JSON、`duplicate_of_session_id`、`dedup_dismissed`）及关联物理音频资产 |
 | **逐字稿与检索索引** | `raw_transcript_segments`、`transcript_segments`、`transcript_segments_fts`（FTS5 `trigram`）、`semantic_chunks`、`search_index_state` | 写一次不可变的原始 ASR 底稿表、支持精校拆分/换人/手动编辑溯源（`source_raw_id`/`refinement_kind`/`manual_edited`）的活跃层、自动同步全文索引、语义切片与 float32 向量 BLOB、缓存递增版本号 |
-| **说话人与声纹底库** | `speakers`、`session_speakers`、`speaker_embeddings`、`voiceprint_revocations` | 全局说话人（部分唯一索引确保仅一个 `is_self = 1` 规范本人）、会话级归属与置信度、多原型声纹向量（按 `model_id` 隔离并按上限淘汰）、已撤销样本黑名单 |
+| **说话人与声纹底库** | `speakers`、`session_speakers`、`speaker_embeddings`、`voiceprint_revocations`、`voiceprint_attempts` | 全局说话人（部分唯一索引确保仅一个 `is_self = 1` 规范本人）、会话级归属与置信度、多原型声纹向量（`session_id` 可空防删会话毁底库，按 `model_id` 隔离并按设备均衡淘汰）、已撤销样本黑名单、会话级模型提取尝试状态（回填去重与单轨 `self_participated` 防误折） |
 | **审阅与热词** | `edit_drafts`、`hotwords` | AI/流水线/声纹提议的待审草稿（`rename_speaker`/`update_summary`/`update_title`）与个人 ASR 热词表 |
 | **任务与拉取同步** | `jobs`、`pull_sync_cursors`、`pull_sync_items` | 持久化异步任务队列（`slice`/`transcribe`/`voiceprint`）、带 CAS `version` 的增量拉取游标与外部 ID 去重记录 |
 
