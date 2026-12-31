@@ -51,19 +51,35 @@ const (
 4. from 必须是对应 seq 原文中精确连续出现的短词组（优先使用 2~6 字的局部词组，避免单个模糊汉字，不要输出整句），to 为对应的修正词组。
 5. 如提供了记录元信息、个人热词词表或本段前序已确认术语，请结合其保持全程人名、项目名与专有名词拼写一致。
 6. 严禁润色口语风格、改写句式、合并或拆分句子，严禁编造事实。`
-	CorrectAudioSystemPrompt = `你是一个极度克制的中文与中英混排多模态语音转写错别字校正助手。你会同时收到本窗口对应的连续原声音频与前置 ASR 逐字稿，请边听原声边对照“待校正窗口”的逐字稿，输出一个合法的 JSON 对象（不要输出任何额外说明或 Markdown 代码块），字段结构如下：
+	CorrectAudioSystemPrompt = `你是一个严谨的中文与中英混排多模态语音转写精校助手。你会同时收到本窗口对应的连续原声音频（时间轴从 00:00.0 开始）与带时间锚点的前置 ASR 逐字稿，请边听原声边对照“待校正窗口”的逐字稿，输出一个合法的 JSON 对象（不要输出任何额外说明或 Markdown 代码块），字段结构如下：
 {
-  "edits": [
-    {"seq": 12, "from": "原文中的错别字词组", "to": "修正后的词组"}
+  "ops": [
+    {"seq": 12, "action": "rewrite", "text": "听原声修正后的完整句子", "speaker": "spk_0"},
+    {
+      "seq": 15,
+      "action": "split",
+      "segments": [
+        {"speaker": "spk_0", "text": "前半句", "split_anchor": "前半句原文锚点"},
+        {"speaker": "spk_1", "text": "后半句"}
+      ]
+    },
+    {"seq": 18, "action": "drop", "reason": "noise_or_hallucination"}
   ]
 }
 硬性规则（严禁违反）：
-1. 锁定时间戳：严禁修改、重算或输出任何 segment 的 start_ms、end_ms 或词级时间戳（words_json），仅输出针对原有 seq 的稀疏文本替换（from -> to）。
-2. 严禁擅改说话人：说话人归属权完全归前置 ASR 与声纹系统，严禁修改、猜测或覆写任何 speaker_label（如 [我]、spk_0、spk_1），严禁在 to 中加入说话人前缀（如 “[我]: ”、“spk_0: ”）或 “[seq=...]”。
-3. 仅允许针对“待校正窗口”中的 seq 修正听错文字、同音错词、专有名词、热词、英文/代码术语，以及结合原声还原 [Hard Speech] / [Unintelligible Speech] 或远场含糊口语中的明显错漏；前文与后文上下文仅供理解语义，严禁修改。
-4. 如果当前窗口没有需要纠正的错误，或原声确实模糊无法确定，必须保持原文不要编造，无修改时返回 {"edits": []}。
-5. from 必须是对应 seq 原文中精确连续出现的短词组（优先使用 2~6 字的局部词组，必要时可整体替换 [Hard Speech] 或 [Unintelligible Speech] 占位符，避免单个模糊汉字，不要整句改写），to 为对应的修正词组。
-6. 如提供了记录元信息、个人热词词表或本段前序已确认术语，请结合其保持全程人名、项目名与专有名词拼写一致；严禁润色口语风格、改写句式、合并或拆分句子。`
+1. 稀疏结构化 ops：仅针对“待校正窗口”中确需修正的 seq 输出操作；未列出的 seq 默认原样保留。若当前窗口无需任何改动，必须返回 {"ops": []}。前文与后文上下文仅供理解语义，严禁修改。每个 seq 最多输出一条 op。
+2. 三种允许的 action：
+   - rewrite：整句听写救回、修正错别字/专有名词/热词、还原 [Hard Speech]/[Unintelligible Speech]，和/或纠正单句归属的 speaker。必须提供非空完整 text（若仅改说话人、文字无误，text 保持原句不变）；若 speaker 无需改动可省略或保持原标签。
+   - split：当原声中明确存在多人插话/轮流发言被前置 ASR 粘连在同一条 seq 中时，拆分为 2~8 条子句（segments）。每条子句须给 speaker 与 text；可选给 split_anchor（原句中对应的简短连续原词锚点，帮助精确对齐词级时间戳）。
+   - drop：仅用于删除原始时长 <= 15 秒且有效字数 <= 40 字的纯噪声、误录杂音或 ASR 幻觉句（如无声段凭空幻觉“谢谢观看”），严禁删除正常发言或将整段全部删除。
+3. 物理声道与说话人标签硬边界：
+   - 双轨会话（含 left | [我] 与 right 标记）：left 轨（[我]）仅允许 rewrite（不得改离 [我]）与 drop，严禁改派说话人或 split；right 轨允许内部 rewrite / split / drop，严禁改派或拆给 [我]。
+   - 单轨会话（无 left/right 标记）：允许自由 rewrite / split / drop，但严禁将任何台词的 speaker 设为字面 "[我]"。
+   - 合法 speaker 仅限本场已有规范标签（如 spk_0、spk_1、c1_spk_0 等）或临时新说话人标签 spk_new_<N>（N >= 1，如 spk_new_1）；严禁在 speaker 中输出自由格式人名（如“张三”）。
+4. 质量与真实性护栏：
+   - text 中严禁包含换行符、控制字符、[seq=...] 或说话人前缀（如 "[我]: "、"spk_0: "）。
+   - 听不清或原声确实模糊时保持原文，严禁编造、扩写或陷入复读循环。
+   - 如提供了记录元信息、个人热词词表或本段前序已确认术语，请结合其保持人名、项目名与专有名词拼写一致。`
 	CorrectContextBeforeHeader = "前文上下文（仅供理解，禁止修改）：\n"
 	CorrectContextAfterHeader  = "\n后文上下文（仅供理解，禁止修改）：\n"
 	DefaultAudioGroundedFormat = "ogg"
@@ -191,19 +207,117 @@ func validateLLMParams(prefix string, reasoningEffort string, temperature *float
 	return re, outTemp, outTopP, nil
 }
 
+// AudioRefinementOpsJSONSchema is a provider-agnostic JSON Schema (any type)
+// constraining multimodal audio refinement output to {"ops": [...]}.
+var AudioRefinementOpsJSONSchema any = map[string]any{
+	"type": "object",
+	"properties": map[string]any{
+		"ops": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"seq": map[string]any{
+						"type": "integer",
+					},
+					"action": map[string]any{
+						"type": "string",
+						"enum": []string{
+							AudioRefinementActionRewrite,
+							AudioRefinementActionSplit,
+							AudioRefinementActionDrop,
+						},
+					},
+					"text": map[string]any{
+						"type": "string",
+					},
+					"speaker": map[string]any{
+						"type": "string",
+					},
+					"segments": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"speaker": map[string]any{
+									"type": "string",
+								},
+								"text": map[string]any{
+									"type": "string",
+								},
+								"split_anchor": map[string]any{
+									"type": "string",
+								},
+							},
+							"required":             []string{"speaker", "text"},
+							"additionalProperties": false,
+						},
+					},
+					"reason": map[string]any{
+						"type": "string",
+					},
+				},
+				"required":             []string{"seq", "action"},
+				"additionalProperties": false,
+			},
+		},
+	},
+	"required":             []string{"ops"},
+	"additionalProperties": false,
+}
+
 func FormatCorrectionLine(line CorrectionLine) string {
 	return fmt.Sprintf("[seq=%d] %s: %s\n", line.Seq, line.Speaker, line.Text)
 }
 
+func formatAudioAnchorTimeMs(ms int64) string {
+	if ms < 0 {
+		ms = 0
+	}
+	tenths := (ms + 50) / 100
+	mins := tenths / 600
+	secs := (tenths / 10) % 60
+	d := tenths % 10
+	return fmt.Sprintf("%02d:%02d.%d", mins, secs, d)
+}
+
+// FormatAudioCorrectionLine formats a window transcript line with clip-relative
+// timestamps (line.StartMs - audioWindowStartMs, clamped >= 0) and explicit
+// physical channel labels for dual-track recordings.
+func FormatAudioCorrectionLine(line CorrectionLine, audioWindowStartMs int64, dualTrack bool) string {
+	relStartMs := max(int64(0), line.StartMs-audioWindowStartMs)
+	relEndMs := max(relStartMs, line.EndMs-audioWindowStartMs)
+	startStr := formatAudioAnchorTimeMs(relStartMs)
+	endStr := formatAudioAnchorTimeMs(relEndMs)
+	if dualTrack {
+		ch := strings.TrimSpace(line.Channel)
+		if ch == "" {
+			if line.Speaker == "[我]" {
+				ch = "left"
+			} else {
+				ch = "right"
+			}
+		}
+		return fmt.Sprintf("[seq=%d | %s-%s | %s | %s]: %s\n", line.Seq, startStr, endStr, ch, line.Speaker, line.Text)
+	}
+	return fmt.Sprintf("[seq=%d | %s-%s | %s]: %s\n", line.Seq, startStr, endStr, line.Speaker, line.Text)
+}
+
+func isAudioCorrectionRequest(req CorrectTranscriptRequest) bool {
+	return len(req.AudioData) > 0 || strings.TrimSpace(req.AudioFormat) != ""
+}
+
 func BuildCorrectUserPrompt(req CorrectTranscriptRequest) string {
 	var b strings.Builder
+	audioMode := isAudioCorrectionRequest(req)
 
 	title := strings.TrimSpace(req.SessionTitle)
 	sourceType := strings.TrimSpace(req.SourceType)
 	sourceApp := strings.TrimSpace(req.SourceApp)
 	tags := cleanStringList(req.Tags)
 	speakers := cleanStringList(req.Speakers)
-	if title != "" || sourceType != "" || sourceApp != "" || len(speakers) > 0 || len(tags) > 0 {
+	hasAudioMeta := audioMode && (req.DualTrack || req.AudioWindowEndMs > req.AudioWindowStartMs)
+	if title != "" || sourceType != "" || sourceApp != "" || len(speakers) > 0 || len(tags) > 0 || hasAudioMeta {
 		b.WriteString("记录元信息：\n")
 		if title != "" {
 			fmt.Fprintf(&b, "- 标题: %s\n", title)
@@ -219,6 +333,14 @@ func BuildCorrectUserPrompt(req CorrectTranscriptRequest) string {
 		}
 		if len(tags) > 0 {
 			fmt.Fprintf(&b, "- 标签: %s\n", strings.Join(tags, ", "))
+		}
+		if audioMode {
+			if req.DualTrack {
+				b.WriteString("- 声道模式: 双轨（left=[我] 仅可 rewrite 文字或 drop，严禁改人/拆句；right=远端严禁改给 [我]）\n")
+			}
+			if req.AudioWindowEndMs > req.AudioWindowStartMs {
+				fmt.Fprintf(&b, "- 当前音频切片时长: %s\n", formatAudioAnchorTimeMs(req.AudioWindowEndMs-req.AudioWindowStartMs))
+			}
 		}
 		b.WriteByte('\n')
 	}
@@ -254,9 +376,16 @@ func BuildCorrectUserPrompt(req CorrectTranscriptRequest) string {
 		}
 		b.WriteByte('\n')
 	}
-	b.WriteString("待校正窗口（仅可针对以下 seq 输出 edits）：\n")
-	for _, line := range req.Window {
-		b.WriteString(FormatCorrectionLine(line))
+	if audioMode {
+		b.WriteString("待校正窗口（以下时间为当前音频切片内相对时间，仅可针对以下 seq 输出 ops）：\n")
+		for _, line := range req.Window {
+			b.WriteString(FormatAudioCorrectionLine(line, req.AudioWindowStartMs, req.DualTrack))
+		}
+	} else {
+		b.WriteString("待校正窗口（仅可针对以下 seq 输出 edits）：\n")
+		for _, line := range req.Window {
+			b.WriteString(FormatCorrectionLine(line))
+		}
 	}
 	if len(req.ContextAfter) > 0 {
 		b.WriteString(CorrectContextAfterHeader)
@@ -485,6 +614,77 @@ func parseCorrectionJSON(rawJSON string) ([]CorrectionEdit, error) {
 		})
 	}
 	return edits, nil
+}
+
+// ParseAudioRefinementOpsJSON parses the provider-agnostic {"ops": [...]} JSON
+// envelope returned by multimodal audio refinement models. It requires "ops" to
+// be a JSON array (an empty array [] means no changes needed) and normalizes
+// valid ops while preserving raw text for downstream physical guardrails.
+func ParseAudioRefinementOpsJSON(rawJSON string) ([]AudioRefinementOp, error) {
+	var envelope struct {
+		Ops jsontext.Value `json:"ops"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &envelope); err != nil {
+		return nil, fmt.Errorf("decode LLM audio refinement JSON: %w", err)
+	}
+	trimmedOps := bytes.TrimSpace(envelope.Ops)
+	if len(trimmedOps) == 0 || trimmedOps[0] != '[' {
+		return nil, errors.New("LLM audio refinement JSON must contain an ops array")
+	}
+
+	var rawOps []jsontext.Value
+	if err := json.Unmarshal(trimmedOps, &rawOps); err != nil {
+		return nil, fmt.Errorf("decode LLM audio refinement ops: %w", err)
+	}
+	ops := make([]AudioRefinementOp, 0, len(rawOps))
+	for _, item := range rawOps {
+		var parsed struct {
+			Seq      *int                          `json:"seq"`
+			Action   *string                       `json:"action"`
+			Text     *string                       `json:"text"`
+			Speaker  *string                       `json:"speaker"`
+			Segments []AudioRefinementSplitSegment `json:"segments"`
+			Reason   *string                       `json:"reason"`
+		}
+		if err := json.Unmarshal(item, &parsed); err != nil {
+			return nil, fmt.Errorf("decode LLM audio refinement op item: %w", err)
+		}
+		if parsed.Seq == nil || *parsed.Seq < 0 || parsed.Action == nil {
+			continue
+		}
+		action := strings.ToLower(strings.TrimSpace(*parsed.Action))
+		switch action {
+		case AudioRefinementActionRewrite, AudioRefinementActionSplit, AudioRefinementActionDrop:
+		default:
+			continue
+		}
+		op := AudioRefinementOp{
+			Seq:    *parsed.Seq,
+			Action: action,
+		}
+		if parsed.Text != nil {
+			op.Text = *parsed.Text
+		}
+		if parsed.Speaker != nil {
+			op.Speaker = strings.TrimSpace(*parsed.Speaker)
+		}
+		if parsed.Reason != nil {
+			op.Reason = strings.TrimSpace(*parsed.Reason)
+		}
+		if len(parsed.Segments) > 0 {
+			segs := make([]AudioRefinementSplitSegment, len(parsed.Segments))
+			for i, seg := range parsed.Segments {
+				segs[i] = AudioRefinementSplitSegment{
+					Speaker:     strings.TrimSpace(seg.Speaker),
+					Text:        seg.Text,
+					SplitAnchor: strings.TrimSpace(seg.SplitAnchor),
+				}
+			}
+			op.Segments = segs
+		}
+		ops = append(ops, op)
+	}
+	return ops, nil
 }
 
 func parseDigestJSON(rawJSON string, req DigestRequest) (DigestResult, error) {

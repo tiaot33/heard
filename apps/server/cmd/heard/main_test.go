@@ -1440,7 +1440,7 @@ func TestBuildPipelineWorkerWiresAudioGroundedCorrection(t *testing.T) {
 		}
 		content := `{"summary":"多模态校对后摘要。"}`
 		if isAudioCorrect {
-			content = `{"edits":[{"seq":0,"from":"[Hard Speech]","to":"已经布好了"}]}`
+			content = `{"ops":[{"seq":0,"action":"rewrite","text":"已经布好了"}]}`
 		}
 		respBytes, _ := json.Marshal(map[string]any{
 			"choices": []map[string]any{{"message": map[string]any{"content": content}}},

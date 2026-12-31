@@ -266,19 +266,26 @@ type PipelineCompletion struct {
 	ExpectedSnapshotHash        string
 	ExpectedSpeakerSnapshotHash string
 	Chunks                      []SemanticChunk
-	Speakers              []SessionSpeaker
-	Drafts                []EditDraft
-	ReplacePipelineDrafts bool
-	RequireCorrection     bool
-	UpdateSummary         bool
-	UpdateKind            bool
-	Kind                  string
-	DurationMs            int64
-	Summary               string
-	KeyConclusionsJSON    string
-	NewTags               []string
-	StatsJSON             string
-	Now                   time.Time
+	Speakers                    []SessionSpeaker
+	Drafts                      []EditDraft
+	ReplacePipelineDrafts       bool
+	RequireCorrection           bool
+	UpdateSummary               bool
+	UpdateKind                  bool
+	Kind                        string
+	DurationMs                  int64
+	Summary                     string
+	KeyConclusionsJSON          string
+	NewTags                     []string
+	StatsJSON                   string
+	ResetVoiceprint             bool
+	SupersedeStaleVoiceprint    bool
+	EnqueueVoiceprint           bool
+	Now                         time.Time
+}
+
+type PipelineCompletionResult struct {
+	VoiceprintReset ResetSessionVoiceprintResult
 }
 
 type ownedJob struct {
@@ -2341,9 +2348,15 @@ func (s *Store) TrySettleStaleFinalizer(ctx context.Context, jobID, leaseToken, 
 }
 
 func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) error {
+	_, err := s.CompletePipelineJobWithResult(ctx, p)
+	return err
+}
+
+func (s *Store) CompletePipelineJobWithResult(ctx context.Context, p PipelineCompletion) (PipelineCompletionResult, error) {
 	enteredAt := time.Now()
 	nowUTC := p.Now.UTC()
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+	var compRes PipelineCompletionResult
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
 		curNow := txNow(nowUTC, enteredAt)
 		owned, err := assertJobOwnedTx(ctx, tx, p.JobID, p.LeaseToken, curNow)
 		if err != nil {
@@ -2443,7 +2456,21 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 		if _, err := tx.ExecContext(ctx, `DELETE FROM session_speakers WHERE session_id = ?`, p.SessionID); err != nil {
 			return fmt.Errorf("delete existing session speakers: %w", err)
 		}
-		if len(p.Speakers) > 0 {
+		activeSpeakerLabels := make(map[string]bool, len(p.Speakers))
+		for _, sp := range p.Speakers {
+			activeSpeakerLabels[sp.SpeakerLabel] = true
+		}
+		var confirmedZeroTurnLabels []string
+		for _, lbl := range slices.Sorted(maps.Keys(existingSpeakers)) {
+			if activeSpeakerLabels[lbl] {
+				continue
+			}
+			if strings.TrimSpace(existingSpeakers[lbl].confirmedAt) != "" {
+				confirmedZeroTurnLabels = append(confirmedZeroTurnLabels, lbl)
+			}
+		}
+
+		if len(p.Speakers) > 0 || len(confirmedZeroTurnLabels) > 0 {
 			var selfSpeaker *Speaker
 			for _, sp := range p.Speakers {
 				if sp.SpeakerLabel == SelfSpeakerLabel {
@@ -2478,20 +2505,25 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 					speakerID = sp.SpeakerID
 				}
 				if prev, ok := existingSpeakers[sp.SpeakerLabel]; ok {
-					if prev.displayName != "" {
-						displayName = prev.displayName
-					}
-					if prev.speakerID.Valid && speakerID == nil {
-						speakerID = prev.speakerID.String
-					}
-					if prev.resolutionSource != "" && resolutionSource == "" {
-						resolutionSource = prev.resolutionSource
-					}
-					if prev.confidence > 0 && confidence == 0 {
-						confidence = prev.confidence
-					}
-					if prev.confirmedAt != "" && confirmedAt == "" {
-						confirmedAt = prev.confirmedAt
+					skipStaleUnconfirmedVP := p.ResetVoiceprint &&
+						prev.resolutionSource == "voiceprint" &&
+						strings.TrimSpace(prev.confirmedAt) == ""
+					if !skipStaleUnconfirmedVP {
+						if prev.displayName != "" {
+							displayName = prev.displayName
+						}
+						if prev.speakerID.Valid && speakerID == nil {
+							speakerID = prev.speakerID.String
+						}
+						if prev.resolutionSource != "" && resolutionSource == "" {
+							resolutionSource = prev.resolutionSource
+						}
+						if prev.confidence > 0 && confidence == 0 {
+							confidence = prev.confidence
+						}
+						if prev.confirmedAt != "" && confirmedAt == "" {
+							confirmedAt = prev.confirmedAt
+						}
 					}
 				}
 				if sp.SpeakerLabel == SelfSpeakerLabel && selfSpeaker != nil {
@@ -2509,6 +2541,21 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 					resolutionSource, confidence, confirmedAt, nowStr,
 				); err != nil {
 					return fmt.Errorf("insert session speaker %q: %w", sp.SpeakerLabel, err)
+				}
+			}
+
+			for _, lbl := range confirmedZeroTurnLabels {
+				prev := existingSpeakers[lbl]
+				var speakerID any
+				if prev.speakerID.Valid {
+					speakerID = prev.speakerID.String
+				}
+				if _, err := stmt.ExecContext(ctx,
+					p.SessionID, lbl, speakerID, prev.displayName,
+					0, 0, 0.0,
+					prev.resolutionSource, prev.confidence, prev.confirmedAt, nowStr,
+				); err != nil {
+					return fmt.Errorf("preserve confirmed zero-turn session speaker %q: %w", lbl, err)
 				}
 			}
 		}
@@ -2601,8 +2648,37 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrLeaseLost
 		}
-		if err := ClearVoiceprintAttemptsTx(ctx, tx, p.SessionID); err != nil {
-			return err
+		if p.ResetVoiceprint {
+			vpRes, err := ResetSessionVoiceprintAfterStructuralChangeTx(ctx, tx, p.SessionID, nowStr, ResetSessionVoiceprintOptions{
+				EnqueueNew: p.EnqueueVoiceprint,
+			})
+			if err != nil {
+				return err
+			}
+			compRes.VoiceprintReset = vpRes
+		} else {
+			if p.SupersedeStaleVoiceprint {
+				leases, superseded, err := SupersedeActiveVoiceprintJobsTx(ctx, tx, p.SessionID, nowStr)
+				if err != nil {
+					return err
+				}
+				compRes.VoiceprintReset.CancelledLeases = leases
+				compRes.VoiceprintReset.SupersededJobs = superseded
+				if superseded > 0 && p.EnqueueVoiceprint {
+					jobID, enqueued, err := enqueueEligibleVoiceprintForSessionTx(ctx, tx, p.SessionID, nowStr)
+					if err != nil {
+						return err
+					}
+					compRes.VoiceprintReset.EnqueuedJobID = jobID
+					compRes.VoiceprintReset.Enqueued = enqueued
+				}
+			}
+			if _, err := DetachZeroTurnVerifiedEmbeddingsTx(ctx, tx, p.SessionID); err != nil {
+				return err
+			}
+			if err := ClearVoiceprintAttemptsTx(ctx, tx, p.SessionID); err != nil {
+				return err
+			}
 		}
 		if _, err := RecomputeSessionSelfParticipatedTx(ctx, tx, p.SessionID, "", nowStr); err != nil {
 			return err
@@ -2612,6 +2688,7 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 		}
 		return nil
 	})
+	return compRes, err
 }
 
 func (s *Store) CompleteStageRerunEmbedJob(ctx context.Context, jobID, leaseToken, sessionID, expectedSpeakerHash string, chunks []SemanticChunk, now time.Time) error {
@@ -3871,7 +3948,7 @@ func (s *Store) ReplaceSessionAssetsRefinedSegments(
 		}
 
 		selfCompletedAssetID := ""
-		if len(assets) == 1 && assets[0].MarkDone {
+		if len(assets) == 1 {
 			selfCompletedAssetID = assets[0].AssetID
 		}
 		loaded, err := buildSessionTranscriptSnapshotTx(ctx, tx, activeSessionID, true, selfCompletedAssetID)

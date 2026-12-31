@@ -296,6 +296,9 @@ type CorrectionLine struct {
 	Seq     int    `json:"seq"`
 	Speaker string `json:"speaker"`
 	Text    string `json:"text"`
+	StartMs int64  `json:"start_ms,omitzero"`
+	EndMs   int64  `json:"end_ms,omitzero"`
+	Channel string `json:"channel,omitempty"`
 }
 
 type GlossaryEntry struct {
@@ -304,18 +307,21 @@ type GlossaryEntry struct {
 }
 
 type CorrectTranscriptRequest struct {
-	SessionTitle    string
-	SourceType      string
-	SourceApp       string
-	Tags            []string
-	Speakers        []string
-	Hotwords        []string
-	SessionGlossary []GlossaryEntry
-	ContextBefore   []CorrectionLine
-	Window          []CorrectionLine
-	ContextAfter    []CorrectionLine
-	AudioData       []byte
-	AudioFormat     string
+	SessionTitle       string
+	SourceType         string
+	SourceApp          string
+	Tags               []string
+	Speakers           []string
+	Hotwords           []string
+	SessionGlossary    []GlossaryEntry
+	ContextBefore      []CorrectionLine
+	Window             []CorrectionLine
+	ContextAfter       []CorrectionLine
+	AudioData          []byte
+	AudioFormat        string
+	AudioWindowStartMs int64
+	AudioWindowEndMs   int64
+	DualTrack          bool
 }
 
 type CorrectionEdit struct {
@@ -324,9 +330,31 @@ type CorrectionEdit struct {
 	To   string `json:"to"`
 }
 
+const (
+	AudioRefinementActionRewrite = "rewrite"
+	AudioRefinementActionSplit   = "split"
+	AudioRefinementActionDrop    = "drop"
+)
+
+type AudioRefinementSplitSegment struct {
+	Speaker     string `json:"speaker"`
+	Text        string `json:"text"`
+	SplitAnchor string `json:"split_anchor,omitempty"`
+}
+
+type AudioRefinementOp struct {
+	Seq      int                           `json:"seq"`
+	Action   string                        `json:"action"`
+	Text     string                        `json:"text,omitempty"`
+	Speaker  string                        `json:"speaker,omitempty"`
+	Segments []AudioRefinementSplitSegment `json:"segments,omitempty"`
+	Reason   string                        `json:"reason,omitempty"`
+}
+
 type CorrectTranscriptResult struct {
-	Edits []CorrectionEdit `json:"edits"`
-	Usage UsageMetadata    `json:"-"`
+	Edits []CorrectionEdit    `json:"edits"`
+	Ops   []AudioRefinementOp `json:"ops,omitempty"`
+	Usage UsageMetadata       `json:"-"`
 }
 
 type TranscriptCorrector interface {

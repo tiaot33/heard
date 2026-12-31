@@ -136,20 +136,71 @@ func TestGeminiLLMFullSurfaceAndMultimodalAudioAndUsage(t *testing.T) {
 		t.Fatalf("unexpected text correction edits: %+v", corrTextRes.Edits)
 	}
 
-	// 3. CorrectTranscript (multimodal audio/ogg inline bytes)
-	respBody = `{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"edits\":[{\"seq\":2,\"from\":\"[Hard Speech]\",\"to\":\"原生音频精校\"}]}"}]}}]}`
+	// 3. CorrectTranscript (multimodal audio/ogg inline bytes + ResponseJsonSchema + ops protocol)
+	respBody = `{
+		"modelVersion": "gemini-2.5-flash-001",
+		"candidates": [{
+			"content": {"role": "model", "parts": [{"text": "{\"ops\":[{\"seq\":2,\"action\":\"rewrite\",\"text\":\"原生音频精校整句救回\",\"speaker\":\"spk_0\"},{\"seq\":3,\"action\":\"split\",\"segments\":[{\"speaker\":\"spk_0\",\"text\":\"前半句\",\"split_anchor\":\"前半\"},{\"speaker\":\"spk_new_1\",\"text\":\"后半句\"}]},{\"seq\":4,\"action\":\"drop\",\"reason\":\"noise_or_hallucination\"}]}"}]}
+		}],
+		"usageMetadata": {
+			"promptTokenCount": 1800,
+			"candidatesTokenCount": 210,
+			"thoughtsTokenCount": 90,
+			"totalTokenCount": 2100,
+			"promptTokensDetails": [
+				{"modality": "TEXT", "tokenCount": 600},
+				{"modality": "AUDIO", "tokenCount": 1200}
+			]
+		}
+	}`
 	corrAudioRes, err := client.CorrectTranscript(ctx, CorrectTranscriptRequest{
-		Window:      []CorrectionLine{{Seq: 2, Speaker: "spk_0", Text: "[Hard Speech]"}},
-		AudioData:   sampleOgg,
-		AudioFormat: "ogg",
+		Speakers: []string{"[我]", "spk_0"},
+		Window: []CorrectionLine{
+			{Seq: 2, Speaker: "spk_0", Text: "[Hard Speech]", StartMs: 245_000, EndMs: 251_200, Channel: "right"},
+			{Seq: 3, Speaker: "spk_0", Text: "前半句后半句", StartMs: 252_000, EndMs: 258_500, Channel: "right"},
+			{Seq: 4, Speaker: "[我]", Text: "谢谢观看", StartMs: 259_000, EndMs: 261_000, Channel: "left"},
+		},
+		AudioData:          sampleOgg,
+		AudioFormat:        "ogg",
+		AudioWindowStartMs: 240_000,
+		AudioWindowEndMs:   480_000,
+		DualTrack:          true,
 	})
 	if err != nil {
 		t.Fatalf("CorrectTranscript(audio): %v", err)
 	}
-	if len(corrAudioRes.Edits) != 1 || corrAudioRes.Edits[0].To != "原生音频精校" {
-		t.Fatalf("unexpected audio correction edits: %+v", corrAudioRes.Edits)
+	if len(corrAudioRes.Edits) != 0 {
+		t.Fatalf("audio refinement must populate Ops, not Edits: %+v", corrAudioRes.Edits)
+	}
+	if len(corrAudioRes.Ops) != 3 ||
+		corrAudioRes.Ops[0].Action != AudioRefinementActionRewrite || corrAudioRes.Ops[0].Text != "原生音频精校整句救回" ||
+		corrAudioRes.Ops[1].Action != AudioRefinementActionSplit || len(corrAudioRes.Ops[1].Segments) != 2 || corrAudioRes.Ops[1].Segments[0].SplitAnchor != "前半" ||
+		corrAudioRes.Ops[2].Action != AudioRefinementActionDrop || corrAudioRes.Ops[2].Reason != "noise_or_hallucination" {
+		t.Fatalf("unexpected audio refinement ops: %+v", corrAudioRes.Ops)
+	}
+	if corrAudioRes.Usage.InputTokens != 600 || corrAudioRes.Usage.AudioInputTokens != 1200 ||
+		corrAudioRes.Usage.OutputTokens != 210 || corrAudioRes.Usage.ReasoningTokens != 90 {
+		t.Fatalf("unexpected audio refinement usage: %+v", corrAudioRes.Usage)
 	}
 	assertInlineAudioPart(t, lastBody, "audio/ogg", sampleOgg)
+	audioGenCfg, _ := lastBody["generationConfig"].(map[string]any)
+	if audioGenCfg["responseMimeType"] != "application/json" || audioGenCfg["responseJsonSchema"] == nil {
+		t.Fatalf("expected responseMimeType=application/json and responseJsonSchema for audio ops, got %#v", audioGenCfg)
+	}
+	// Verify relative anchor timestamps (245_000 - 240_000 = 00:05.0) and dual-track channel tags in user prompt.
+	contentsWire, _ := lastBody["contents"].([]any)
+	firstContent, _ := contentsWire[0].(map[string]any)
+	firstParts, _ := firstContent["parts"].([]any)
+	firstTextPart, _ := firstParts[0].(map[string]any)
+	promptText, _ := firstTextPart["text"].(string)
+	for _, want := range []string{
+		"[seq=2 | 00:05.0-00:11.2 | right | spk_0]: [Hard Speech]",
+		"[seq=4 | 00:19.0-00:21.0 | left | [我]]: 谢谢观看",
+	} {
+		if !strings.Contains(promptText, want) {
+			t.Fatalf("Gemini audio ops prompt missing %q:\n%s", want, promptText)
+		}
+	}
 
 	// 4. GenerateDigest
 	respBody = `{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"overview\":\"今日完成 SDK 迁移设计。\",\"main_conclusions\":[{\"text\":\"Gemini 原生支持 audio/ogg\",\"session_ids\":[\"s1\",\"fake_id\"]}],\"follow_ups\":[],\"voice_notes\":[]}"}]}}]}`

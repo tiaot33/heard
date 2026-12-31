@@ -474,8 +474,9 @@ func (w *Worker) runVoiceprintJob(ctx context.Context, rt *workerRuntime, job db
 	if err != nil {
 		return fmt.Errorf("list transcript segments for voiceprint %s: %w", sess.ID, err)
 	}
+	transcriptHash := db.ComputeVoiceprintTranscriptHashFromSegments(segments)
 	if len(segments) == 0 || len(assets) == 0 {
-		return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
+		return w.store.CommitVoiceprintJobWithSnapshot(ctx, job.ID, job.LeaseToken, transcriptHash, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
 			if err := db.RecordVoiceprintAttemptTx(ctx, tx, curSess.ID, vpModelID, "done_empty", nowStr); err != nil {
 				return "", "", err
 			}
@@ -490,10 +491,10 @@ func (w *Worker) runVoiceprintJob(ctx context.Context, rt *workerRuntime, job db
 	defer os.RemoveAll(tmpDir)
 
 	if sess.DuplicateOfSessionID != "" {
-		return w.runFoldedDuplicateColdStart(ctx, rt, vpModelID, job, sess, assets, segments, tmpDir)
+		return w.runFoldedDuplicateColdStart(ctx, rt, vpModelID, job, sess, assets, segments, transcriptHash, tmpDir)
 	}
 
-	return w.runNormalSessionVoiceprint(ctx, rt, vpModelID, job, sess, assets, segments, tmpDir)
+	return w.runNormalSessionVoiceprint(ctx, rt, vpModelID, job, sess, assets, segments, transcriptHash, tmpDir)
 }
 
 func (w *Worker) runFoldedDuplicateColdStart(
@@ -504,6 +505,7 @@ func (w *Worker) runFoldedDuplicateColdStart(
 	sess db.Session,
 	assets []db.AudioAsset,
 	segments []db.TranscriptSegment,
+	transcriptHash string,
 	tmpDir string,
 ) error {
 	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "cold_start_self", w.now()); err != nil {
@@ -515,13 +517,13 @@ func (w *Worker) runFoldedDuplicateColdStart(
 		return fmt.Errorf("load dedup inputs for cold start %s: %w", sess.ID, err)
 	}
 	if len(dualIns) == 0 || len(extIn.Segments) == 0 {
-		return w.settleColdStartSkipped(ctx, vpModelID, job, "skipped_duplicate")
+		return w.settleColdStartSkipped(ctx, vpModelID, job, transcriptHash, "skipped_duplicate")
 	}
 
 	analysis := dedup.Analyze(extIn, dualIns, dedup.DefaultOptions())
 	selfMatch, ok := selectStrongSelfSpeakerMatch(analysis.SelfSpeakerMatches)
 	if !ok {
-		return w.settleColdStartSkipped(ctx, vpModelID, job, "skipped_duplicate")
+		return w.settleColdStartSkipped(ctx, vpModelID, job, transcriptHash, "skipped_duplicate")
 	}
 
 	preSpeakers, err := loadSessionSpeakerState(ctx, w.store.Reader(), sess.ID)
@@ -534,7 +536,7 @@ func (w *Worker) runFoldedDuplicateColdStart(
 		return fmt.Errorf("load pre-slice rename draft context for %s: %w", sess.ID, err)
 	}
 	if cur, exists := preSpeakers[selfMatch.SpeakerLabel]; (exists && ((cur.confirmedAt != "" && cur.speakerID != "" && !cur.isSelf) || cur.resolutionSource == "dismissed")) || preDraftCtx.rejectedSelf[selfMatch.SpeakerLabel] {
-		return w.settleColdStartSkipped(ctx, vpModelID, job, "done")
+		return w.settleColdStartSkipped(ctx, vpModelID, job, transcriptHash, "done")
 	}
 
 	alignedSlice, slicedOK, err := voiceprint.ExtractAlignedSpeakerSlice(
@@ -544,7 +546,7 @@ func (w *Worker) runFoldedDuplicateColdStart(
 		return fmt.Errorf("slice cold-start aligned speaker %s: %w", selfMatch.SpeakerLabel, err)
 	}
 	if !slicedOK {
-		return w.settleColdStartSkipped(ctx, vpModelID, job, "done_empty")
+		return w.settleColdStartSkipped(ctx, vpModelID, job, transcriptHash, "done_empty")
 	}
 
 	vpCfg := rt.voiceprint
@@ -568,7 +570,7 @@ func (w *Worker) runFoldedDuplicateColdStart(
 
 	effModelID := cmp.Or(strings.TrimSpace(resp.ModelID), vpModelID)
 
-	return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
+	return w.store.CommitVoiceprintJobWithSnapshot(ctx, job.ID, job.LeaseToken, transcriptHash, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
 		if curSess.Status != "done" || curSess.Kind == db.SessionKindMediaOrNoise {
 			return "skipped_noise", "", nil
 		}
@@ -668,8 +670,8 @@ func (w *Worker) runFoldedDuplicateColdStart(
 	})
 }
 
-func (w *Worker) settleColdStartSkipped(ctx context.Context, vpModelID string, job db.Job, stage string) error {
-	return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
+func (w *Worker) settleColdStartSkipped(ctx context.Context, vpModelID string, job db.Job, transcriptHash, stage string) error {
+	return w.store.CommitVoiceprintJobWithSnapshot(ctx, job.ID, job.LeaseToken, transcriptHash, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
 		if curSess.Status != "done" || curSess.Kind == db.SessionKindMediaOrNoise {
 			return "skipped_noise", "", nil
 		}
@@ -691,6 +693,7 @@ func (w *Worker) runNormalSessionVoiceprint(
 	sess db.Session,
 	assets []db.AudioAsset,
 	segments []db.TranscriptSegment,
+	transcriptHash string,
 	tmpDir string,
 ) error {
 	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "slicing", w.now()); err != nil {
@@ -778,7 +781,7 @@ func (w *Worker) runNormalSessionVoiceprint(
 	}
 
 	if len(prepared) == 0 {
-		return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
+		return w.store.CommitVoiceprintJobWithSnapshot(ctx, job.ID, job.LeaseToken, transcriptHash, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
 			if curSess.Status != "done" || curSess.Kind == db.SessionKindMediaOrNoise {
 				return "skipped_noise", "", nil
 			}
@@ -825,7 +828,7 @@ func (w *Worker) runNormalSessionVoiceprint(
 
 	effModelID := cmp.Or(strings.TrimSpace(resp.ModelID), vpModelID)
 
-	return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
+	return w.store.CommitVoiceprintJobWithSnapshot(ctx, job.ID, job.LeaseToken, transcriptHash, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
 		if curSess.Status != "done" || curSess.Kind == db.SessionKindMediaOrNoise {
 			return "skipped_noise", "", nil
 		}

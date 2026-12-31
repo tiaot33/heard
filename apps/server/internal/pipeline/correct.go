@@ -2,8 +2,11 @@ package pipeline
 
 import (
 	"cmp"
+	"fmt"
 	"maps"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -11,6 +14,7 @@ import (
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
+	"github.com/tiaot33/heard/apps/server/internal/stats"
 )
 
 const (
@@ -24,6 +28,17 @@ const (
 	minRewriteGuardRunes             = 12
 	maxShortUtteranceRunes           = 8
 	maxShortSegmentNetGrowth         = 6
+
+	minAudioSplitParts          = 2
+	maxAudioSplitParts          = 8
+	maxAudioDropDurationMs      = 15_000
+	maxAudioDropEffectiveChars  = 40
+	maxAudioSpeechCharsPerSec   = 15.0
+	audioSpeechCharsAllowance   = 30
+	repetitionMinPhraseRunes    = 4
+	repetitionMaxPhraseRunes    = 64
+	repetitionMinPhraseRepeats  = 4
+	repetitionMinSingleRepeats  = 12
 
 	// ponytail: keep fixed 4-minute contiguous audio window; only expose as a config
 	// knob if real-world multimodal gateways enforce tighter per-request audio caps.
@@ -105,6 +120,32 @@ func computeSegmentTokenTenths(segments []db.TranscriptSegment) []int64 {
 	return tenths
 }
 
+func computeAudioSegmentTokenTenths(segments []db.TranscriptSegment, assetOffsetMs int64, dualTrack bool) []int64 {
+	tenths := make([]int64, len(segments))
+	for i, seg := range segments {
+		startMs := max(int64(0), seg.StartMs-assetOffsetMs)
+		endMs := max(startMs, seg.EndMs-assetOffsetMs)
+		tenths[i] = estimateTokenTenths(provider.FormatAudioCorrectionLine(provider.CorrectionLine{
+			Seq:     seg.Seq,
+			Speaker: seg.SpeakerLabel,
+			Text:    seg.Text,
+			StartMs: startMs,
+			EndMs:   endMs,
+			Channel: seg.Channel,
+		}, 0, dualTrack))
+	}
+	return tenths
+}
+
+func hasDualTrackChannel(segments []db.TranscriptSegment) bool {
+	for _, seg := range segments {
+		if seg.Channel == ChannelLeft || seg.Channel == ChannelRight {
+			return true
+		}
+	}
+	return false
+}
+
 func BuildCorrectionWindows(segments []db.TranscriptSegment, opts CorrectionWindowOptions) []CorrectionWindow {
 	if len(segments) == 0 {
 		return nil
@@ -175,7 +216,8 @@ func BuildAudioCorrectionWindows(segments []db.TranscriptSegment, assetOffsetMs,
 	if len(segments) == 0 {
 		return nil
 	}
-	segTenths := computeSegmentTokenTenths(segments)
+	dualTrack := opts.PromptOverhead.DualTrack || hasDualTrackChannel(segments)
+	segTenths := computeAudioSegmentTokenTenths(segments, assetOffsetMs, dualTrack)
 	buckets := BuildAudioCorrectionBuckets(segments, assetOffsetMs, assetDurationMs)
 	windows := make([]AudioCorrectionWindow, 0, len(buckets))
 	for _, bucket := range buckets {
@@ -196,7 +238,12 @@ func nextAudioCorrectionWindowInBucket(
 	assetOffsetMs int64,
 	opts CorrectionWindowOptions,
 ) (AudioCorrectionWindow, int) {
-	win, nextStart := nextBoundedCorrectionWindow(segments, segTenths, startIdx, bucket.EndIdx, opts, provider.CorrectAudioSystemPrompt)
+	audioOpts := opts
+	audioOpts.PromptOverhead.AudioFormat = cmp.Or(strings.TrimSpace(audioOpts.PromptOverhead.AudioFormat), provider.DefaultAudioGroundedFormat)
+	audioOpts.PromptOverhead.DualTrack = audioOpts.PromptOverhead.DualTrack || hasDualTrackChannel(segments)
+	audioOpts.PromptOverhead.AudioWindowStartMs = bucket.AudioStartMs
+	audioOpts.PromptOverhead.AudioWindowEndMs = bucket.AudioEndMs
+	win, nextStart := nextBoundedCorrectionWindow(segments, segTenths, startIdx, bucket.EndIdx, audioOpts, provider.CorrectAudioSystemPrompt)
 	audioStart := bucket.AudioStartMs
 	audioEnd := bucket.AudioEndMs
 	if startIdx > bucket.StartIdx || nextStart < bucket.EndIdx {
@@ -249,11 +296,15 @@ func nextBoundedCorrectionWindow(segments []db.TranscriptSegment, segTenths []in
 	}
 
 	metaOnlyReq := provider.CorrectTranscriptRequest{
-		SessionTitle: opts.PromptOverhead.SessionTitle,
-		SourceType:   opts.PromptOverhead.SourceType,
-		SourceApp:    opts.PromptOverhead.SourceApp,
-		Tags:         opts.PromptOverhead.Tags,
-		Speakers:     opts.PromptOverhead.Speakers,
+		SessionTitle:       opts.PromptOverhead.SessionTitle,
+		SourceType:         opts.PromptOverhead.SourceType,
+		SourceApp:          opts.PromptOverhead.SourceApp,
+		Tags:               opts.PromptOverhead.Tags,
+		Speakers:           opts.PromptOverhead.Speakers,
+		AudioFormat:        opts.PromptOverhead.AudioFormat,
+		AudioWindowStartMs: opts.PromptOverhead.AudioWindowStartMs,
+		AudioWindowEndMs:   opts.PromptOverhead.AudioWindowEndMs,
+		DualTrack:          opts.PromptOverhead.DualTrack,
 	}
 	metaTenths := estimateTokenTenths(provider.BuildCorrectUserPrompt(metaOnlyReq))
 	if metaTenths+segTenths[startIdx] > userMaxTenths {
@@ -979,4 +1030,531 @@ func toCorrectionLines(segs []db.TranscriptSegment) []provider.CorrectionLine {
 		}
 	}
 	return lines
+}
+
+func toAudioCorrectionLines(segs []db.TranscriptSegment, assetOffsetMs int64) []provider.CorrectionLine {
+	if len(segs) == 0 {
+		return nil
+	}
+	lines := make([]provider.CorrectionLine, len(segs))
+	for i, seg := range segs {
+		startMs := max(int64(0), seg.StartMs-assetOffsetMs)
+		endMs := max(startMs, seg.EndMs-assetOffsetMs)
+		lines[i] = provider.CorrectionLine{
+			Seq:     seg.Seq,
+			Speaker: seg.SpeakerLabel,
+			Text:    seg.Text,
+			StartMs: startMs,
+			EndMs:   endMs,
+			Channel: seg.Channel,
+		}
+	}
+	return lines
+}
+
+type AudioRefinementOptions struct {
+	DualTrack      bool
+	KnownSpeakers  []string
+	ChunkIndex     int
+	NextSpeakerNum int
+	// AllowDropAll permits dropping every segment in this window when sibling
+	// windows of the same asset still hold surviving segments. The caller MUST
+	// still enforce that an asset never drops to zero total segments.
+	AllowDropAll bool
+}
+
+type AudioRefinementResult struct {
+	Segments           []db.TranscriptSegment
+	NextSpeakerNum     int
+	AllocatedNewLabels map[string]string
+	HotwordDiffPairs   []db.CorrectionGlossaryHit
+	Rewritten          int
+	SplitSources       int
+	SplitSegments      int
+	SpeakerFixed       int
+	Dropped            int
+	Rejected           int
+	StructuralChanged  bool
+}
+
+// ComputeNextSpeakerNumber scans canonical speaker labels (including chunk/window
+// namespaced labels like c1_spk_2 or w0_spk_3) and returns max(N)+1 so newly
+// minted spk_<N> labels never collide with existing labels.
+func ComputeNextSpeakerNumber(labels []string) int {
+	maxNum := -1
+	for _, raw := range labels {
+		if n, ok := extractSpeakerNumber(raw); ok && n > maxNum {
+			maxNum = n
+		}
+	}
+	return maxNum + 1
+}
+
+func extractSpeakerNumber(label string) (int, bool) {
+	s := strings.ToLower(strings.TrimSpace(label))
+	if s == "" || s == stats.SelfSpeakerLabel {
+		return 0, false
+	}
+	for len(s) >= 3 && (s[0] == 'c' || s[0] == 'w') {
+		i := 1
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i > 1 && i < len(s) && s[i] == '_' {
+			s = s[i+1:]
+			continue
+		}
+		break
+	}
+	var rest string
+	switch {
+	case strings.HasPrefix(s, "spk_"):
+		rest = s[len("spk_"):]
+	case strings.HasPrefix(s, "speaker_"):
+		rest = s[len("speaker_"):]
+	default:
+		return 0, false
+	}
+	if rest == "" {
+		return 0, false
+	}
+	for i := range len(rest) {
+		if rest[i] < '0' || rest[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseNewSpeakerTempLabel(label string) (int, bool) {
+	if !strings.HasPrefix(label, "spk_new_") {
+		return 0, false
+	}
+	rest := label[len("spk_new_"):]
+	if rest == "" {
+		return 0, false
+	}
+	for i := range len(rest) {
+		if rest[i] < '0' || rest[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil || n < 1 {
+		return 0, false
+	}
+	return n, true
+}
+
+func maxAudioRefinementEffectiveChars(startMs, endMs int64) int {
+	durMs := max(int64(0), endMs-startMs)
+	durSec := float64(durMs) / 1000.0
+	return int(math.Ceil(durSec*maxAudioSpeechCharsPerSec)) + audioSpeechCharsAllowance
+}
+
+func hasRepetitionLoop(s string) bool {
+	compact := make([]rune, 0, len(s))
+	for _, r := range s {
+		if r >= 0xFF01 && r <= 0xFF5E {
+			r -= 0xFEE0
+		}
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			compact = append(compact, unicode.ToLower(r))
+		}
+	}
+	n := len(compact)
+	if n == 0 {
+		return false
+	}
+
+	// Single-rune consecutive repetition >= 12.
+	run := 1
+	for i := 1; i < n; i++ {
+		if compact[i] == compact[i-1] {
+			run++
+			if run >= repetitionMinSingleRepeats {
+				return true
+			}
+		} else {
+			run = 1
+		}
+	}
+
+	// Phrase (len >= 4) consecutive repetition >= 4.
+	if n < repetitionMinPhraseRunes*repetitionMinPhraseRepeats {
+		return false
+	}
+	for i := 0; i <= n-repetitionMinPhraseRunes*repetitionMinPhraseRepeats; i++ {
+		maxL := min(repetitionMaxPhraseRunes, (n-i)/repetitionMinPhraseRepeats)
+		for l := repetitionMinPhraseRunes; l <= maxL; l++ {
+			if compact[i] != compact[i+l] || compact[i] != compact[i+2*l] || compact[i] != compact[i+3*l] {
+				continue
+			}
+			phrase := compact[i : i+l]
+			if runesEqual(phrase, compact[i+l:i+2*l]) &&
+				runesEqual(phrase, compact[i+2*l:i+3*l]) &&
+				runesEqual(phrase, compact[i+3*l:i+4*l]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func buildUntouchedAudioSegment(seg db.TranscriptSegment) db.TranscriptSegment {
+	out := seg
+	out.SourceRawID = cmp.Or(seg.SourceRawID, seg.ID)
+	out.CorrectedText = ""
+	out.RefinementKind = db.RefinementKindNone
+	out.ManualEdited = false
+	return out
+}
+
+// ApplyAudioRefinementOps validates and applies structured multimodal audio
+// refinement ops (rewrite, split, drop) onto an immutable window of raw
+// transcript segments without mutating the input slice.
+//
+// Pure-text guardrails (32 runes / 50% / no whole-sentence rewrite) do NOT
+// apply here; instead physical channel boundaries, canonical/isolated speaker
+// labels, speaking-rate upper bounds, anti-repetition detection, drop limits,
+// word-aligned/proportional split timestamps, and per-op rejection isolation
+// are strictly enforced.
+func ApplyAudioRefinementOps(
+	window []db.TranscriptSegment,
+	ops []provider.AudioRefinementOp,
+	opts AudioRefinementOptions,
+) AudioRefinementResult {
+	dualTrack := opts.DualTrack || hasDualTrackChannel(window)
+
+	allowedCanonical := make(map[string]struct{}, len(opts.KnownSpeakers)+len(window))
+	windowSpeakers := make(map[string]struct{}, len(opts.KnownSpeakers)+len(window))
+	allLabels := make([]string, 0, len(opts.KnownSpeakers)+len(window))
+	addKnown := func(lbl string) {
+		lbl = strings.TrimSpace(lbl)
+		if lbl == "" {
+			return
+		}
+		windowSpeakers[lbl] = struct{}{}
+		allowedCanonical[lbl] = struct{}{}
+		allLabels = append(allLabels, lbl)
+	}
+	for _, lbl := range opts.KnownSpeakers {
+		addKnown(lbl)
+	}
+	for _, seg := range window {
+		addKnown(seg.SpeakerLabel)
+	}
+
+	nextSpeakerNum := max(opts.NextSpeakerNum, ComputeNextSpeakerNumber(allLabels))
+	usedLabels := make(map[string]struct{}, len(allowedCanonical)+4)
+	maps.Copy(usedLabels, allowedCanonical)
+
+	if len(window) == 0 {
+		return AudioRefinementResult{
+			NextSpeakerNum: nextSpeakerNum,
+			Rejected:       len(ops),
+		}
+	}
+
+	segBySeq := make(map[int]db.TranscriptSegment, len(window))
+	for _, seg := range window {
+		segBySeq[seg.Seq] = seg
+	}
+
+	res := AudioRefinementResult{
+		Segments:       make([]db.TranscriptSegment, 0, len(window)),
+		NextSpeakerNum: nextSpeakerNum,
+	}
+
+	opsBySeq := make(map[int][]provider.AudioRefinementOp, len(ops))
+	for _, op := range ops {
+		if _, ok := segBySeq[op.Seq]; !ok {
+			res.Rejected++
+			continue
+		}
+		opsBySeq[op.Seq] = append(opsBySeq[op.Seq], op)
+	}
+
+	// Reject all conflicting ops targeting the same seq.
+	singleOpBySeq := make(map[int]provider.AudioRefinementOp, len(opsBySeq))
+	for seq, list := range opsBySeq {
+		if len(list) > 1 {
+			res.Rejected += len(list)
+			continue
+		}
+		singleOpBySeq[seq] = list[0]
+	}
+
+	tempToCanonical := make(map[string]string)
+	validateTargetSpeaker := func(rawTarget string, seg db.TranscriptSegment) (string, bool, bool) {
+		if hasControlOrNewline(rawTarget) {
+			return "", false, false
+		}
+		target := strings.TrimSpace(rawTarget)
+		if target == "" {
+			return "", false, false
+		}
+		if dualTrack {
+			if seg.Channel == ChannelLeft {
+				if target != seg.SpeakerLabel {
+					return "", false, false
+				}
+				return target, false, true
+			}
+			if target == stats.SelfSpeakerLabel {
+				return "", false, false
+			}
+		} else if target == stats.SelfSpeakerLabel {
+			return "", false, false
+		}
+		if _, ok := allowedCanonical[target]; ok {
+			return target, false, true
+		}
+		if _, ok := parseNewSpeakerTempLabel(target); ok {
+			return target, true, true
+		}
+		return "", false, false
+	}
+
+	materializeSpeaker := func(target string, isTemp bool) string {
+		if !isTemp {
+			return target
+		}
+		if mapped, ok := tempToCanonical[target]; ok {
+			return mapped
+		}
+		for {
+			cand := namespaceChunkSpeakerLabel(opts.ChunkIndex, fmt.Sprintf("spk_%d", nextSpeakerNum))
+			nextSpeakerNum++
+			if _, exists := usedLabels[cand]; exists {
+				continue
+			}
+			usedLabels[cand] = struct{}{}
+			tempToCanonical[target] = cand
+			if res.AllocatedNewLabels == nil {
+				res.AllocatedNewLabels = make(map[string]string)
+			}
+			res.AllocatedNewLabels[target] = cand
+			return cand
+		}
+	}
+
+	validateAudioText := func(rawOriginText, candidate string) (string, bool) {
+		if hasControlOrNewline(candidate) {
+			return "", false
+		}
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed == "" {
+			return "", false
+		}
+		if introducesSpeakerOrSeqPrefix(rawOriginText, trimmed, windowSpeakers) {
+			return "", false
+		}
+		if hasRepetitionLoop(trimmed) {
+			return "", false
+		}
+		return trimmed, true
+	}
+
+	for _, seg := range window {
+		op, hasOp := singleOpBySeq[seg.Seq]
+		if !hasOp {
+			res.Segments = append(res.Segments, buildUntouchedAudioSegment(seg))
+			continue
+		}
+
+		action := strings.ToLower(strings.TrimSpace(op.Action))
+		switch action {
+		case provider.AudioRefinementActionRewrite:
+			newText, ok := validateAudioText(seg.Text, op.Text)
+			if !ok {
+				res.Rejected++
+				res.Segments = append(res.Segments, buildUntouchedAudioSegment(seg))
+				continue
+			}
+			if effectiveRuneCount(newText) > maxAudioRefinementEffectiveChars(seg.StartMs, seg.EndMs) {
+				res.Rejected++
+				res.Segments = append(res.Segments, buildUntouchedAudioSegment(seg))
+				continue
+			}
+
+			rawTargetSpeaker := op.Speaker
+			if strings.TrimSpace(rawTargetSpeaker) == "" {
+				rawTargetSpeaker = seg.SpeakerLabel
+			}
+			validatedSpk, isTemp, spkOK := validateTargetSpeaker(rawTargetSpeaker, seg)
+			if !spkOK {
+				res.Rejected++
+				res.Segments = append(res.Segments, buildUntouchedAudioSegment(seg))
+				continue
+			}
+
+			resolvedSpk := materializeSpeaker(validatedSpk, isTemp)
+			textChanged := newText != seg.Text
+			speakerChanged := resolvedSpk != seg.SpeakerLabel
+
+			if !textChanged && !speakerChanged {
+				res.Segments = append(res.Segments, buildUntouchedAudioSegment(seg))
+				continue
+			}
+
+			updated := buildUntouchedAudioSegment(seg)
+			updated.SpeakerLabel = resolvedSpk
+			switch {
+			case textChanged && speakerChanged:
+				updated.CorrectedText = newText
+				updated.WordsJSON = ""
+				updated.RefinementKind = db.RefinementKindRewriteSpeaker
+				res.Rewritten++
+				res.SpeakerFixed++
+				res.StructuralChanged = true
+			case textChanged:
+				updated.CorrectedText = newText
+				updated.WordsJSON = ""
+				updated.RefinementKind = db.RefinementKindRewrite
+				res.Rewritten++
+			default:
+				// Pure speaker fix: preserve raw Text, empty CorrectedText, and original WordsJSON.
+				updated.CorrectedText = ""
+				updated.RefinementKind = db.RefinementKindSpeakerFixed
+				res.SpeakerFixed++
+				res.StructuralChanged = true
+			}
+
+			if textChanged && !containsHardSpeechPlaceholder(seg.Text) {
+				if hits := ExtractHotwordCandidatesFromDiff(seg.Text, newText); len(hits) > 0 {
+					res.HotwordDiffPairs = append(res.HotwordDiffPairs, hits...)
+				}
+			}
+			res.Segments = append(res.Segments, updated)
+
+		case provider.AudioRefinementActionSplit:
+			if dualTrack && seg.Channel == ChannelLeft {
+				res.Rejected++
+				res.Segments = append(res.Segments, buildUntouchedAudioSegment(seg))
+				continue
+			}
+			if len(op.Segments) < minAudioSplitParts || len(op.Segments) > maxAudioSplitParts {
+				res.Rejected++
+				res.Segments = append(res.Segments, buildUntouchedAudioSegment(seg))
+				continue
+			}
+
+			type validatedPart struct {
+				text        string
+				splitAnchor string
+				rawSpeaker  string
+				isTemp      bool
+			}
+			parts := make([]validatedPart, len(op.Segments))
+			splitInputs := make([]SplitPartInput, len(op.Segments))
+			var (
+				totalEffChars int
+				combinedText  strings.Builder
+				valid         = true
+			)
+			for i, p := range op.Segments {
+				partText, textOK := validateAudioText(seg.Text, p.Text)
+				if !textOK {
+					valid = false
+					break
+				}
+				if hasControlOrNewline(p.SplitAnchor) {
+					valid = false
+					break
+				}
+				spk, isTemp, spkOK := validateTargetSpeaker(p.Speaker, seg)
+				if !spkOK {
+					valid = false
+					break
+				}
+				totalEffChars += effectiveRuneCount(partText)
+				combinedText.WriteString(partText)
+				parts[i] = validatedPart{
+					text:        partText,
+					splitAnchor: strings.TrimSpace(p.SplitAnchor),
+					rawSpeaker:  spk,
+					isTemp:      isTemp,
+				}
+				splitInputs[i] = SplitPartInput{
+					Text:        partText,
+					SplitAnchor: parts[i].splitAnchor,
+				}
+			}
+			if !valid ||
+				totalEffChars > maxAudioRefinementEffectiveChars(seg.StartMs, seg.EndMs) ||
+				hasRepetitionLoop(combinedText.String()) {
+				res.Rejected++
+				res.Segments = append(res.Segments, buildUntouchedAudioSegment(seg))
+				continue
+			}
+
+			timings, err := SplitSegmentTimestamps(seg, splitInputs)
+			if err != nil || len(timings) != len(parts) {
+				res.Rejected++
+				res.Segments = append(res.Segments, buildUntouchedAudioSegment(seg))
+				continue
+			}
+
+			rawID := cmp.Or(seg.SourceRawID, seg.ID)
+			for i, p := range parts {
+				resolvedSpk := materializeSpeaker(p.rawSpeaker, p.isTemp)
+				if resolvedSpk != seg.SpeakerLabel {
+					res.SpeakerFixed++
+				}
+				res.Segments = append(res.Segments, db.TranscriptSegment{
+					SessionID:      seg.SessionID,
+					AssetID:        seg.AssetID,
+					Seq:            seg.Seq,
+					SpeakerLabel:   resolvedSpk,
+					Channel:        seg.Channel,
+					StartMs:        timings[i].StartMs,
+					EndMs:          timings[i].EndMs,
+					Text:           p.text,
+					CorrectedText:  "",
+					Confidence:     seg.Confidence,
+					WordsJSON:      timings[i].WordsJSON,
+					SourceRawID:    rawID,
+					RefinementKind: db.RefinementKindSplit,
+					ManualEdited:   false,
+					CreatedAt:      seg.CreatedAt,
+				})
+			}
+			res.SplitSources++
+			res.SplitSegments += len(parts)
+			res.StructuralChanged = true
+
+		case provider.AudioRefinementActionDrop:
+			durMs := max(int64(0), seg.EndMs-seg.StartMs)
+			if durMs > maxAudioDropDurationMs || effectiveRuneCount(seg.Text) > maxAudioDropEffectiveChars {
+				res.Rejected++
+				res.Segments = append(res.Segments, buildUntouchedAudioSegment(seg))
+				continue
+			}
+			res.Dropped++
+			res.StructuralChanged = true
+
+		default:
+			res.Rejected++
+			res.Segments = append(res.Segments, buildUntouchedAudioSegment(seg))
+		}
+	}
+
+	// Guard against dropping every segment in the asset/window to zero rows.
+	if !opts.AllowDropAll && len(window) > 0 && len(res.Segments) == 0 {
+		res.Rejected += res.Dropped
+		res.Dropped = 0
+		res.Segments = make([]db.TranscriptSegment, len(window))
+		for i, seg := range window {
+			res.Segments[i] = buildUntouchedAudioSegment(seg)
+		}
+		res.StructuralChanged = res.SplitSources > 0 || res.SpeakerFixed > 0 || res.Dropped > 0
+	}
+
+	res.NextSpeakerNum = nextSpeakerNum
+	return res
 }
