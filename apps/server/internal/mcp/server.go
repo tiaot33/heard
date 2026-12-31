@@ -22,6 +22,20 @@ type getSessionOverviewArgs struct {
 	SessionID string `json:"session_id" jsonschema:"Target session ID"`
 }
 
+// mcpTranscriptPageOutput mirrors service.TranscriptPageOutput without
+// raw_sources so MCP OutputSchema and tool responses stay compact and never
+// expose HTTP-only raw source maps.
+type mcpTranscriptPageOutput struct {
+	SessionID  string                    `json:"session_id"`
+	StartedAt  string                    `json:"started_at,omitempty"`
+	Entries    []service.TranscriptEntry `json:"entries"`
+	Page       int                       `json:"page"`
+	TotalPages int                       `json:"total_pages"`
+	HasMore    bool                      `json:"has_more"`
+	NextPage   *int                      `json:"next_page,omitempty"`
+	NextFromMs *int64                    `json:"next_from_ms,omitempty"`
+}
+
 const proposeEditInputSchemaJSON = `{
   "type": "object",
   "additionalProperties": false,
@@ -227,9 +241,19 @@ func newServer(svc *service.Service, logger *slog.Logger) *sdkmcp.Server {
 		Name:        "get_transcript_page",
 		Description: "Fetch a paginated slice (200-500 runes per page) of verbatim transcript segments with resolved speaker names, original speaker labels, millisecond offsets, and wall-clock start_at/end_at timestamps.",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.GetTranscriptPageInput) (*sdkmcp.CallToolResult, service.TranscriptPageOutput, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.GetTranscriptPageInput) (*sdkmcp.CallToolResult, mcpTranscriptPageOutput, error) {
+		in.IncludeRawSources = false
 		out, err := svc.GetTranscriptPage(ctx, in)
-		return nil, out, sanitizeToolError(logger, "get_transcript_page", err)
+		return nil, mcpTranscriptPageOutput{
+			SessionID:  out.SessionID,
+			StartedAt:  out.StartedAt,
+			Entries:    out.Entries,
+			Page:       out.Page,
+			TotalPages: out.TotalPages,
+			HasMore:    out.HasMore,
+			NextPage:   out.NextPage,
+			NextFromMs: out.NextFromMs,
+		}, sanitizeToolError(logger, "get_transcript_page", err)
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{

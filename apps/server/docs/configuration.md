@@ -119,8 +119,8 @@
 | `correction.seed` | `HEARD_LLM_CORRECT_SEED` | `--llm-correct-seed` | `int \| "omit"` | 留空继承 `llm.seed` | 取值同 `llm.seed`；填 `"omit"` 可清除继承值 |
 | `correction.timeout` | `HEARD_LLM_CORRECT_TIMEOUT` | `--llm-correct-timeout` | `duration` | 留空继承 `llm.timeout` | 须 `>= 0`；显式设为 `"0s"` 表示回退默认 `3m` |
 | `correction.max_window_tokens` | `HEARD_CORRECTION_MAX_WINDOW_TOKENS` | `--correction-max-window-tokens` | `int` | `32000` | 须 `> 0`；单次校对窗口估算 Prompt Token 上限 |
-| `correction.audio_grounded` | `HEARD_CORRECTION_AUDIO_GROUNDED` | `--correction-audio-grounded` | `bool` | `false` | 开启后按固定 4 分钟连续窗口将原声编码为 16 kHz 单声道 Ogg Opus（`libopus`）；`openai_compat` 走 `input_audio`（`format: "ogg"`），`gemini` 原生走 `inlineData`（`audio/ogg`），锁定时间轴与说话人 ID，仅写 `corrected_text`，请求失败时无损保留上游 ASR 逐字稿 |
-| `correction.audio_mode` | `HEARD_CORRECTION_AUDIO_MODE` | `--correction-audio-mode` | `string` | `"auto"` | 可选 `auto` \| `manual`；仅在 `correction.audio_grounded: true` 时生效：`auto` 对所有会话自动附带音频校准，`manual` 在自动流水线中保持纯文本校对，仅在 Web 管理台点击「重跑校对」时按需附带音频触发 |
+| `correction.audio_grounded` | `HEARD_CORRECTION_AUDIO_GROUNDED` | `--correction-audio-grounded` | `bool` | `false` | 开启后按固定 4 分钟连续窗口将原声编码为 16 kHz 单声道 Ogg Opus（`libopus`）；`openai_compat`（官方 `openai-go/v3`）走 `input_audio`（`format: "ogg"`），`gemini`（官方 `google.golang.org/genai` AI Studio）原生走 `inlineData`（`audio/ogg`）+ `ResponseJsonSchema` 强约束与分模态精准计费。两端共用锚点驱动的 `ops` 协议（支持整句 `rewrite`、多人粘连 `split`、说话人纠偏与短幻觉 `drop`），基于不可变 `raw_transcript_segments` 底稿幂等覆写活跃层并联动并发安全声纹自愈；请求失败时无损保留上游 ASR 逐字稿 |
+| `correction.audio_mode` | `HEARD_CORRECTION_AUDIO_MODE` | `--correction-audio-mode` | `string` | `"auto"` | 可选 `auto` \| `manual`；仅在 `correction.audio_grounded: true` 时生效：`auto` 对所有会话自动附带音频精校，`manual` 在自动流水线中保持纯文本稀疏校对，仅在 Web 管理台点击「音频精校」时按需附带音频触发（存在手动编辑时会弹覆盖二次确认） |
 
 ### 2.9 `pipeline`（后台流水线调度）
 

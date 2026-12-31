@@ -2073,6 +2073,12 @@ func (s *Store) LoadSessionTranscriptForFinalize(ctx context.Context, jobID, lea
 	return snap, nil
 }
 
+// ReindexTranscriptSegmentsTx renumbers active transcript_segments.seq
+// monotonically (0..N-1) in canonical chronological order inside an active tx.
+func ReindexTranscriptSegmentsTx(ctx context.Context, tx *sql.Tx, sessionID string) error {
+	return reindexTranscriptSegmentsTx(ctx, tx, sessionID)
+}
+
 func reindexTranscriptSegmentsTx(ctx context.Context, tx *sql.Tx, sessionID string) error {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, seq
@@ -3461,6 +3467,53 @@ func (s *Store) ListRawSessionTranscriptSegments(ctx context.Context, sessionID 
 	return out, rows.Err()
 }
 
+// HasRawTranscriptSegments reports whether immutable raw_transcript_segments
+// rows exist for the given session.
+func (s *Store) HasRawTranscriptSegments(ctx context.Context, sessionID string) (bool, error) {
+	var exists bool
+	if err := s.reader.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM raw_transcript_segments WHERE session_id = ?)
+	`, strings.TrimSpace(sessionID)).Scan(&exists); err != nil {
+		return false, fmt.Errorf("check raw_transcript_segments existence (%s): %w", sessionID, err)
+	}
+	return exists, nil
+}
+
+// ComputeSessionStructureSignatureTx hashes active segment structural fields
+// (asset_id, seq, speaker_label, channel, start_ms, end_ms, words_json) without
+// autoincrement row IDs, so callers can detect whether a restore or edit changed
+// speaker attribution, segment boundaries, or word alignments.
+func ComputeSessionStructureSignatureTx(ctx context.Context, tx *sql.Tx, sessionID string) (string, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT asset_id, seq, speaker_label, channel, start_ms, end_ms, COALESCE(words_json, '')
+		FROM transcript_segments
+		WHERE session_id = ?
+		ORDER BY seq ASC, id ASC
+	`, sessionID)
+	if err != nil {
+		return "", fmt.Errorf("query transcript segments for structure signature (%s): %w", sessionID, err)
+	}
+	defer rows.Close()
+
+	h := sha256.New()
+	for rows.Next() {
+		var (
+			assetID, speakerLabel, channel, wordsJSON string
+			seq                                       int
+			startMs, endMs                            int64
+		)
+		if err := rows.Scan(&assetID, &seq, &speakerLabel, &channel, &startMs, &endMs, &wordsJSON); err != nil {
+			return "", fmt.Errorf("scan transcript segment for structure signature: %w", err)
+		}
+		fmt.Fprintf(h, "%s\x00%d\x00%s\x00%s\x00%d\x00%d\x00%s\n",
+			assetID, seq, speakerLabel, channel, startMs, endMs, wordsJSON)
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("iterate transcript segments for structure signature: %w", err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // GetRawSegmentsByIDs fetches raw_transcript_segments by IDs (optionally scoped
 // to sessionID when non-empty) and returns them keyed by raw segment ID.
 func (s *Store) GetRawSegmentsByIDs(ctx context.Context, sessionID string, ids []int64) (map[int64]TranscriptSegment, error) {
@@ -4002,6 +4055,12 @@ func (s *Store) ReplaceSessionAssetsRefinedSegments(
 	return snap, nil
 }
 
+// SplitSpeakerPrefixAndNum parses canonical speaker labels (including multi-chunk
+// / window prefixes such as c1_spk_2 or w0_spk_3) into prefix and numeric suffix.
+func SplitSpeakerPrefixAndNum(label string) (prefix string, num int, ok bool) {
+	return splitSpeakerPrefixAndNum(label)
+}
+
 func splitSpeakerPrefixAndNum(label string) (prefix string, num int, ok bool) {
 	s := strings.TrimSpace(label)
 	if s == "" || s == SelfSpeakerLabel {
@@ -4200,6 +4259,273 @@ func resolveAllocatedSpeakerCollisionsTx(
 	return remaps, nil
 }
 
+// ReconcileStatsResult summarizes speaker/stats updates performed by
+// ReconcileSessionStatsAndSpeakersTx.
+type ReconcileStatsResult struct {
+	StatsJSON              string
+	SegmentCount           int
+	DetachedVerifiedCount  int
+	RemovedUnconfirmedTags []string
+}
+
+// ReconcileSessionStatsAndSpeakersTx reloads active transcript_segments for
+// sessionID, runs recomputeStats (typically wrapping stats.Aggregate), updates
+// session_speakers (preserving confirmed bindings and detaching zero-turn
+// verified=1 embeddings instead of deleting them), cleans up unconfirmed
+// zero-turn embeddings/drafts, and persists sessions.stats_json.
+func ReconcileSessionStatsAndSpeakersTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	sessionID string,
+	recomputeStats func(durationMs int64, segs []TranscriptSegment) (statsJSON string, speakers []SessionSpeaker, err error),
+	nowStr string,
+) (ReconcileStatsResult, error) {
+	res := ReconcileStatsResult{
+		RemovedUnconfirmedTags: []string{},
+	}
+	var (
+		sessDurationMs int64
+		curStatsJSON   string
+	)
+	if err := tx.QueryRowContext(ctx, `
+		SELECT duration_ms, stats_json FROM sessions WHERE id = ?
+	`, sessionID).Scan(&sessDurationMs, &curStatsJSON); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return res, sql.ErrNoRows
+		}
+		return res, fmt.Errorf("load session %s for stats reconcile: %w", sessionID, err)
+	}
+
+	segRows, err := tx.QueryContext(ctx, `
+		SELECT id, session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms,
+		       text, corrected_text, confidence, COALESCE(words_json, ''),
+		       source_raw_id, refinement_kind, manual_edited, created_at
+		FROM transcript_segments
+		WHERE session_id = ?
+		ORDER BY seq ASC, id ASC
+	`, sessionID)
+	if err != nil {
+		return res, fmt.Errorf("reload active segments for stats reconcile (%s): %w", sessionID, err)
+	}
+	var activeSegs []TranscriptSegment
+	for segRows.Next() {
+		var (
+			seg             TranscriptSegment
+			manualEditedInt int
+		)
+		if err := segRows.Scan(
+			&seg.ID, &seg.SessionID, &seg.AssetID, &seg.Seq, &seg.SpeakerLabel, &seg.Channel,
+			&seg.StartMs, &seg.EndMs, &seg.Text, &seg.CorrectedText, &seg.Confidence, &seg.WordsJSON,
+			&seg.SourceRawID, &seg.RefinementKind, &manualEditedInt, &seg.CreatedAt,
+		); err != nil {
+			_ = segRows.Close()
+			return res, fmt.Errorf("scan active segment for stats reconcile: %w", err)
+		}
+		seg.ManualEdited = manualEditedInt != 0
+		activeSegs = append(activeSegs, seg)
+	}
+	if err := segRows.Err(); err != nil {
+		_ = segRows.Close()
+		return res, fmt.Errorf("iterate active segments for stats reconcile: %w", err)
+	}
+	if err := segRows.Close(); err != nil {
+		return res, fmt.Errorf("close active segments for stats reconcile: %w", err)
+	}
+	res.SegmentCount = len(activeSegs)
+	res.StatsJSON = curStatsJSON
+
+	if recomputeStats == nil {
+		return res, nil
+	}
+
+	statsJSON, computedSpeakers, err := recomputeStats(sessDurationMs, activeSegs)
+	if err != nil {
+		return res, fmt.Errorf("recompute stats (%s): %w", sessionID, err)
+	}
+	nextStatsJSON := cmp.Or(statsJSON, "{}")
+	res.StatsJSON = nextStatsJSON
+
+	type existingSpeaker struct {
+		speakerID        sql.NullString
+		displayName      string
+		resolutionSource string
+		confidence       float64
+		confirmedAt      string
+	}
+	existing := make(map[string]existingSpeaker)
+	spRows, err := tx.QueryContext(ctx, `
+		SELECT speaker_label, speaker_id, display_name, resolution_source, confidence, confirmed_at
+		FROM session_speakers
+		WHERE session_id = ?
+	`, sessionID)
+	if err != nil {
+		return res, fmt.Errorf("load existing session_speakers (%s): %w", sessionID, err)
+	}
+	for spRows.Next() {
+		var (
+			lbl string
+			es  existingSpeaker
+		)
+		if err := spRows.Scan(&lbl, &es.speakerID, &es.displayName, &es.resolutionSource, &es.confidence, &es.confirmedAt); err != nil {
+			_ = spRows.Close()
+			return res, fmt.Errorf("scan existing session_speaker: %w", err)
+		}
+		existing[lbl] = es
+	}
+	if err := spRows.Err(); err != nil {
+		_ = spRows.Close()
+		return res, fmt.Errorf("iterate existing session_speakers: %w", err)
+	}
+	if err := spRows.Close(); err != nil {
+		return res, fmt.Errorf("close existing session_speakers: %w", err)
+	}
+
+	activeComputed := make(map[string]SessionSpeaker, len(computedSpeakers))
+	for _, sp := range computedSpeakers {
+		lbl := strings.TrimSpace(sp.SpeakerLabel)
+		if lbl == "" || sp.TurnCount <= 0 {
+			continue
+		}
+		sp.SpeakerLabel = lbl
+		activeComputed[lbl] = sp
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_speakers WHERE session_id = ?`, sessionID); err != nil {
+		return res, fmt.Errorf("clear session_speakers (%s): %w", sessionID, err)
+	}
+
+	var selfSpeaker *Speaker
+	if _, hasSelf := activeComputed[SelfSpeakerLabel]; hasSelf {
+		sObj, err := EnsureSelfSpeakerTx(ctx, tx, nowStr)
+		if err != nil {
+			return res, err
+		}
+		selfSpeaker = &sObj
+	}
+
+	insSpStmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO session_speakers (
+			session_id, speaker_label, speaker_id, display_name,
+			talk_duration_ms, turn_count, talk_ratio,
+			resolution_source, confidence, confirmed_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`)
+	if err != nil {
+		return res, fmt.Errorf("prepare session_speakers insert: %w", err)
+	}
+	defer insSpStmt.Close()
+
+	for _, lbl := range slices.Sorted(maps.Keys(activeComputed)) {
+		sp := activeComputed[lbl]
+		displayName := sp.DisplayName
+		resolutionSource := sp.ResolutionSource
+		confidence := sp.Confidence
+		confirmedAt := sp.ConfirmedAt
+		var speakerID any
+		if sp.SpeakerID != "" {
+			speakerID = sp.SpeakerID
+		}
+		if prev, ok := existing[lbl]; ok {
+			if prev.displayName != "" {
+				displayName = prev.displayName
+			}
+			if prev.speakerID.Valid && speakerID == nil {
+				speakerID = prev.speakerID.String
+			}
+			if prev.resolutionSource != "" && resolutionSource == "" {
+				resolutionSource = prev.resolutionSource
+			}
+			if prev.confidence > 0 && confidence == 0 {
+				confidence = prev.confidence
+			}
+			if prev.confirmedAt != "" && confirmedAt == "" {
+				confirmedAt = prev.confirmedAt
+			}
+		}
+		if lbl == SelfSpeakerLabel && selfSpeaker != nil {
+			speakerID = selfSpeaker.ID
+			displayName = cmp.Or(selfSpeaker.DisplayName, SelfDisplayName)
+			resolutionSource = "dual_track"
+			confidence = 1.0
+			if confirmedAt == "" {
+				confirmedAt = nowStr
+			}
+		}
+		if _, err := insSpStmt.ExecContext(ctx,
+			sessionID, lbl, speakerID, displayName,
+			sp.TalkDurationMs, sp.TurnCount, sp.TalkRatio,
+			resolutionSource, confidence, confirmedAt, nowStr,
+		); err != nil {
+			return res, fmt.Errorf("insert session_speaker %q: %w", lbl, err)
+		}
+	}
+
+	// Handle previously present speaker labels whose turn_count dropped to 0.
+	removedUnconfirmed := make(map[string]bool)
+	for _, lbl := range slices.Sorted(maps.Keys(existing)) {
+		if _, stillActive := activeComputed[lbl]; stillActive {
+			continue
+		}
+		prev := existing[lbl]
+
+		// Detach verified=1 voiceprint samples (session_id=NULL) so confirmed
+		// gallery prototypes are never destroyed when a label's turns reach 0.
+		detachRes, err := tx.ExecContext(ctx, `
+			UPDATE speaker_embeddings
+			SET session_id = NULL,
+			    sample_start_ms = 0,
+			    sample_end_ms = 0
+			WHERE session_id = ? AND speaker_label = ? AND verified = 1
+		`, sessionID, lbl)
+		if err != nil {
+			return res, fmt.Errorf("detach verified embeddings for zero-turn speaker %q: %w", lbl, err)
+		}
+		if n, _ := detachRes.RowsAffected(); n > 0 {
+			res.DetachedVerifiedCount += int(n)
+		}
+
+		if strings.TrimSpace(prev.confirmedAt) != "" {
+			var speakerID any
+			if prev.speakerID.Valid {
+				speakerID = prev.speakerID.String
+			}
+			if _, err := insSpStmt.ExecContext(ctx,
+				sessionID, lbl, speakerID, prev.displayName,
+				0, 0, 0.0,
+				prev.resolutionSource, prev.confidence, prev.confirmedAt, nowStr,
+			); err != nil {
+				return res, fmt.Errorf("preserve confirmed zero-turn speaker %q: %w", lbl, err)
+			}
+			continue
+		}
+
+		removedUnconfirmed[lbl] = true
+		res.RemovedUnconfirmedTags = append(res.RemovedUnconfirmedTags, lbl)
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM speaker_embeddings
+			WHERE session_id = ? AND speaker_label = ? AND verified = 0
+		`, sessionID, lbl); err != nil {
+			return res, fmt.Errorf("delete unverified embeddings for removed speaker %q: %w", lbl, err)
+		}
+	}
+
+	if len(removedUnconfirmed) > 0 {
+		if err := deletePendingRenameDraftsForLabelsTx(ctx, tx, sessionID, removedUnconfirmed); err != nil {
+			return res, err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE sessions
+		SET stats_json = ?,
+		    updated_at = ?
+		WHERE id = ?
+	`, nextStatsJSON, nowStr, sessionID); err != nil {
+		return res, fmt.Errorf("update sessions.stats_json (%s): %w", sessionID, err)
+	}
+	return res, nil
+}
+
 // RestoreSessionRawTranscript atomically restores a session's active
 // transcript_segments from immutable raw_transcript_segments (or clears legacy
 // corrected_text/manual_edited idempotently when no raw snapshot exists yet).
@@ -4220,358 +4546,168 @@ func (s *Store) RestoreSessionRawTranscript(
 	}
 	nowStr := FormatTimestamp(now.UTC())
 
+	var res RestoreSessionRawResult
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var txErr error
+		res, txErr = RestoreSessionRawTranscriptTx(ctx, tx, sessionID, recomputeStats, nowStr)
+		return txErr
+	})
+	if err != nil {
+		return RestoreSessionRawResult{}, err
+	}
+	return res, nil
+}
+
+// RestoreSessionRawTranscriptTx performs the atomic raw-transcript restore
+// inside an existing WriteTx so callers (such as Service.RestoreSessionRawTranscript)
+// can compose active-job checks, voiceprint resets, and semantic chunk rebuilds
+// in the same transaction.
+func RestoreSessionRawTranscriptTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	sessionID string,
+	recomputeStats func(durationMs int64, segs []TranscriptSegment) (statsJSON string, speakers []SessionSpeaker, err error),
+	nowStr string,
+) (RestoreSessionRawResult, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return RestoreSessionRawResult{}, &ValidationError{Msg: "session_id is required"}
+	}
+	if strings.TrimSpace(nowStr) == "" {
+		nowStr = FormatTimestamp(time.Now().UTC())
+	}
+
 	res := RestoreSessionRawResult{
 		SessionID:              sessionID,
 		RemovedUnconfirmedTags: []string{},
 	}
 
-	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
-		var (
-			sessDurationMs int64
-			curStatsJSON   string
-		)
-		if err := tx.QueryRowContext(ctx, `
-			SELECT duration_ms, stats_json FROM sessions WHERE id = ?
-		`, sessionID).Scan(&sessDurationMs, &curStatsJSON); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return sql.ErrNoRows
-			}
-			return fmt.Errorf("load session %s for raw restore: %w", sessionID, err)
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, sessionID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return RestoreSessionRawResult{}, sql.ErrNoRows
 		}
+		return RestoreSessionRawResult{}, fmt.Errorf("load session %s for raw restore: %w", sessionID, err)
+	}
 
-		rawRows, err := tx.QueryContext(ctx, `
-			SELECT id, session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, COALESCE(words_json, ''), created_at
-			FROM raw_transcript_segments
-			WHERE session_id = ?
-			ORDER BY start_ms ASC, end_ms ASC, channel ASC, seq ASC, id ASC
-		`, sessionID)
-		if err != nil {
-			return fmt.Errorf("load raw_transcript_segments for restore (%s): %w", sessionID, err)
-		}
-		var raws []TranscriptSegment
-		for rawRows.Next() {
-			var seg TranscriptSegment
-			if err := rawRows.Scan(
-				&seg.ID, &seg.SessionID, &seg.AssetID, &seg.Seq, &seg.SpeakerLabel, &seg.Channel,
-				&seg.StartMs, &seg.EndMs, &seg.Text, &seg.Confidence, &seg.WordsJSON, &seg.CreatedAt,
-			); err != nil {
-				_ = rawRows.Close()
-				return fmt.Errorf("scan raw_transcript_segments for restore: %w", err)
-			}
-			raws = append(raws, seg)
-		}
-		if err := rawRows.Err(); err != nil {
+	rawRows, err := tx.QueryContext(ctx, `
+		SELECT id, session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, COALESCE(words_json, ''), created_at
+		FROM raw_transcript_segments
+		WHERE session_id = ?
+		ORDER BY start_ms ASC, end_ms ASC, channel ASC, seq ASC, id ASC
+	`, sessionID)
+	if err != nil {
+		return RestoreSessionRawResult{}, fmt.Errorf("load raw_transcript_segments for restore (%s): %w", sessionID, err)
+	}
+	var raws []TranscriptSegment
+	for rawRows.Next() {
+		var seg TranscriptSegment
+		if err := rawRows.Scan(
+			&seg.ID, &seg.SessionID, &seg.AssetID, &seg.Seq, &seg.SpeakerLabel, &seg.Channel,
+			&seg.StartMs, &seg.EndMs, &seg.Text, &seg.Confidence, &seg.WordsJSON, &seg.CreatedAt,
+		); err != nil {
 			_ = rawRows.Close()
-			return fmt.Errorf("iterate raw_transcript_segments for restore: %w", err)
+			return RestoreSessionRawResult{}, fmt.Errorf("scan raw_transcript_segments for restore: %w", err)
 		}
-		if err := rawRows.Close(); err != nil {
-			return fmt.Errorf("close raw_transcript_segments for restore: %w", err)
+		raws = append(raws, seg)
+	}
+	if err := rawRows.Err(); err != nil {
+		_ = rawRows.Close()
+		return RestoreSessionRawResult{}, fmt.Errorf("iterate raw_transcript_segments for restore: %w", err)
+	}
+	if err := rawRows.Close(); err != nil {
+		return RestoreSessionRawResult{}, fmt.Errorf("close raw_transcript_segments for restore: %w", err)
+	}
+
+	if len(raws) > 0 {
+		rawAssetSet := make(map[string]bool)
+		var rawAssetIDs []string
+		for _, r := range raws {
+			if !rawAssetSet[r.AssetID] {
+				rawAssetSet[r.AssetID] = true
+				rawAssetIDs = append(rawAssetIDs, r.AssetID)
+			}
 		}
-
-		if len(raws) > 0 {
-			rawAssetSet := make(map[string]bool)
-			var rawAssetIDs []string
-			for _, r := range raws {
-				if !rawAssetSet[r.AssetID] {
-					rawAssetSet[r.AssetID] = true
-					rawAssetIDs = append(rawAssetIDs, r.AssetID)
-				}
-			}
-			slices.Sort(rawAssetIDs)
-			for _, aid := range rawAssetIDs {
-				if _, err := tx.ExecContext(ctx, `
-					DELETE FROM transcript_segments
-					WHERE session_id = ? AND asset_id = ?
-				`, sessionID, aid); err != nil {
-					return fmt.Errorf("delete active segments for raw restore (asset=%s): %w", aid, err)
-				}
-			}
-
-			insStmt, err := tx.PrepareContext(ctx, `
-				INSERT INTO transcript_segments (
-					session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms,
-					text, corrected_text, confidence, words_json,
-					source_raw_id, refinement_kind, manual_edited, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, '', 0, ?)
-			`)
-			if err != nil {
-				return fmt.Errorf("prepare raw restore segment insert: %w", err)
-			}
-			defer insStmt.Close()
-
-			for _, r := range raws {
-				if _, err := insStmt.ExecContext(ctx,
-					sessionID, r.AssetID, r.Seq, r.SpeakerLabel, r.Channel,
-					r.StartMs, r.EndMs, r.Text, r.Confidence, r.WordsJSON,
-					r.ID, r.CreatedAt,
-				); err != nil {
-					return fmt.Errorf("insert restored raw segment %d: %w", r.ID, err)
-				}
-			}
-
-			// Also clear any legacy edits on unsnapshotted sibling assets if present.
+		slices.Sort(rawAssetIDs)
+		for _, aid := range rawAssetIDs {
 			if _, err := tx.ExecContext(ctx, `
-				UPDATE transcript_segments
-				SET corrected_text = '', refinement_kind = '', manual_edited = 0
-				WHERE session_id = ?
-				  AND source_raw_id = 0
-				  AND (corrected_text != '' OR refinement_kind != '' OR manual_edited != 0)
-			`, sessionID); err != nil {
-				return fmt.Errorf("clear unsnapshotted legacy edits during restore: %w", err)
-			}
-
-			if err := reindexTranscriptSegmentsTx(ctx, tx, sessionID); err != nil {
-				return err
-			}
-			res.RestoredFromRaw = true
-		} else {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE transcript_segments
-				SET corrected_text = '', refinement_kind = '', manual_edited = 0
-				WHERE session_id = ?
-				  AND (corrected_text != '' OR refinement_kind != '' OR manual_edited != 0)
-			`, sessionID); err != nil {
-				return fmt.Errorf("clear legacy corrected_text during restore (%s): %w", sessionID, err)
+				DELETE FROM transcript_segments
+				WHERE session_id = ? AND asset_id = ?
+			`, sessionID, aid); err != nil {
+				return RestoreSessionRawResult{}, fmt.Errorf("delete active segments for raw restore (asset=%s): %w", aid, err)
 			}
 		}
 
-		// Reload restored active segments for deterministic stats recomputation.
-		segRows, err := tx.QueryContext(ctx, `
-			SELECT id, session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms,
-			       text, corrected_text, confidence, COALESCE(words_json, ''),
-			       source_raw_id, refinement_kind, manual_edited, created_at
-			FROM transcript_segments
-			WHERE session_id = ?
-			ORDER BY seq ASC, id ASC
-		`, sessionID)
+		insStmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO transcript_segments (
+				session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms,
+				text, corrected_text, confidence, words_json,
+				source_raw_id, refinement_kind, manual_edited, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, '', 0, ?)
+		`)
 		if err != nil {
-			return fmt.Errorf("reload restored segments (%s): %w", sessionID, err)
+			return RestoreSessionRawResult{}, fmt.Errorf("prepare raw restore segment insert: %w", err)
 		}
-		var restoredSegs []TranscriptSegment
-		for segRows.Next() {
-			var (
-				seg             TranscriptSegment
-				manualEditedInt int
-			)
-			if err := segRows.Scan(
-				&seg.ID, &seg.SessionID, &seg.AssetID, &seg.Seq, &seg.SpeakerLabel, &seg.Channel,
-				&seg.StartMs, &seg.EndMs, &seg.Text, &seg.CorrectedText, &seg.Confidence, &seg.WordsJSON,
-				&seg.SourceRawID, &seg.RefinementKind, &manualEditedInt, &seg.CreatedAt,
+		defer insStmt.Close()
+
+		for _, r := range raws {
+			if _, err := insStmt.ExecContext(ctx,
+				sessionID, r.AssetID, r.Seq, r.SpeakerLabel, r.Channel,
+				r.StartMs, r.EndMs, r.Text, r.Confidence, r.WordsJSON,
+				r.ID, r.CreatedAt,
 			); err != nil {
-				_ = segRows.Close()
-				return fmt.Errorf("scan restored segment: %w", err)
-			}
-			seg.ManualEdited = manualEditedInt != 0
-			restoredSegs = append(restoredSegs, seg)
-		}
-		if err := segRows.Err(); err != nil {
-			_ = segRows.Close()
-			return fmt.Errorf("iterate restored segments: %w", err)
-		}
-		if err := segRows.Close(); err != nil {
-			return fmt.Errorf("close restored segments: %w", err)
-		}
-		res.SegmentCount = len(restoredSegs)
-
-		nextStatsJSON := curStatsJSON
-		if recomputeStats != nil {
-			statsJSON, computedSpeakers, err := recomputeStats(sessDurationMs, restoredSegs)
-			if err != nil {
-				return fmt.Errorf("recompute stats for raw restore (%s): %w", sessionID, err)
-			}
-			nextStatsJSON = cmp.Or(statsJSON, "{}")
-
-			type existingSpeaker struct {
-				speakerID        sql.NullString
-				displayName      string
-				resolutionSource string
-				confidence       float64
-				confirmedAt      string
-			}
-			existing := make(map[string]existingSpeaker)
-			spRows, err := tx.QueryContext(ctx, `
-				SELECT speaker_label, speaker_id, display_name, resolution_source, confidence, confirmed_at
-				FROM session_speakers
-				WHERE session_id = ?
-			`, sessionID)
-			if err != nil {
-				return fmt.Errorf("load existing session_speakers for restore (%s): %w", sessionID, err)
-			}
-			for spRows.Next() {
-				var (
-					lbl string
-					es  existingSpeaker
-				)
-				if err := spRows.Scan(&lbl, &es.speakerID, &es.displayName, &es.resolutionSource, &es.confidence, &es.confirmedAt); err != nil {
-					_ = spRows.Close()
-					return fmt.Errorf("scan existing session_speaker for restore: %w", err)
-				}
-				existing[lbl] = es
-			}
-			if err := spRows.Err(); err != nil {
-				_ = spRows.Close()
-				return fmt.Errorf("iterate existing session_speakers for restore: %w", err)
-			}
-			if err := spRows.Close(); err != nil {
-				return fmt.Errorf("close existing session_speakers for restore: %w", err)
-			}
-
-			activeComputed := make(map[string]SessionSpeaker, len(computedSpeakers))
-			for _, sp := range computedSpeakers {
-				lbl := strings.TrimSpace(sp.SpeakerLabel)
-				if lbl == "" || sp.TurnCount <= 0 {
-					continue
-				}
-				sp.SpeakerLabel = lbl
-				activeComputed[lbl] = sp
-			}
-
-			if _, err := tx.ExecContext(ctx, `DELETE FROM session_speakers WHERE session_id = ?`, sessionID); err != nil {
-				return fmt.Errorf("clear session_speakers for restore (%s): %w", sessionID, err)
-			}
-
-			var selfSpeaker *Speaker
-			if _, hasSelf := activeComputed[SelfSpeakerLabel]; hasSelf {
-				sObj, err := EnsureSelfSpeakerTx(ctx, tx, nowStr)
-				if err != nil {
-					return err
-				}
-				selfSpeaker = &sObj
-			}
-
-			insSpStmt, err := tx.PrepareContext(ctx, `
-				INSERT INTO session_speakers (
-					session_id, speaker_label, speaker_id, display_name,
-					talk_duration_ms, turn_count, talk_ratio,
-					resolution_source, confidence, confirmed_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`)
-			if err != nil {
-				return fmt.Errorf("prepare session_speakers restore insert: %w", err)
-			}
-			defer insSpStmt.Close()
-
-			for _, lbl := range slices.Sorted(maps.Keys(activeComputed)) {
-				sp := activeComputed[lbl]
-				displayName := sp.DisplayName
-				resolutionSource := sp.ResolutionSource
-				confidence := sp.Confidence
-				confirmedAt := sp.ConfirmedAt
-				var speakerID any
-				if sp.SpeakerID != "" {
-					speakerID = sp.SpeakerID
-				}
-				if prev, ok := existing[lbl]; ok {
-					if prev.displayName != "" {
-						displayName = prev.displayName
-					}
-					if prev.speakerID.Valid && speakerID == nil {
-						speakerID = prev.speakerID.String
-					}
-					if prev.resolutionSource != "" && resolutionSource == "" {
-						resolutionSource = prev.resolutionSource
-					}
-					if prev.confidence > 0 && confidence == 0 {
-						confidence = prev.confidence
-					}
-					if prev.confirmedAt != "" && confirmedAt == "" {
-						confirmedAt = prev.confirmedAt
-					}
-				}
-				if lbl == SelfSpeakerLabel && selfSpeaker != nil {
-					speakerID = selfSpeaker.ID
-					displayName = cmp.Or(selfSpeaker.DisplayName, SelfDisplayName)
-					resolutionSource = "dual_track"
-					confidence = 1.0
-					if confirmedAt == "" {
-						confirmedAt = nowStr
-					}
-				}
-				if _, err := insSpStmt.ExecContext(ctx,
-					sessionID, lbl, speakerID, displayName,
-					sp.TalkDurationMs, sp.TurnCount, sp.TalkRatio,
-					resolutionSource, confidence, confirmedAt, nowStr,
-				); err != nil {
-					return fmt.Errorf("insert restored session_speaker %q: %w", lbl, err)
-				}
-			}
-
-			// Handle previously present speaker labels whose turn_count dropped to 0.
-			removedUnconfirmed := make(map[string]bool)
-			for _, lbl := range slices.Sorted(maps.Keys(existing)) {
-				if _, stillActive := activeComputed[lbl]; stillActive {
-					continue
-				}
-				prev := existing[lbl]
-
-				// Detach verified=1 voiceprint samples (session_id=NULL) so confirmed
-				// gallery prototypes are never destroyed when a label's turns reach 0.
-				detachRes, err := tx.ExecContext(ctx, `
-					UPDATE speaker_embeddings
-					SET session_id = NULL,
-					    sample_start_ms = 0,
-					    sample_end_ms = 0
-					WHERE session_id = ? AND speaker_label = ? AND verified = 1
-				`, sessionID, lbl)
-				if err != nil {
-					return fmt.Errorf("detach verified embeddings for zero-turn speaker %q: %w", lbl, err)
-				}
-				if n, _ := detachRes.RowsAffected(); n > 0 {
-					res.DetachedVerifiedCount += int(n)
-				}
-
-				if strings.TrimSpace(prev.confirmedAt) != "" {
-					var speakerID any
-					if prev.speakerID.Valid {
-						speakerID = prev.speakerID.String
-					}
-					if _, err := insSpStmt.ExecContext(ctx,
-						sessionID, lbl, speakerID, prev.displayName,
-						0, 0, 0.0,
-						prev.resolutionSource, prev.confidence, prev.confirmedAt, nowStr,
-					); err != nil {
-						return fmt.Errorf("preserve confirmed zero-turn speaker %q: %w", lbl, err)
-					}
-					continue
-				}
-
-				removedUnconfirmed[lbl] = true
-				res.RemovedUnconfirmedTags = append(res.RemovedUnconfirmedTags, lbl)
-				if _, err := tx.ExecContext(ctx, `
-					DELETE FROM speaker_embeddings
-					WHERE session_id = ? AND speaker_label = ? AND verified = 0
-				`, sessionID, lbl); err != nil {
-					return fmt.Errorf("delete unverified embeddings for removed speaker %q: %w", lbl, err)
-				}
-			}
-
-			if len(removedUnconfirmed) > 0 {
-				if err := deletePendingRenameDraftsForLabelsTx(ctx, tx, sessionID, removedUnconfirmed); err != nil {
-					return err
-				}
+				return RestoreSessionRawResult{}, fmt.Errorf("insert restored raw segment %d: %w", r.ID, err)
 			}
 		}
 
+		// Also clear any legacy edits on unsnapshotted sibling assets if present.
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE sessions
-			SET stats_json = ?,
-			    refinement_summary_json = '',
-			    updated_at = ?
-			WHERE id = ?
-		`, nextStatsJSON, nowStr, sessionID); err != nil {
-			return fmt.Errorf("update session metadata after raw restore (%s): %w", sessionID, err)
+			UPDATE transcript_segments
+			SET corrected_text = '', refinement_kind = '', manual_edited = 0
+			WHERE session_id = ?
+			  AND source_raw_id = 0
+			  AND (corrected_text != '' OR refinement_kind != '' OR manual_edited != 0)
+		`, sessionID); err != nil {
+			return RestoreSessionRawResult{}, fmt.Errorf("clear unsnapshotted legacy edits during restore: %w", err)
 		}
 
-		participated, err := RecomputeSessionSelfParticipatedTx(ctx, tx, sessionID, "", nowStr)
-		if err != nil {
-			return err
+		if err := reindexTranscriptSegmentsTx(ctx, tx, sessionID); err != nil {
+			return RestoreSessionRawResult{}, err
 		}
-		res.SelfParticipated = participated
-		return nil
-	})
+		res.RestoredFromRaw = true
+	} else {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE transcript_segments
+			SET corrected_text = '', refinement_kind = '', manual_edited = 0
+			WHERE session_id = ?
+			  AND (corrected_text != '' OR refinement_kind != '' OR manual_edited != 0)
+		`, sessionID); err != nil {
+			return RestoreSessionRawResult{}, fmt.Errorf("clear legacy corrected_text during restore (%s): %w", sessionID, err)
+		}
+	}
+
+	recRes, err := ReconcileSessionStatsAndSpeakersTx(ctx, tx, sessionID, recomputeStats, nowStr)
 	if err != nil {
 		return RestoreSessionRawResult{}, err
 	}
+	res.SegmentCount = recRes.SegmentCount
+	res.DetachedVerifiedCount = recRes.DetachedVerifiedCount
+	res.RemovedUnconfirmedTags = recRes.RemovedUnconfirmedTags
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE sessions
+		SET refinement_summary_json = '',
+		    updated_at = ?
+		WHERE id = ?
+	`, nowStr, sessionID); err != nil {
+		return RestoreSessionRawResult{}, fmt.Errorf("clear refinement_summary_json after raw restore (%s): %w", sessionID, err)
+	}
+
+	participated, err := RecomputeSessionSelfParticipatedTx(ctx, tx, sessionID, "", nowStr)
+	if err != nil {
+		return RestoreSessionRawResult{}, err
+	}
+	res.SelfParticipated = participated
 	return res, nil
 }
 

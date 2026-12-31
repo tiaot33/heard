@@ -126,7 +126,7 @@ flowchart TD
     Route -->|"否 (含电脑双轨与常规单轨)"| TransJob
 
     TransJob --> ASR["3. 异步 transcribe 任务\n双轨: ffmpeg 拆单声道 Ogg Opus (纯静音左轨跳过 ASR)\n单轨/切片: <20m 单轨 Opus 0-ffmpeg 原件直发；长录音按 [source_offset_ms, source_end_ms] 截取单声道 Opus\n透传热词表 (OpenAI prompt / Deepgram keyterm)"]
-    ASR --> Corr["可选 LLM 稀疏词级校对\n仅写 corrected_text (单窗失败降级跳过)"]
+    ASR --> Corr["可选校对 / 音频精校\n纯文本: 稀疏校对写 corrected_text\n音频精校: 双 SDK 锚点驱动 ops (rewrite/split/drop)\n冻结不可变 raw_transcript_segments 底稿"]
     Corr --> Post["4. 终结阶段 (全部主切片完成后)\n语义切块 (300~500 字) -> Embedding 向量化\n统计聚合 -> 短片段轻量摘要 或 LLM 摘要与草稿"]
     Post --> DedupTx["5. 写事务内跨设备去重\n±5m 宽窗口混合词元锚点投票估计 Δt\n时间单调覆盖 + 窗外对话保护 + 左右轨竞争归属\n完全覆盖则标记 duplicate_of_session_id 无损折叠"]
 
@@ -156,7 +156,7 @@ flowchart TD
 | 分组 | 核心表 | 职责 |
 |---|---|---|
 | **音频与会话主干** | `raw_recordings`、`sessions`、`audio_assets` | 原始长录音档案、逻辑会话（含 `kind`、摘要、统计 JSON、`duplicate_of_session_id`、`dedup_dismissed`）及关联物理音频资产 |
-| **逐字稿与检索索引** | `transcript_segments`、`transcript_segments_fts`（FTS5 `trigram`）、`semantic_chunks`、`search_index_state` | 不可变原文 `text` 与校对稿 `corrected_text`、自动同步全文索引、语义切片与 float32 向量 BLOB、缓存递增版本号 |
+| **逐字稿与检索索引** | `raw_transcript_segments`、`transcript_segments`、`transcript_segments_fts`（FTS5 `trigram`）、`semantic_chunks`、`search_index_state` | 写一次不可变的原始 ASR 底稿表、支持精校拆分/换人/手动编辑溯源（`source_raw_id`/`refinement_kind`/`manual_edited`）的活跃层、自动同步全文索引、语义切片与 float32 向量 BLOB、缓存递增版本号 |
 | **说话人与声纹底库** | `speakers`、`session_speakers`、`speaker_embeddings`、`voiceprint_revocations` | 全局说话人（部分唯一索引确保仅一个 `is_self = 1` 规范本人）、会话级归属与置信度、多原型声纹向量（按 `model_id` 隔离并按上限淘汰）、已撤销样本黑名单 |
 | **审阅与热词** | `edit_drafts`、`hotwords` | AI/流水线/声纹提议的待审草稿（`rename_speaker`/`update_summary`/`update_title`）与个人 ASR 热词表 |
 | **任务与拉取同步** | `jobs`、`pull_sync_cursors`、`pull_sync_items` | 持久化异步任务队列（`slice`/`transcribe`/`voiceprint`）、带 CAS `version` 的增量拉取游标与外部 ID 去重记录 |
@@ -218,12 +218,15 @@ stateDiagram-v2
   - *放到 `apps/local-infer`*：强绑定重算力机器，纯云端 API 用户无法使用跨场认人；
   - *最终选择*：`voiceprint.mode: "auto"` 按环境自动启用，走 `heard-onnx-helper`（`cli` 模式按需拉起短命子进程算完即退，线程数由 `onnx.threads` 控制默认 `1`；可选 `http` 模式支持外部 Sidecar 免冷启动），并在统一 [Dockerfile](../Dockerfile)（`debian:bookworm-slim`）中内置 `heard-onnx-helper` 与经 SHA256 校验的 Silero VAD / WeSpeaker 模型，开箱即用。
 
-### 决策 3：原始逐字稿不可变，所有修订走 `edit_drafts` 审核流，校对另存 `corrected_text`
+### 决策 3：原始 ASR 逐字稿不可变（`raw_transcript_segments`），活跃层支持音频精校 `ops`、人工兜底与一键还原
 
-- **回应关注点**：防止 AI 幻觉或误操作破坏原始录音证据链。
+- **回应关注点**：既要允许带原声的多模态音频精校与人工纠偏纠正整句听糊、多人粘连与错标说话人，又要保证原始 ASR 证据链永不被破坏，且绝不污染 MCP 响应体积。
 - **备选方案与取舍**：
-  - *允许 MCP 直接修改会话标题/摘要/逐字稿*：风险不可逆；
-  - *最终选择*：`PATCH /api/v1/sessions/{id}` 显式禁止修改 `text`/`transcript`；LLM 稀疏校对仅写 `corrected_text`（Web 端可随时切换对比原文）；外部 AI 通过 `propose_edit` 提交带 diff 的待审草稿，经人审批后再应用。
+  - *允许 MCP 直接修改会话标题/摘要/逐字稿，或在活跃表就地覆盖*：一旦精校或手改出错无法无损回退；
+  - *最终选择*：
+    1. **双层存储与幂等基线**：ASR 最终定稿后将原始逐字稿冻结写入不可变 `raw_transcript_segments`（历史会话首次变更前惰性快照）；活跃层 `transcript_segments` 通过 `source_raw_id`、`refinement_kind` 与正交列 `manual_edited` 溯源，支持 Web 端 `POST /api/v1/sessions/{id}/transcript/restore-raw` 一键无损还原；重跑 `rerun_correct` 始终以不可变底稿为基线覆盖（不做三路合并，存在手动修改时 Web 端弹覆盖确认）。
+    2. **音频精校 `ops` 与双官方 SDK**：云端 LLM / 音频精校 / Embedding 统一经 `provider` 抽象对接官方 `github.com/openai/openai-go/v3`（`openai_compat`）与 `google.golang.org/genai`（`gemini` AI Studio），纯文本盲改保留原有稀疏护栏；音频精校走公共 `ops` 协议（`rewrite`/`split`/`drop`），复用 `transcriptsplit.SplitSegmentTimestamps`（优先 `words_json` 词级对齐，无对齐或已手改文本回退有效字数比例切分）与物理声道硬边界（双轨左轨 `[我]` 禁改人/拆句，右轨与单轨禁字面 `[我]`）。
+    3. **人工单句兜底与并发声纹自愈**：Web 控制台提供 `PATCH /api/v1/sessions/{id}/transcript/{seq}`（可选改字/改说话人，支持 `"__new__"` 分配规范 `spk_N`）与 `POST /api/v1/sessions/{id}/transcript/{seq}/split`（固定 2 段预切分契约，不传 UTF-16 `cursor_offset`）；结构性变动同事务重算统计、`session_speakers`、`self_participated`、FTS5、`semantic_chunks`（增量重算变动块向量），并通过 `ResetSessionVoiceprintAfterStructuralChangeTx` + `CancelJobLeases` 中止在途旧声纹、保护 `verified = 1` 底库样本并重提 `voiceprint`；外部 AI 仍须通过 `propose_edit` 提交待审草稿，且 `include_raw_sources` / `raw_sources` 严格限定为 Web HTTP 内部查询选项，绝不暴露进 MCP `get_transcript_page` Schema 或响应体。
 
 ### 决策 4：双轨回声串轨去重 + 全场景转写后文本锚点无损折叠
 

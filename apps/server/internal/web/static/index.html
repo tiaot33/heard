@@ -356,6 +356,22 @@
                   <div class="toolbar">
                     <button id="rerun-correct-btn" class="btn btn-ghost btn-sm" data-rerun-stage="correct" type="button">重跑校对</button>
                     <button id="rerun-summarize-btn" class="btn btn-ghost btn-sm" data-rerun-stage="summarize" type="button">重跑摘要</button>
+                    <button id="detail-restore-raw-btn" class="btn btn-ghost btn-sm hidden" type="button">还原原始转写</button>
+                  </div>
+                </div>
+                <div id="detail-refinement-summary" class="refinement-summary-bar hidden" role="status"></div>
+                <div id="detail-rerun-correct-confirm" class="confirm-bar hidden">
+                  <span id="detail-rerun-correct-confirm-text">当前会话包含手动编辑（改字、改说话人或手动拆句）。重新执行「音频精校」将以原始转写为基线重新生成并覆盖当前手动修改（不做三路合并），是否继续？</span>
+                  <div class="toolbar">
+                    <button id="detail-rerun-correct-confirm-btn" class="btn btn-danger btn-sm" type="button">确认覆盖并精校</button>
+                    <button id="detail-rerun-correct-cancel-btn" class="btn btn-ghost btn-sm" type="button">取消</button>
+                  </div>
+                </div>
+                <div id="detail-restore-raw-confirm" class="confirm-bar hidden">
+                  <span id="detail-restore-raw-confirm-text">确认将本场逐字稿完整还原为原始 ASR 转写？所有精校拆分、说话人纠偏与手动编辑将被清除，统计与原声跳转将同步回退。</span>
+                  <div class="toolbar">
+                    <button id="detail-restore-raw-confirm-btn" class="btn btn-danger btn-sm" type="button">确认还原原始转写</button>
+                    <button id="detail-restore-raw-cancel-btn" class="btn btn-ghost btn-sm" type="button">取消</button>
                   </div>
                 </div>
                 <div id="detail-echo-banner" class="echo-banner hidden" role="status">

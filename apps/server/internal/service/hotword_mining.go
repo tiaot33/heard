@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
@@ -54,12 +52,23 @@ func (s *Service) IgnoreHotwordSuggestion(ctx context.Context, term string) erro
 	return nil
 }
 
+type EditTranscriptSegmentInput struct {
+	CorrectedText *string
+	SpeakerLabel  *string
+}
+
 type EditTranscriptSegmentOutput struct {
-	SessionID           string `json:"session_id"`
-	Seq                 int    `json:"seq"`
-	Text                string `json:"text"`
-	RawText             string `json:"raw_text"`
-	ExtractedCandidates int    `json:"extracted_candidates,omitzero"`
+	SessionID           string                 `json:"session_id"`
+	Seq                 int                    `json:"seq"`
+	SpeakerLabel        string                 `json:"speaker_label"`
+	Speaker             string                 `json:"speaker,omitempty"`
+	Text                string                 `json:"text"`
+	RawText             string                 `json:"raw_text"`
+	RefinementKind      string                 `json:"refinement_kind,omitempty"`
+	ManualEdited        bool                   `json:"manual_edited,omitzero"`
+	ExtractedCandidates int                    `json:"extracted_candidates,omitzero"`
+	VoiceprintEnqueued  bool                   `json:"voiceprint_enqueued,omitzero"`
+	CancelledLeases     []db.CancelledJobLease `json:"-"`
 }
 
 // EditTranscriptSegment updates only transcript_segments.corrected_text (never mutating raw ASR text),
@@ -67,184 +76,68 @@ type EditTranscriptSegmentOutput struct {
 // segments (reusing embeddings for unchanged chunks and re-embedding only changed chunks),
 // and mines short replacement pairs into hotword_suggestions.
 func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, seq int, correctedText string) (EditTranscriptSegmentOutput, error) {
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
-		return EditTranscriptSegmentOutput{}, validationErrorf("session_id is required")
+	return s.EditTranscriptSegmentWithInput(ctx, sessionID, seq, EditTranscriptSegmentInput{
+		CorrectedText: &correctedText,
+	})
+}
+
+func (s *Service) reembedChangedChunks(ctx context.Context, sessionID string, chunksToEmbed []chunkToEmbed) {
+	if len(chunksToEmbed) == 0 || s.searcher == nil {
+		return
 	}
-	if seq < 0 {
-		return EditTranscriptSegmentOutput{}, validationErrorf("seq must be a non-negative integer")
+	embedder := s.searcher.CurrentEmbedder()
+	if embedder == nil {
+		return
 	}
-	if !utf8.ValidString(correctedText) {
-		return EditTranscriptSegmentOutput{}, validationErrorf("corrected_text must be valid UTF-8")
+	embCtx, cancel := context.WithTimeout(ctx, manualChunkReembedTimeout)
+	defer cancel()
+	texts := make([]string, len(chunksToEmbed))
+	for i, ch := range chunksToEmbed {
+		texts[i] = ch.text
 	}
-	trimmed := strings.TrimSpace(correctedText)
-	if trimmed == "" {
-		return EditTranscriptSegmentOutput{}, validationErrorf("corrected_text must not be empty")
+	embStart := time.Now()
+	embRes, embErr := embedder.Embed(embCtx, texts)
+	provName, modelName := resolveProviderIdentity(embedder)
+	status, errCode := provider.ClassifyUsageError(embErr)
+	latencyMs := embRes.Usage.LatencyMs
+	if latencyMs <= 0 {
+		latencyMs = time.Since(embStart).Milliseconds()
 	}
-	for _, r := range trimmed {
-		if unicode.IsControl(r) && r != '\n' && r != '\t' {
-			return EditTranscriptSegmentOutput{}, validationErrorf("corrected_text must not contain control characters")
-		}
-	}
-
-	nowStr := db.FormatTimestamp(s.now())
-	type touchedChunk struct {
-		id   string
-		text string
-	}
-	var (
-		out           EditTranscriptSegmentOutput
-		chunksToEmbed []touchedChunk
-	)
-
-	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		var hasActiveJob bool
-		if err := tx.QueryRowContext(ctx, `
-			SELECT EXISTS(
-				SELECT 1 FROM jobs
-				WHERE session_id = ?
-				  AND job_type != 'voiceprint'
-				  AND status IN ('queued', 'processing')
-			)
-		`, sessionID).Scan(&hasActiveJob); err != nil {
-			return fmt.Errorf("check active jobs before transcript edit: %w", err)
-		}
-		if hasActiveJob {
-			return fmt.Errorf("session %q has an active processing job; wait for processing to finish before editing transcript: %w", sessionID, ErrConflict)
-		}
-
-		var (
-			segID        int64
-			assetID      string
-			rawText      string
-			oldCorrected string
-		)
-		err := tx.QueryRowContext(ctx, `
-			SELECT id, asset_id, text, corrected_text
-			FROM transcript_segments
-			WHERE session_id = ? AND seq = ?
-			ORDER BY id ASC
-			LIMIT 1
-		`, sessionID, seq).Scan(&segID, &assetID, &rawText, &oldCorrected)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("transcript segment seq=%d in session %q: %w", seq, sessionID, ErrNotFound)
-		}
-		if err != nil {
-			return fmt.Errorf("load transcript segment %s/%d: %w", sessionID, seq, err)
-		}
-
-		// Lazily freeze pure ASR raw_transcript_segments before persisting manual text edits
-		// so one-click restore and refinement summary stay deterministic for legacy sessions too.
-		if err := db.EnsureAssetRawSnapshotTx(ctx, tx, sessionID, assetID); err != nil {
-			return err
-		}
-
-		beforeEffective := cmp.Or(strings.TrimSpace(oldCorrected), strings.TrimSpace(rawText))
-		nextStored := trimmed
-		if trimmed == strings.TrimSpace(rawText) {
-			nextStored = ""
-		}
-
-		// Keep refinement_kind untouched (e.g. preserving split badges) while setting orthogonal manual_edited = 1.
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE transcript_segments
-			SET corrected_text = ?,
-			    manual_edited = 1
-			WHERE id = ?
-		`, nextStored, segID); err != nil {
-			return fmt.Errorf("update transcript_segments.corrected_text %d: %w", segID, err)
-		}
-
-		if beforeEffective != trimmed {
-			rebuilt, err := rebuildSessionSemanticChunksTx(ctx, tx, sessionID, nowStr)
-			if err != nil {
-				return err
-			}
-			for _, ch := range rebuilt {
-				chunksToEmbed = append(chunksToEmbed, touchedChunk{id: ch.id, text: ch.text})
-			}
-		}
-
-		if _, _, err := db.RecomputeSessionRefinementSummaryTx(ctx, tx, sessionID, nowStr); err != nil {
-			return err
-		}
-
-		candidates := db.ExtractHotwordCandidatesFromDiff(beforeEffective, trimmed)
-		if len(candidates) > 0 {
-			if err := db.RecordCorrectionGlossaryHitsTx(ctx, tx, sessionID, candidates, nowStr); err != nil {
-				return err
-			}
-		}
-
-		out = EditTranscriptSegmentOutput{
-			SessionID:           sessionID,
-			Seq:                 seq,
-			Text:                trimmed,
-			RawText:             rawText,
-			ExtractedCandidates: len(candidates),
-		}
-		return nil
-	}); err != nil {
-		return EditTranscriptSegmentOutput{}, err
-	}
-
-	// Best-effort re-embedding of only the changed semantic chunks so semantic search
-	// reflects the edited text immediately without failing the save if embedder is offline.
-	if len(chunksToEmbed) > 0 && s.searcher != nil {
-		if embedder := s.searcher.CurrentEmbedder(); embedder != nil {
-			embCtx, cancel := context.WithTimeout(ctx, manualChunkReembedTimeout)
-			defer cancel()
-			texts := make([]string, len(chunksToEmbed))
+	s.RecordUsageEvent(ctx, db.UsageEvent{
+		SessionID:       sessionID,
+		Stage:           db.UsageStageEmbedding,
+		Provider:        cmp.Or(embRes.Usage.Provider, provName, "openai_compat"),
+		Model:           cmp.Or(embRes.Usage.Model, embRes.Model, modelName),
+		InputTokens:     embRes.Usage.InputTokens,
+		OutputTokens:    embRes.Usage.OutputTokens,
+		ReasoningTokens: embRes.Usage.ReasoningTokens,
+		CachedTokens:    embRes.Usage.CachedTokens,
+		LatencyMs:       latencyMs,
+		Status:          status,
+		ErrorCode:       errCode,
+	})
+	if embErr == nil && len(embRes.Vectors) == len(chunksToEmbed) {
+		_ = s.store.WriteTx(ctx, func(tx *sql.Tx) error {
 			for i, ch := range chunksToEmbed {
-				texts[i] = ch.text
+				vec := embRes.Vectors[i]
+				if len(vec) == 0 {
+					continue
+				}
+				blob := voiceprint.EncodeVectorBlob(vec)
+				if len(blob) == 0 {
+					continue
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE semantic_chunks
+					SET embedding_model = ?, embedding_dim = ?, embedding_blob = ?
+					WHERE id = ? AND text = ?
+				`, strings.TrimSpace(embRes.Model), len(vec), blob, ch.id, ch.text); err != nil {
+					return err
+				}
 			}
-			embStart := time.Now()
-			embRes, embErr := embedder.Embed(embCtx, texts)
-			provName, modelName := resolveProviderIdentity(embedder)
-			status, errCode := provider.ClassifyUsageError(embErr)
-			latencyMs := embRes.Usage.LatencyMs
-			if latencyMs <= 0 {
-				latencyMs = time.Since(embStart).Milliseconds()
-			}
-			s.RecordUsageEvent(ctx, db.UsageEvent{
-				SessionID:       sessionID,
-				Stage:           db.UsageStageEmbedding,
-				Provider:        cmp.Or(embRes.Usage.Provider, provName, "openai_compat"),
-				Model:           cmp.Or(embRes.Usage.Model, embRes.Model, modelName),
-				InputTokens:     embRes.Usage.InputTokens,
-				OutputTokens:    embRes.Usage.OutputTokens,
-				ReasoningTokens: embRes.Usage.ReasoningTokens,
-				CachedTokens:    embRes.Usage.CachedTokens,
-				LatencyMs:       latencyMs,
-				Status:          status,
-				ErrorCode:       errCode,
-			})
-			if embErr == nil && len(embRes.Vectors) == len(chunksToEmbed) {
-				_ = s.store.WriteTx(ctx, func(tx *sql.Tx) error {
-					for i, ch := range chunksToEmbed {
-						vec := embRes.Vectors[i]
-						if len(vec) == 0 {
-							continue
-						}
-						blob := voiceprint.EncodeVectorBlob(vec)
-						if len(blob) == 0 {
-							continue
-						}
-						if _, err := tx.ExecContext(ctx, `
-							UPDATE semantic_chunks
-							SET embedding_model = ?, embedding_dim = ?, embedding_blob = ?
-							WHERE id = ? AND text = ?
-						`, strings.TrimSpace(embRes.Model), len(vec), blob, ch.id, ch.text); err != nil {
-							return err
-						}
-					}
-					return nil
-				})
-			}
-		}
+			return nil
+		})
 	}
-
-	return out, nil
 }
 
 type chunkToEmbed struct {

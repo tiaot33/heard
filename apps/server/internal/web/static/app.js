@@ -189,11 +189,13 @@
     transcriptTotalPages: 0,
     transcriptStartedAt: "",
     transcriptEntries: [],
+    transcriptRawSources: {},
     highlightTranscriptMs: null,
     highlightTranscriptSeq: null,
     showAllCorrectionDiffs: false,
     transcriptDiffOverrides: {},
     editingTranscriptSeq: null,
+    splittingTranscriptState: null,
     editingSpeakerLabel: "",
     pendingSessionTarget: null,
     pendingDeleteSessionId: "",
@@ -1061,6 +1063,17 @@
     }
     const rerunBar = $("detail-rerun-bar");
     if (rerunBar) rerunBar.classList.add("hidden");
+    const refSummaryBar = $("detail-refinement-summary");
+    if (refSummaryBar) {
+      refSummaryBar.classList.add("hidden");
+      refSummaryBar.replaceChildren();
+    }
+    const rerunCorrConfirm = $("detail-rerun-correct-confirm");
+    if (rerunCorrConfirm) rerunCorrConfirm.classList.add("hidden");
+    const restoreRawConfirm = $("detail-restore-raw-confirm");
+    if (restoreRawConfirm) restoreRawConfirm.classList.add("hidden");
+    const restoreRawBtn = $("detail-restore-raw-btn");
+    if (restoreRawBtn) restoreRawBtn.classList.add("hidden");
     const echoBanner = $("detail-echo-banner");
     if (echoBanner) echoBanner.classList.add("hidden");
     const dupSec = $("detail-duplicate-sessions-section");
@@ -1720,16 +1733,22 @@
     state.speakerRenameReqSeq += 1;
     state.transcriptStartedAt = "";
     state.transcriptEntries = [];
+    state.transcriptRawSources = {};
     state.highlightTranscriptMs = hasFromMs ? Math.max(0, Number(options.fromMs) || 0) : null;
     state.highlightTranscriptSeq = hasFromSeq ? options.fromSeq : null;
     state.showAllCorrectionDiffs = false;
     state.transcriptDiffOverrides = {};
     state.editingTranscriptSeq = null;
+    state.splittingTranscriptState = null;
     state.editingSpeakerLabel = "";
     $("detail-edit-form").classList.add("hidden");
     $("detail-delete-confirm").classList.add("hidden");
     const skipConfirmEl = $("detail-skip-confirm");
     if (skipConfirmEl) skipConfirmEl.classList.add("hidden");
+    const rerunCorrConfirmEl = $("detail-rerun-correct-confirm");
+    if (rerunCorrConfirmEl) rerunCorrConfirmEl.classList.add("hidden");
+    const restoreRawConfirmEl = $("detail-restore-raw-confirm");
+    if (restoreRawConfirmEl) restoreRawConfirmEl.classList.add("hidden");
     updateTranscriptDiffToggle();
     renderSessionList();
     showAlert("");
@@ -2049,6 +2068,7 @@
     renderDetailDuplicateInfo(detail);
     renderDetailJobBanner(detail);
     renderDetailRerunBar(detail);
+    renderDetailRefinementSummary(detail);
     renderDetailEchoWarning(detail);
 
     const tagsEl = $("detail-tags");
@@ -2127,6 +2147,64 @@
     return Boolean(ps && ps.correction && ps.correction.enabled && ps.correction.audio_grounded);
   }
 
+  function hasNonZeroRefinementSummary(summary) {
+    if (!summary || typeof summary !== "object") return false;
+    return (
+      (Number(summary.rewritten) || 0) > 0 ||
+      (Number(summary.split_sources) || 0) > 0 ||
+      (Number(summary.split_segments) || 0) > 0 ||
+      (Number(summary.speaker_fixed) || 0) > 0 ||
+      (Number(summary.dropped) || 0) > 0
+    );
+  }
+
+  function renderDetailRefinementSummary(detail) {
+    const bar = $("detail-refinement-summary");
+    if (!bar) return;
+    bar.replaceChildren();
+    const summary = detail && detail.refinement_summary;
+    if (!hasNonZeroRefinementSummary(summary)) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.appendChild(el("span", "refinement-summary-label", "精校变动概览："));
+    const rewritten = Number(summary.rewritten) || 0;
+    const splitSources = Number(summary.split_sources) || 0;
+    const splitSegments = Number(summary.split_segments) || 0;
+    const speakerFixed = Number(summary.speaker_fixed) || 0;
+    const dropped = Number(summary.dropped) || 0;
+    if (rewritten > 0) {
+      bar.appendChild(el("span", "badge badge-muted", `重写 ${rewritten} 句`));
+    }
+    if (splitSources > 0 || splitSegments > 0) {
+      bar.appendChild(el("span", "badge badge-muted", `拆分 ${splitSources} 句 → ${splitSegments} 句`));
+    }
+    if (speakerFixed > 0) {
+      bar.appendChild(el("span", "badge badge-muted", `改说话人 ${speakerFixed} 句`));
+    }
+    if (dropped > 0) {
+      bar.appendChild(el("span", "badge badge-muted", `清理 ${dropped} 句`));
+    }
+    bar.classList.remove("hidden");
+  }
+
+  function updateRestoreRawButton(detail) {
+    const btn = $("detail-restore-raw-btn");
+    if (!btn) return;
+    const hasMods = Boolean(
+      detail &&
+      (
+        hasNonZeroRefinementSummary(detail.refinement_summary) ||
+        detail.has_manual_edits ||
+        detail.has_corrected_segments ||
+        state.transcriptEntries.some(hasCorrectionDiff)
+      )
+    );
+    const show = Boolean(detail && detail.status === "done" && detail.has_raw_transcript && hasMods);
+    btn.classList.toggle("hidden", !show);
+    btn.disabled = !show;
+  }
+
   function renderDetailRerunBar(detail) {
     const bar = $("detail-rerun-bar");
     if (!bar) return;
@@ -2144,6 +2222,90 @@
       bar.querySelectorAll("[data-rerun-stage]").forEach((btn) => {
         btn.disabled = !canRerun;
       });
+    }
+    updateRestoreRawButton(detail);
+  }
+
+  function handleRerunStageButtonClick(stage, triggerBtn) {
+    const detail = state.selectedSessionDetail;
+    if (!state.token || !detail || detail.session_id !== state.selectedSessionId || detail.status !== "done") {
+      return;
+    }
+    if (stage === "correct" && detail.has_manual_edits) {
+      const confirmBar = $("detail-rerun-correct-confirm");
+      const confirmText = $("detail-rerun-correct-confirm-text");
+      const confirmBtn = $("detail-rerun-correct-confirm-btn");
+      const modeLabel = isAudioGroundedEnabled() ? "音频精校" : "重跑校对";
+      if (confirmText) {
+        confirmText.textContent = `当前会话包含手动编辑（改字、改说话人或手动拆句）。重新执行「${modeLabel}」将以原始转写为基线重新生成并覆盖当前手动修改（不做三路合并），是否继续？`;
+      }
+      if (confirmBtn) {
+        confirmBtn.textContent = `确认覆盖并${modeLabel}`;
+      }
+      if (confirmBar) {
+        const restoreConfirm = $("detail-restore-raw-confirm");
+        if (restoreConfirm) restoreConfirm.classList.add("hidden");
+        confirmBar.classList.remove("hidden");
+        return;
+      }
+    }
+    handleSessionStageRerun(stage, triggerBtn);
+  }
+
+  async function refreshSelectedSessionAndTranscript(options = {}) {
+    const sessionId = state.selectedSessionId;
+    if (!state.token || !sessionId) return;
+    const targetPage = Number.isInteger(options.page) && options.page >= 1 ? options.page : Math.max(1, state.transcriptPage || 1);
+    const detail = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
+    if (!state.token || state.selectedSessionId !== sessionId) return;
+    state.selectedSessionDetail = detail;
+    const listItem = Array.isArray(state.sessions)
+      ? state.sessions.find((item) => item && item.session_id === sessionId)
+      : null;
+    if (listItem) {
+      listItem.self_participated = detail.self_participated;
+      renderSessionList();
+    }
+    renderSessionDetail(detail, { preserveAudio: true });
+    await loadTranscriptPage(sessionId, targetPage);
+  }
+
+  async function handleConfirmRestoreRaw() {
+    const detail = state.selectedSessionDetail;
+    if (!state.token || !detail || detail.session_id !== state.selectedSessionId) {
+      return;
+    }
+    const targetSessionId = detail.session_id;
+    const confirmBtn = $("detail-restore-raw-confirm-btn");
+    const cancelBtn = $("detail-restore-raw-cancel-btn");
+    const triggerBtn = $("detail-restore-raw-btn");
+    if (confirmBtn) confirmBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
+    if (triggerBtn) triggerBtn.disabled = true;
+    showAlert("");
+    try {
+      await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSessionId)}/transcript/restore-raw`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (!state.token || state.selectedSessionId !== targetSessionId) return;
+      const confirmBar = $("detail-restore-raw-confirm");
+      if (confirmBar) confirmBar.classList.add("hidden");
+      state.editingTranscriptSeq = null;
+      state.splittingTranscriptState = null;
+      state.transcriptDiffOverrides = {};
+      await refreshSelectedSessionAndTranscript({ page: 1 });
+      showAlert("已还原为原始 ASR 转写，统计与原声跳转时间点已同步回退。", "success");
+    } catch (err) {
+      if (!state.token) return;
+      showAlert(`还原原始转写失败：${err.message}`);
+    } finally {
+      if (confirmBtn) confirmBtn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
+      if (triggerBtn && state.selectedSessionDetail && state.selectedSessionDetail.session_id === targetSessionId) {
+        updateRestoreRawButton(state.selectedSessionDetail);
+      }
     }
   }
 
@@ -2881,11 +3043,177 @@
     return Boolean(entry && entry.raw_text && entry.raw_text !== entry.text);
   }
 
+  function isSplitRefinementKind(kind) {
+    return kind === "split" || kind === "manual_split";
+  }
+
+  function isSpeakerFixedRefinementKind(kind) {
+    return kind === "speaker_fixed" || kind === "manual_speaker" || kind === "rewrite_speaker";
+  }
+
+  function getEntryRawSource(entry) {
+    if (!entry || !entry.source_raw_id) return null;
+    const map = state.transcriptRawSources || {};
+    return map[String(entry.source_raw_id)] || null;
+  }
+
+  function hasSpeakerChangeFromRaw(entry, rawSource) {
+    if (!entry) return false;
+    if (isSpeakerFixedRefinementKind(entry.refinement_kind)) return true;
+    return Boolean(rawSource && rawSource.speaker_label && rawSource.speaker_label !== entry.speaker_label);
+  }
+
+  function hasExpandableRefinement(entry) {
+    if (!entry) return false;
+    if (hasCorrectionDiff(entry)) return true;
+    const kind = entry.refinement_kind || "";
+    return (
+      kind === "rewrite" ||
+      kind === "rewrite_speaker" ||
+      kind === "split" ||
+      kind === "manual_split" ||
+      kind === "speaker_fixed" ||
+      kind === "manual_speaker"
+    );
+  }
+
+  function isSessionDualTrack(detail, entries) {
+    const assets = Array.isArray(detail && detail.audio_assets) ? detail.audio_assets : [];
+    if (assets.some((a) => a && a.channel_layout === "dual_me_remote")) {
+      return true;
+    }
+    return Array.isArray(entries) && entries.some((e) => e && (e.channel === "left" || e.channel === "right"));
+  }
+
+  function isLeftSelfChannelEntry(detail, entries, entry) {
+    if (!entry) return false;
+    if (entry.channel === "left") return true;
+    return isSessionDualTrack(detail, entries) && entry.speaker_label === "[我]" && entry.channel !== "right";
+  }
+
+  function collectSelectableSessionSpeakers(detail, entries, currentLabel) {
+    const byLabel = new Map();
+    const speakers = Array.isArray(detail && detail.speakers) ? detail.speakers : [];
+    for (const sp of speakers) {
+      const lbl = String((sp && sp.speaker_label) || "").trim();
+      if (!lbl || lbl === "[我]") continue;
+      byLabel.set(lbl, String((sp && sp.display_name) || "").trim());
+    }
+    for (const e of Array.isArray(entries) ? entries : []) {
+      const lbl = String((e && e.speaker_label) || "").trim();
+      if (!lbl || lbl === "[我]") continue;
+      if (!byLabel.has(lbl)) {
+        const spName = e.speaker && e.speaker !== lbl ? String(e.speaker).trim() : "";
+        byLabel.set(lbl, spName);
+      }
+    }
+    const cur = String(currentLabel || "").trim();
+    if (cur && cur !== "[我]" && !byLabel.has(cur)) {
+      byLabel.set(cur, "");
+    }
+    return Array.from(byLabel.entries()).map(([label, displayName]) => ({
+      label,
+      displayName,
+    }));
+  }
+
+  function buildSpeakerSelectElement(optionsList, selectedValue, lockedLabel) {
+    const select = el("select", "input input-sm transcript-speaker-select");
+    if (lockedLabel) {
+      const opt = el("option", "", `${lockedLabel}（左声道锁定）`);
+      opt.value = lockedLabel;
+      opt.selected = true;
+      select.appendChild(opt);
+      select.disabled = true;
+      return select;
+    }
+    for (const item of optionsList) {
+      const text = item.displayName && item.displayName !== item.label
+        ? `${item.displayName} (${item.label})`
+        : item.label;
+      const opt = el("option", "", text);
+      opt.value = item.label;
+      if (item.label === selectedValue) opt.selected = true;
+      select.appendChild(opt);
+    }
+    const newOpt = el("option", "", "+ 新建说话人（自动分配）");
+    newOpt.value = "__new__";
+    if (selectedValue === "__new__") newOpt.selected = true;
+    select.appendChild(newOpt);
+    return select;
+  }
+
+  function renderRawSourceComparisonBox(entry, rawSource) {
+    const isSplit = isSplitRefinementKind(entry.refinement_kind);
+    const speakerChanged = hasSpeakerChangeFromRaw(entry, rawSource);
+    if (!isSplit && !speakerChanged && hasCorrectionDiff(entry)) {
+      return renderTranscriptDiffBox(entry.raw_text, entry.text || "");
+    }
+    const box = el("div", "transcript-source-box");
+
+    if (isSplit) {
+      const meta = el("div", "transcript-source-meta");
+      meta.appendChild(el("span", "transcript-diff-label", "来源原始整句"));
+      if (rawSource) {
+        meta.appendChild(el("span", "", `[${formatTimestampMs(rawSource.start_ms)} - ${formatTimestampMs(rawSource.end_ms)}]`));
+        if (rawSource.speaker_label) {
+          const spkText = rawSource.speaker_label !== entry.speaker_label
+            ? `原说话人：${rawSource.speaker_label} → 当前：${entry.speaker_label}`
+            : `原说话人：${rawSource.speaker_label}`;
+          meta.appendChild(el("span", rawSource.speaker_label !== entry.speaker_label ? "transcript-speaker-change" : "", spkText));
+        }
+      }
+      box.appendChild(meta);
+      if (rawSource && rawSource.text) {
+        box.appendChild(el("div", "transcript-source-text", rawSource.text));
+      } else if (entry.raw_text) {
+        box.appendChild(el("div", "transcript-source-text", entry.raw_text));
+      } else {
+        box.appendChild(el("div", "muted", "暂无关联原始整句记录"));
+      }
+      if (hasCorrectionDiff(entry)) {
+        const subNote = el("div", "transcript-source-meta");
+        subNote.textContent = `拆分后人工改字（原拆分子句：${entry.raw_text}）`;
+        box.appendChild(subNote);
+      }
+      return box;
+    }
+
+    if (speakerChanged) {
+      const origSpk = (rawSource && rawSource.speaker_label) || "原说话人";
+      const spkLine = el("div", "transcript-speaker-change", `原说话人：${origSpk} → 当前：${entry.speaker_label}`);
+      box.appendChild(spkLine);
+    }
+    if (hasCorrectionDiff(entry)) {
+      box.appendChild(renderTranscriptDiffBox(entry.raw_text, entry.text || ""));
+    }
+    return box;
+  }
+
+  function safeSplitAtCursor(text, rawPos) {
+    const val = String(text || "");
+    let pos = Number.isInteger(rawPos) ? rawPos : 0;
+    if (pos <= 0 || pos >= val.length) {
+      return null;
+    }
+    // Avoid splitting inside a UTF-16 surrogate pair (e.g. emoji or CJK Ext-B).
+    const prevCode = val.charCodeAt(pos - 1);
+    if (prevCode >= 0xD800 && prevCode <= 0xDBFF && pos + 1 <= val.length) {
+      pos += 1;
+    }
+    const left = val.slice(0, pos).trim();
+    const right = val.slice(pos).trim();
+    if (!left || !right) {
+      return null;
+    }
+    return { left, right };
+  }
+
   function updateTranscriptDiffToggle() {
     const btn = $("transcript-diff-toggle");
     if (!btn) return;
-    const hasCorrected = state.transcriptEntries.some(hasCorrectionDiff);
-    btn.classList.toggle("hidden", !hasCorrected && !state.showAllCorrectionDiffs);
+    const hasExpandable = state.transcriptEntries.some(hasExpandableRefinement);
+    btn.classList.toggle("hidden", !hasExpandable && !state.showAllCorrectionDiffs);
     btn.textContent = state.showAllCorrectionDiffs ? "隐藏校对原文" : "显示校对原文";
     btn.setAttribute("aria-pressed", state.showAllCorrectionDiffs ? "true" : "false");
     btn.classList.toggle("btn-toggle-active", state.showAllCorrectionDiffs);
@@ -2914,19 +3242,22 @@
     const listEl = $("detail-transcript");
     listEl.replaceChildren();
     updateTranscriptDiffToggle();
+    updateRestoreRawButton(state.selectedSessionDetail);
     const entries = state.transcriptEntries;
     if (entries.length === 0) {
       listEl.appendChild(el("div", "muted", "暂无逐字稿内容"));
       return;
     }
 
+    const detail = state.selectedSessionDetail;
     const highlightIdx = findHighlightedEntryIndex(entries, state.highlightTranscriptMs, state.highlightTranscriptSeq);
-    const baseStartedAt = state.transcriptStartedAt || (state.selectedSessionDetail && state.selectedSessionDetail.started_at) || "";
+    const baseStartedAt = state.transcriptStartedAt || (detail && detail.started_at) || "";
     let highlightNode = null;
 
     entries.forEach((entry, idx) => {
       const isHighlighted = idx === highlightIdx;
       const row = el("div", `transcript-row${isHighlighted ? " transcript-row-highlight" : ""}`);
+      row.dataset.seq = String(entry.seq);
       if (isHighlighted) {
         highlightNode = row;
       }
@@ -2945,54 +3276,241 @@
         spLine.appendChild(el("span", "transcript-speaker-label", `(${entry.speaker_label})`));
       }
 
+      const rawSource = getEntryRawSource(entry);
+      const isSplit = isSplitRefinementKind(entry.refinement_kind);
+      const speakerFixed = hasSpeakerChangeFromRaw(entry, rawSource);
       const corrected = hasCorrectionDiff(entry);
+      const expandable = hasExpandableRefinement(entry);
       const entryKey = `${state.transcriptPage}:${idx}`;
-      const isExpanded = corrected && (
+      const isExpanded = expandable && (
         Object.prototype.hasOwnProperty.call(state.transcriptDiffOverrides, entryKey)
           ? Boolean(state.transcriptDiffOverrides[entryKey])
           : state.showAllCorrectionDiffs
       );
 
-      if (corrected) {
+      const toggleExpand = () => {
+        state.transcriptDiffOverrides[entryKey] = !isExpanded;
+        renderTranscriptEntries();
+      };
+
+      if (isSplit) {
+        const splitBadge = el("button", `badge badge-split${isExpanded ? " active" : ""}`, "精校拆分");
+        splitBadge.type = "button";
+        splitBadge.title = isExpanded ? "收起来源原始整句" : "查看来源原始整句";
+        splitBadge.setAttribute("aria-expanded", isExpanded ? "true" : "false");
+        splitBadge.addEventListener("click", toggleExpand);
+        spLine.appendChild(splitBadge);
+      }
+      if (speakerFixed) {
+        const spkBadge = el("button", `badge badge-speaker-fixed${isExpanded ? " active" : ""}`, "已改说话人");
+        spkBadge.type = "button";
+        spkBadge.title = isExpanded ? "收起原说话人对比" : "查看原说话人对比";
+        spkBadge.setAttribute("aria-expanded", isExpanded ? "true" : "false");
+        spkBadge.addEventListener("click", toggleExpand);
+        spLine.appendChild(spkBadge);
+      }
+      if ((!isSplit && corrected) || entry.refinement_kind === "rewrite" || entry.refinement_kind === "rewrite_speaker") {
         const diffBadge = el("button", `badge badge-corrected${isExpanded ? " active" : ""}`, "已校对");
         diffBadge.type = "button";
         diffBadge.title = isExpanded ? "收起校对原文对比" : "查看校对原文对比";
         diffBadge.setAttribute("aria-expanded", isExpanded ? "true" : "false");
-        diffBadge.addEventListener("click", () => {
-          state.transcriptDiffOverrides[entryKey] = !isExpanded;
-          renderTranscriptEntries();
-        });
+        diffBadge.addEventListener("click", toggleExpand);
         spLine.appendChild(diffBadge);
       }
 
-      const canEditSeg = Number.isInteger(entry.seq) && entry.seq >= 0 && state.selectedSessionId;
+      const isTruncated = Boolean(entry.is_truncated_part);
+      const canEditSeg = Number.isInteger(entry.seq) && entry.seq >= 0 && state.selectedSessionId && !isTruncated;
       const isEditingSeg = canEditSeg && state.editingTranscriptSeq === entry.seq;
-      if (canEditSeg && !isEditingSeg) {
+      const isSplittingSeg = Boolean(canEditSeg && state.splittingTranscriptState && state.splittingTranscriptState.seq === entry.seq);
+
+      if (isTruncated) {
+        const disabledBtn = el("button", "transcript-edit-btn", "纠错");
+        disabledBtn.type = "button";
+        disabledBtn.disabled = true;
+        disabledBtn.title = "超长句在本页被分页截断，已禁用内联改字与拆句以防止丢失另一半台词";
+        spLine.appendChild(disabledBtn);
+        spLine.appendChild(el("span", "transcript-truncated-hint", "分页截断片段不可内联编辑/拆句"));
+      } else if (canEditSeg && !isEditingSeg && !isSplittingSeg) {
         const editSegBtn = el("button", "transcript-edit-btn", "纠错");
         editSegBtn.type = "button";
-        editSegBtn.title = "仅修改校对层文本（不改动原始转写），高频专词将自动推荐加入热词表";
+        editSegBtn.title = "修改校对文本、调整说话人或在光标处拆分句子（不篡改不可变原始底稿）";
         editSegBtn.addEventListener("click", () => {
           state.editingTranscriptSeq = entry.seq;
+          state.splittingTranscriptState = null;
           renderTranscriptEntries();
         });
         spLine.appendChild(editSegBtn);
       }
 
       body.appendChild(spLine);
-      if (isEditingSeg) {
+      if (isSplittingSeg) {
+        const splitState = state.splittingTranscriptState;
+        const splitBox = el("form", "transcript-split-box");
+        splitBox.appendChild(el("div", "transcript-split-head", "确认拆分为两句（可分别微调文本与说话人）"));
+        const speakerOpts = collectSelectableSessionSpeakers(detail, entries, entry.speaker_label);
+        const partControls = [];
+
+        splitState.parts.forEach((part, pIdx) => {
+          const partCard = el("div", "transcript-split-part");
+          const spRow = el("div", "transcript-edit-speaker-row");
+          spRow.appendChild(el("span", "muted", `第 ${pIdx + 1} 段说话人：`));
+          const spSel = buildSpeakerSelectElement(speakerOpts, part.speaker_label, "");
+          spSel.dataset.splitPartIndex = String(pIdx);
+          spSel.addEventListener("change", () => {
+            part.speaker_label = spSel.value;
+          });
+          spRow.appendChild(spSel);
+          partCard.appendChild(spRow);
+
+          const ta = el("textarea", "input textarea transcript-edit-input");
+          ta.rows = 2;
+          ta.value = part.text || "";
+          ta.dataset.splitPartIndex = String(pIdx);
+          ta.addEventListener("input", () => {
+            part.text = ta.value;
+          });
+          partCard.appendChild(ta);
+          splitBox.appendChild(partCard);
+          partControls.push({ spSel, ta });
+        });
+
+        const actions = el("div", "toolbar");
+        const confirmSplitBtn = el("button", "btn btn-primary btn-sm transcript-split-confirm-btn", "确认拆分");
+        confirmSplitBtn.type = "submit";
+        const backBtn = el("button", "btn btn-ghost btn-sm", "返回编辑");
+        backBtn.type = "button";
+        backBtn.addEventListener("click", () => {
+          state.splittingTranscriptState = null;
+          state.editingTranscriptSeq = entry.seq;
+          renderTranscriptEntries();
+        });
+        const cancelSplitBtn = el("button", "btn btn-ghost btn-sm", "取消");
+        cancelSplitBtn.type = "button";
+        cancelSplitBtn.addEventListener("click", () => {
+          state.splittingTranscriptState = null;
+          state.editingTranscriptSeq = null;
+          renderTranscriptEntries();
+        });
+
+        splitBox.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const p0Text = partControls[0].ta.value.trim();
+          const p1Text = partControls[1].ta.value.trim();
+          const p0Spk = partControls[0].spSel.value;
+          const p1Spk = partControls[1].spSel.value;
+          if (!p0Text || !p1Text) {
+            showAlert("拆分后的两段文本均不能为空。");
+            return;
+          }
+          confirmSplitBtn.disabled = true;
+          backBtn.disabled = true;
+          cancelSplitBtn.disabled = true;
+          showAlert("");
+          try {
+            const payload = {
+              parts: [
+                { text: p0Text, speaker_label: p0Spk },
+                { text: p1Text, speaker_label: p1Spk },
+              ],
+            };
+            if (splitState.splitAnchor) {
+              payload.split_anchor = splitState.splitAnchor;
+            }
+            await apiFetch(
+              `/api/v1/sessions/${encodeURIComponent(state.selectedSessionId)}/transcript/${encodeURIComponent(String(entry.seq))}/split`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+              }
+            );
+            state.splittingTranscriptState = null;
+            state.editingTranscriptSeq = null;
+            await refreshSelectedSessionAndTranscript({ page: state.transcriptPage });
+            showAlert("已拆分该句并同步更新原声跳转时间点与说话人统计。", "success");
+          } catch (err) {
+            confirmSplitBtn.disabled = false;
+            backBtn.disabled = false;
+            cancelSplitBtn.disabled = false;
+            showAlert(`拆句失败：${err.message}`);
+          }
+        });
+
+        actions.appendChild(confirmSplitBtn);
+        actions.appendChild(backBtn);
+        actions.appendChild(cancelSplitBtn);
+        splitBox.appendChild(actions);
+        body.appendChild(splitBox);
+      } else if (isEditingSeg) {
         const editForm = el("form", "transcript-edit-form");
+        const isLeftLocked = isLeftSelfChannelEntry(detail, entries, entry);
+        const speakerOpts = collectSelectableSessionSpeakers(detail, entries, entry.speaker_label);
+        const speakerRow = el("div", "transcript-edit-speaker-row");
+        speakerRow.appendChild(el("span", "muted", "说话人："));
+        const speakerSelect = buildSpeakerSelectElement(
+          speakerOpts,
+          entry.speaker_label,
+          isLeftLocked ? (entry.speaker_label || "[我]") : ""
+        );
+        speakerRow.appendChild(speakerSelect);
+        if (isLeftLocked) {
+          speakerRow.appendChild(el("span", "transcript-edit-lock-hint", "双轨左轨 [我] 不可改说话人或拆句"));
+        }
+        editForm.appendChild(speakerRow);
+
         const input = el("textarea", "input textarea transcript-edit-input");
         input.rows = 2;
         input.value = entry.text || "";
         const actions = el("div", "toolbar");
         const saveSegBtn = el("button", "btn btn-primary btn-sm", "保存校对");
         saveSegBtn.type = "submit";
+        const splitTriggerBtn = el("button", "btn btn-ghost btn-sm transcript-split-trigger-btn", "在光标处拆分");
+        splitTriggerBtn.type = "button";
+        const segDurMs = (Number(entry.end_ms) || 0) - (Number(entry.start_ms) || 0);
+        if (isLeftLocked) {
+          splitTriggerBtn.disabled = true;
+          splitTriggerBtn.title = "双轨左声道 [我] 禁止拆句";
+        } else if (segDurMs < 2) {
+          splitTriggerBtn.disabled = true;
+          splitTriggerBtn.title = "该句时长过短，无法拆分为两句";
+        } else {
+          splitTriggerBtn.title = "先将光标移至编辑框中间位置，再点击拆分为前后两句";
+        }
+        splitTriggerBtn.addEventListener("click", () => {
+          const splitPair = safeSplitAtCursor(input.value, input.selectionStart);
+          if (!splitPair) {
+            showAlert("请先将光标定位到句子中间位置（前后两段均不能为空），再点击「在光标处拆分」。");
+            input.focus();
+            return;
+          }
+          showAlert("");
+          const curSpk = speakerSelect.value || entry.speaker_label;
+          const otherSpk = speakerOpts.find((o) => o.label !== curSpk);
+          const secondSpk = otherSpk ? otherSpk.label : "__new__";
+          // Provide tail of left part as optional split_anchor when splitting unmodified text.
+          const anchorRunes = Array.from(splitPair.left);
+          const splitAnchor = input.value.trim() === (entry.text || "").trim()
+            ? anchorRunes.slice(Math.max(0, anchorRunes.length - 12)).join("")
+            : "";
+          state.splittingTranscriptState = {
+            seq: entry.seq,
+            parts: [
+              { text: splitPair.left, speaker_label: curSpk },
+              { text: splitPair.right, speaker_label: secondSpk },
+            ],
+            splitAnchor,
+          };
+          state.editingTranscriptSeq = null;
+          renderTranscriptEntries();
+        });
+
         const cancelSegBtn = el("button", "btn btn-ghost btn-sm", "取消");
         cancelSegBtn.type = "button";
         cancelSegBtn.addEventListener("click", () => {
           state.editingTranscriptSeq = null;
           renderTranscriptEntries();
         });
+
         editForm.addEventListener("submit", async (e) => {
           e.preventDefault();
           const nextText = input.value.trim();
@@ -3000,32 +3518,48 @@
             showAlert("校对文本不能为空。");
             return;
           }
+          const origText = (entry.text || "").trim();
+          const textChanged = nextText !== origText;
+          const selectedSpeaker = speakerSelect.value;
+          const speakerChanged = !isLeftLocked && Boolean(selectedSpeaker) && selectedSpeaker !== entry.speaker_label;
+          if (!textChanged && !speakerChanged) {
+            state.editingTranscriptSeq = null;
+            renderTranscriptEntries();
+            return;
+          }
+          const bodyPayload = {};
+          if (textChanged) bodyPayload.corrected_text = nextText;
+          if (speakerChanged) bodyPayload.speaker_label = selectedSpeaker;
           saveSegBtn.disabled = true;
+          splitTriggerBtn.disabled = true;
           cancelSegBtn.disabled = true;
           showAlert("");
           try {
-            const res = await apiFetch(
+            await apiFetch(
               `/api/v1/sessions/${encodeURIComponent(state.selectedSessionId)}/transcript/${encodeURIComponent(String(entry.seq))}`,
               {
                 method: "PATCH",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ corrected_text: nextText }),
+                body: JSON.stringify(bodyPayload),
               }
             );
-            entry.text = (res && res.text) || nextText;
-            if (res && res.raw_text !== undefined) {
-              entry.raw_text = res.raw_text;
-            }
             state.editingTranscriptSeq = null;
-            renderTranscriptEntries();
-            showAlert("已保存逐字稿校对（原始转写保持不变）。", "success");
+            await refreshSelectedSessionAndTranscript({ page: state.transcriptPage });
+            showAlert(
+              speakerChanged
+                ? "已更新说话人与逐字稿，统计和检索索引已同步刷新。"
+                : "已保存逐字稿校对（原始转写保持不变）。",
+              "success"
+            );
           } catch (err) {
             saveSegBtn.disabled = false;
+            splitTriggerBtn.disabled = isLeftLocked || segDurMs < 2;
             cancelSegBtn.disabled = false;
             showAlert(`保存逐字稿校对失败：${err.message}`);
           }
         });
         actions.appendChild(saveSegBtn);
+        actions.appendChild(splitTriggerBtn);
         actions.appendChild(cancelSegBtn);
         editForm.appendChild(input);
         editForm.appendChild(actions);
@@ -3034,7 +3568,7 @@
         body.appendChild(el("div", "transcript-text", entry.text || ""));
       }
       if (isExpanded) {
-        body.appendChild(renderTranscriptDiffBox(entry.raw_text, entry.text || ""));
+        body.appendChild(renderRawSourceComparisonBox(entry, rawSource));
       }
 
       row.appendChild(tsBtn);
@@ -3063,6 +3597,7 @@
     } else if (hasFromMs) {
       query = `from_ms=${Math.max(0, Math.floor(Number(options.fromMs) || 0))}`;
     }
+    query += "&include_raw_sources=true";
     try {
       const data = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}/transcript?${query}`);
       if (seq !== state.transcriptReqSeq || !state.token || state.selectedSessionId !== sessionId) return;
@@ -3070,6 +3605,7 @@
       state.transcriptTotalPages = data.total_pages || 0;
       state.transcriptStartedAt = (data && data.started_at) || "";
       state.transcriptEntries = Array.isArray(data.entries) ? data.entries : [];
+      state.transcriptRawSources = (data && data.raw_sources && typeof data.raw_sources === "object") ? data.raw_sources : {};
 
       $("transcript-page-info").textContent = state.transcriptTotalPages > 0
         ? `第 ${state.transcriptPage} / ${state.transcriptTotalPages} 页`
@@ -3082,7 +3618,9 @@
     } catch (err) {
       if (seq !== state.transcriptReqSeq || !state.token || state.selectedSessionId !== sessionId) return;
       state.transcriptEntries = [];
+      state.transcriptRawSources = {};
       updateTranscriptDiffToggle();
+      updateRestoreRawButton(state.selectedSessionDetail);
       listEl.replaceChildren();
       listEl.appendChild(el("div", "draft-error", `加载逐字稿失败：${err.message}`));
     }
@@ -7206,8 +7744,41 @@
     });
     $("detail-undeduplicate-btn").addEventListener("click", handleUndeduplicateSession);
     document.querySelectorAll("[data-rerun-stage]").forEach((btn) => {
-      btn.addEventListener("click", () => handleSessionStageRerun(btn.dataset.rerunStage, btn));
+      btn.addEventListener("click", () => handleRerunStageButtonClick(btn.dataset.rerunStage, btn));
     });
+    const rerunCorrConfirmBtn = $("detail-rerun-correct-confirm-btn");
+    if (rerunCorrConfirmBtn) {
+      rerunCorrConfirmBtn.addEventListener("click", () => {
+        const box = $("detail-rerun-correct-confirm");
+        if (box) box.classList.add("hidden");
+        handleSessionStageRerun("correct", $("rerun-correct-btn"));
+      });
+    }
+    const rerunCorrCancelBtn = $("detail-rerun-correct-cancel-btn");
+    if (rerunCorrCancelBtn) {
+      rerunCorrCancelBtn.addEventListener("click", () => {
+        const box = $("detail-rerun-correct-confirm");
+        if (box) box.classList.add("hidden");
+      });
+    }
+    const restoreRawBtn = $("detail-restore-raw-btn");
+    if (restoreRawBtn) {
+      restoreRawBtn.addEventListener("click", () => {
+        const rerunConfirm = $("detail-rerun-correct-confirm");
+        if (rerunConfirm) rerunConfirm.classList.add("hidden");
+        const box = $("detail-restore-raw-confirm");
+        if (box) box.classList.remove("hidden");
+      });
+    }
+    const restoreRawConfirmBtn = $("detail-restore-raw-confirm-btn");
+    if (restoreRawConfirmBtn) restoreRawConfirmBtn.addEventListener("click", handleConfirmRestoreRaw);
+    const restoreRawCancelBtn = $("detail-restore-raw-cancel-btn");
+    if (restoreRawCancelBtn) {
+      restoreRawCancelBtn.addEventListener("click", () => {
+        const box = $("detail-restore-raw-confirm");
+        if (box) box.classList.add("hidden");
+      });
+    }
 
     $("detail-edit-btn").addEventListener("click", openSessionEditForm);
     $("detail-edit-form").addEventListener("submit", handleSessionEditSubmit);
