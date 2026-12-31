@@ -2331,6 +2331,7 @@
       if (confirmBar) confirmBar.classList.add("hidden");
       state.editingTranscriptSeq = null;
       state.splittingTranscriptState = null;
+      state.showAllCorrectionDiffs = false;
       state.transcriptDiffOverrides = {};
       await refreshSelectedSessionAndTranscript({ page: 1 });
       showAlert("已还原为原始 ASR 转写，统计与原声跳转时间点已同步回退。", "success");
@@ -3249,7 +3250,19 @@
   function updateTranscriptDiffToggle() {
     const btn = $("transcript-diff-toggle");
     if (!btn) return;
+    const detail = state.selectedSessionDetail;
     const hasExpandable = state.transcriptEntries.some(hasExpandableRefinement);
+    const sessionHasRefinements = Boolean(
+      detail &&
+      (
+        hasNonZeroRefinementSummary(detail.refinement_summary) ||
+        detail.has_manual_edits ||
+        detail.has_corrected_segments
+      )
+    );
+    if (!hasExpandable && !sessionHasRefinements && state.showAllCorrectionDiffs) {
+      state.showAllCorrectionDiffs = false;
+    }
     btn.classList.toggle("hidden", !hasExpandable && !state.showAllCorrectionDiffs);
     btn.textContent = state.showAllCorrectionDiffs ? "隐藏校对原文" : "显示校对原文";
     btn.setAttribute("aria-pressed", state.showAllCorrectionDiffs ? "true" : "false");
@@ -5347,7 +5360,7 @@
       } else if (state.settingsAudioMode === "manual") {
         modeHint.textContent = "仅手动按需：日常自动流水线保持纯文本校对，在会话详情页点击「音频精校」按钮时才附带原声窗精校。";
       } else {
-        modeHint.textContent = "自动全量：所有新入库会话自动附带 4 分钟 16kHz Ogg Opus 音频窗进行多模态稀疏校准。";
+        modeHint.textContent = "自动全量：所有新入库会话自动附带 4 分钟 16kHz Ogg Opus 音频窗进行多模态带音频精校。";
       }
     }
 

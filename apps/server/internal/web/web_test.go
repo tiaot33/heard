@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1319,5 +1320,147 @@ func TestStreamAudioReturns410GoneWhenPrunedWhileTranscriptRemains200(t *testing
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s status = %d, want 200; body=%s", path, resp.StatusCode, body)
 		}
+	}
+}
+
+func TestRestoreRawResetsTranscriptDiffToggleAndTier3CopyMatchesOps(t *testing.T) {
+	htmlBytes, err := staticEmbedFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatalf("read static/index.html: %v", err)
+	}
+	html := string(htmlBytes)
+	for _, want := range []string{"整句重写", "多人拆句", "说话人纠偏", "开启多模态带音频精校"} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("index.html Tier 3 copy missing %q", want)
+		}
+	}
+	for _, stale := range []string{"锁定前置 ASR 时间戳与说话人归属", "稀疏错词校准", "开启多模态带音频稀疏校准"} {
+		if strings.Contains(html, stale) {
+			t.Fatalf("index.html still contains outdated Tier 3 copy %q", stale)
+		}
+	}
+
+	appJSBytes, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("read static/app.js: %v", err)
+	}
+	if strings.Contains(string(appJSBytes), "多模态稀疏校准") {
+		t.Fatal("app.js still contains outdated Tier 3 copy 多模态稀疏校准")
+	}
+
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not found in PATH")
+	}
+	script := `
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+
+const html = fs.readFileSync("static/index.html", "utf8");
+const ids = new Set(Array.from(html.matchAll(/\bid="([^"]+)"/g), (m) => m[1]));
+const classes = (node) => String(node.className || "").split(/\s+/).filter(Boolean);
+const walk = (node) => [node, ...node.children.flatMap(walk)];
+function makeNode(tag = "div", id = "") {
+  const node = {
+    tagName: tag.toUpperCase(), id, className: "", children: [], listeners: {},
+    dataset: {}, attributes: {}, style: {}, disabled: false, value: "", textContent: "", isConnected: true,
+    appendChild(ch) { this.children.push(ch); ch.parentNode = this; return ch; },
+    replaceChildren(...nodes) { this.children = nodes; for (const ch of nodes) ch.parentNode = this; this.textContent = ""; },
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    setAttribute(k, v) { this.attributes[k] = String(v); },
+    getAttribute(k) { return this.attributes[k] || ""; },
+    removeAttribute(k) { delete this.attributes[k]; },
+    querySelectorAll(sel) {
+      if (sel.startsWith(".")) return walk(this).slice(1).filter((n) => classes(n).includes(sel.slice(1)));
+      return [];
+    },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    load() {}, pause() {}, focus() {}, scrollIntoView() {},
+  };
+  node.classList = {
+    add(...cs) { node.className = Array.from(new Set([...classes(node), ...cs])).join(" "); },
+    remove(...cs) { node.className = classes(node).filter((c) => !cs.includes(c)).join(" "); },
+    contains(c) { return classes(node).includes(c); },
+    toggle(c, force) {
+      const set = new Set(classes(node));
+      const add = force === undefined ? !set.has(c) : Boolean(force);
+      if (add) set.add(c); else set.delete(c);
+      node.className = Array.from(set).join(" ");
+      return add;
+    },
+  };
+  return node;
+}
+
+const byId = new Map(Array.from(ids, (id) => [id, makeNode("div", id)]));
+const document = {
+  readyState: "loading",
+  getElementById(id) { return byId.get(id) || null; },
+  createElement(tag) { return makeNode(tag); },
+  createTextNode(text) { const n = makeNode("#text"); n.textContent = String(text); return n; },
+  addEventListener() {},
+  querySelectorAll() { return []; },
+};
+
+let restored = false;
+const okResp = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+const fetch = async (url, opts = {}) => {
+  if (url.endsWith("/transcript/restore-raw") && opts.method === "POST") {
+    restored = true;
+    return okResp({ session_id: "sess-1", restored_from_raw: true, segment_count: 1 });
+  }
+  if (url.includes("/transcript?")) {
+    return okResp({
+      session_id: "sess-1", page: 1, total_pages: 1, has_more: false,
+      entries: [{ seq: 0, speaker_label: "spk_0", speaker: "spk_0", channel: "mixed", start_ms: 0, end_ms: 3000, text: "原始台词" }],
+    });
+  }
+  return okResp({
+    session_id: "sess-1", status: "done", has_raw_transcript: true, has_manual_edits: false,
+    has_corrected_segments: false, refinement_summary: null,
+    speakers: [{ speaker_label: "spk_0", talk_duration_ms: 3000, turn_count: 1, talk_ratio: 1 }],
+    audio_assets: [],
+  });
+};
+
+const ctx = { document, fetch, Headers, URLSearchParams, console, TextEncoder, TextDecoder, setTimeout, clearTimeout };
+vm.createContext(ctx);
+let source = fs.readFileSync("static/app.js", "utf8");
+const marker = '  if (document.readyState === "loading") {';
+source = source.replace(marker, "  globalThis.testAPI = { state, renderTranscriptEntries, handleConfirmRestoreRaw };\n" + marker);
+vm.runInContext(source, ctx);
+
+(async () => {
+  const { state: st, renderTranscriptEntries, handleConfirmRestoreRaw } = ctx.testAPI;
+  st.token = "tok";
+  st.selectedSessionId = "sess-1";
+  st.transcriptPage = 1;
+  st.selectedSessionDetail = {
+    session_id: "sess-1", status: "done", has_raw_transcript: true, has_manual_edits: true,
+    refinement_summary: { rewritten: 1 }, speakers: [{ speaker_label: "spk_0" }], audio_assets: [],
+  };
+  st.transcriptEntries = [{
+    seq: 0, speaker_label: "spk_0", speaker: "spk_0", channel: "mixed",
+    start_ms: 0, end_ms: 3000, text: "改后台词", raw_text: "原始台词", refinement_kind: "rewrite",
+  }];
+  st.showAllCorrectionDiffs = true;
+  renderTranscriptEntries();
+
+  const toggleBtn = byId.get("transcript-diff-toggle");
+  assert.equal(toggleBtn.classList.contains("hidden"), false, "toggle should be visible before restore");
+  assert.equal(toggleBtn.textContent, "隐藏校对原文");
+
+  await handleConfirmRestoreRaw();
+  assert.equal(restored, true);
+  assert.equal(st.showAllCorrectionDiffs, false, "showAllCorrectionDiffs must reset to false after restore");
+  assert.equal(toggleBtn.classList.contains("hidden"), true, "toggle must be hidden after restore");
+  assert.equal(toggleBtn.textContent, "显示校对原文");
+  assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
+})();
+`
+	cmd := exec.CommandContext(t.Context(), nodePath, "-e", script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node diff-toggle restore test failed: %v\n%s", err, string(out))
 	}
 }
