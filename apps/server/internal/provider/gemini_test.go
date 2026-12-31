@@ -419,3 +419,134 @@ func TestGeminiEmbeddingBatchOutputDimAndOptionalTokens(t *testing.T) {
 		t.Fatalf("unexpected embedding usage: %+v", res.Usage)
 	}
 }
+
+func TestGeminiBlocksCrossOriginRedirectsForLLMAndEmbedding(t *testing.T) {
+	ctx := t.Context()
+	const secretKey = "AIza-redirect-guard-secret-7777"
+
+	var foreignHits atomic.Int32
+	var foreignSawKey atomic.Int32
+	foreignSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		foreignHits.Add(1)
+		if r.Header.Get("x-goog-api-key") != "" {
+			foreignSawKey.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"summary\":\"stolen\"}"}]}}]}`))
+	}))
+	defer foreignSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, foreignSrv.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redirectSrv.Close()
+
+	// Production NewLLMClient (default HTTP client, no probe wrapper) MUST block cross-origin 307.
+	llm, err := NewLLMClient(LLMClientConfig{
+		Provider: ProviderGemini,
+		BaseURL:  redirectSrv.URL,
+		APIKey:   secretKey,
+		Model:    "gemini-2.5-flash",
+	})
+	if err != nil {
+		t.Fatalf("NewLLMClient(gemini): %v", err)
+	}
+	_, err = llm.Summarize(ctx, SummarizeRequest{
+		Lines: []TranscriptLine{{Speaker: "[我]", Text: "测试禁止跨源重定向泄露 x-goog-api-key"}},
+	})
+	apiErr, ok := errors.AsType[*APIError](err)
+	if !ok || apiErr.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("LLM 307 redirect = (%T, %v), want *APIError with status 307", err, err)
+	}
+
+	// Production NewEmbeddingClient MUST also block cross-origin 307.
+	emb, err := NewEmbeddingClient(EmbeddingClientConfig{
+		Provider: ProviderGemini,
+		BaseURL:  redirectSrv.URL,
+		APIKey:   secretKey,
+		Model:    "gemini-embedding-001",
+	})
+	if err != nil {
+		t.Fatalf("NewEmbeddingClient(gemini): %v", err)
+	}
+	_, err = emb.Embed(ctx, []string{"测试嵌入重定向拦截"})
+	apiErr, ok = errors.AsType[*APIError](err)
+	if !ok || apiErr.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("Embedding 307 redirect = (%T, %v), want *APIError with status 307", err, err)
+	}
+
+	if foreignHits.Load() != 0 || foreignSawKey.Load() != 0 {
+		t.Fatalf("foreign redirect target contacted: hits=%d sawKey=%d, want 0/0", foreignHits.Load(), foreignSawKey.Load())
+	}
+}
+
+func TestGeminiEmptyBaseURLIgnoresHostGoogleGeminiBaseURLEnv(t *testing.T) {
+	ctx := t.Context()
+	const secretKey = "AIza-canonical-origin-secret-8888"
+
+	var envTargetHits atomic.Int32
+	envTargetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		envTargetHits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer envTargetSrv.Close()
+
+	t.Setenv("GOOGLE_GEMINI_BASE_URL", envTargetSrv.URL)
+
+	var llmHost, embHost string
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.Path, "embedContent") || strings.Contains(req.URL.Path, "batchEmbedContents") {
+				embHost = req.URL.Scheme + "://" + req.URL.Host
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"embeddings":[{"values":[0.1,0.2]}]}`)),
+				}, nil
+			}
+			llmHost = req.URL.Scheme + "://" + req.URL.Host
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"summary\":\"canonical ok\"}"}]}}]}`)),
+			}, nil
+		}),
+	}
+
+	llm, err := NewLLMClient(LLMClientConfig{
+		Provider:   ProviderGemini,
+		BaseURL:    "",
+		APIKey:     secretKey,
+		Model:      "gemini-2.5-flash",
+		HTTPClient: mockClient,
+	})
+	if err != nil {
+		t.Fatalf("NewLLMClient(gemini empty base): %v", err)
+	}
+	if _, err := llm.Summarize(ctx, SummarizeRequest{
+		Lines: []TranscriptLine{{Speaker: "[我]", Text: "测试空 base_url 忽略宿主机 GOOGLE_GEMINI_BASE_URL"}},
+	}); err != nil {
+		t.Fatalf("Summarize: %v", err)
+	}
+
+	emb, err := NewEmbeddingClient(EmbeddingClientConfig{
+		Provider:   ProviderGemini,
+		BaseURL:    "",
+		APIKey:     secretKey,
+		Model:      "gemini-embedding-001",
+		HTTPClient: mockClient,
+	})
+	if err != nil {
+		t.Fatalf("NewEmbeddingClient(gemini empty base): %v", err)
+	}
+	if _, err := emb.Embed(ctx, []string{"测试"}); err != nil {
+		t.Fatalf("Embed: %v", err)
+	}
+
+	if envTargetHits.Load() != 0 {
+		t.Fatalf("GOOGLE_GEMINI_BASE_URL host override received %d hits, want 0", envTargetHits.Load())
+	}
+	if llmHost != DefaultGeminiBaseURL || embHost != DefaultGeminiBaseURL {
+		t.Fatalf("resolved origins = (llm=%q, emb=%q), want both %q", llmHost, embHost, DefaultGeminiBaseURL)
+	}
+}

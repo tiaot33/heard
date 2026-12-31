@@ -187,3 +187,99 @@ func TestOpenAISDKNoSilentRetriesAndRetryAfterAndNonLoopbackHTTP(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenAISDKHTTP200NullReturnsErrorWithoutPanic(t *testing.T) {
+	ctx := t.Context()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("null"))
+	}))
+	defer srv.Close()
+
+	llm, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "sk-null-test",
+		Model:   "gpt-4o-mini",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM: %v", err)
+	}
+	if _, err := llm.Summarize(ctx, SummarizeRequest{
+		Lines: []TranscriptLine{{Speaker: "[我]", Text: "测试 HTTP 200 null 不 panic"}},
+	}); err == nil || !strings.Contains(err.Error(), "expected JSON object") {
+		t.Fatalf("LLM HTTP 200 null err = %v, want expected JSON object error", err)
+	}
+
+	emb, err := NewOpenAICompatEmbedding(OpenAICompatEmbeddingConfig{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "sk-null-test",
+		Model:   "text-embedding-3-small",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatEmbedding: %v", err)
+	}
+	if _, err := emb.Embed(ctx, []string{"测试"}); err == nil || !strings.Contains(err.Error(), "expected JSON object") {
+		t.Fatalf("Embedding HTTP 200 null err = %v, want expected JSON object error", err)
+	}
+}
+
+func TestOpenAISDKAlternativeJSONContentTypes(t *testing.T) {
+	ctx := t.Context()
+
+	for _, ct := range []string{
+		"application/json",
+		"text/plain; charset=utf-8",
+		"text/json",
+		"application/octet-stream",
+		"",
+	} {
+		t.Run("ct="+ct, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if ct != "" {
+					w.Header().Set("Content-Type", ct)
+				} else {
+					w.Header()["Content-Type"] = nil
+				}
+				switch r.URL.Path {
+				case "/v1/chat/completions":
+					_, _ = w.Write([]byte(`{"model":"gpt-4o-mini","choices":[{"message":{"content":"{\"summary\":\"兼容网关摘要\"}"}}]}`))
+				case "/v1/embeddings":
+					_, _ = w.Write([]byte(`{"model":"text-embedding-3-small","data":[{"index":0,"embedding":[0.25,0.75]}]}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			llm, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+				BaseURL: srv.URL + "/v1",
+				APIKey:  "sk-ct-test",
+				Model:   "gpt-4o-mini",
+			})
+			if err != nil {
+				t.Fatalf("NewOpenAICompatLLM: %v", err)
+			}
+			sumRes, err := llm.Summarize(ctx, SummarizeRequest{
+				Lines: []TranscriptLine{{Speaker: "[我]", Text: "测试非常规 Content-Type"}},
+			})
+			if err != nil || sumRes.Summary != "兼容网关摘要" {
+				t.Fatalf("Summarize(ct=%q) = (%+v, %v)", ct, sumRes, err)
+			}
+
+			emb, err := NewOpenAICompatEmbedding(OpenAICompatEmbeddingConfig{
+				BaseURL: srv.URL + "/v1",
+				APIKey:  "sk-ct-test",
+				Model:   "text-embedding-3-small",
+			})
+			if err != nil {
+				t.Fatalf("NewOpenAICompatEmbedding: %v", err)
+			}
+			embRes, err := emb.Embed(ctx, []string{"测试"})
+			if err != nil || embRes.Dim != 2 || len(embRes.Vectors) != 1 {
+				t.Fatalf("Embed(ct=%q) = (%+v, %v)", ct, embRes, err)
+			}
+		})
+	}
+}

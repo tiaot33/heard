@@ -170,6 +170,9 @@ func (c *OpenAICompatEmbedding) embedBatch(ctx context.Context, batch []string) 
 	if apiErr, ok := normalizeOpenAIAPIError(nil, httpResp, "openai_compat_embedding"); ok {
 		return "", nil, UsageMetadata{}, apiErr
 	}
+	if resp == nil {
+		return "", nil, UsageMetadata{}, errors.New("decode embedding response: expected JSON object")
+	}
 
 	body := []byte(resp.RawJSON())
 	if !isJSONObject(body) {

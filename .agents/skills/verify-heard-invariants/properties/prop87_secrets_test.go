@@ -145,6 +145,11 @@ func TestProp87SecretNonLeakageAndOggProbe(t *testing.T) {
 	}))
 	defer attackerSrv.Close()
 
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attackerSrv.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redirectSrv.Close()
+
 	ctx := context.Background()
 	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "heard.db"))
 	if err != nil {
@@ -324,6 +329,20 @@ func TestProp87SecretNonLeakageAndOggProbe(t *testing.T) {
 			LLM: &LLMSettingsUpdate{BaseURL: &attURL},
 		}); err == nil {
 			t.Fatalf("trial %d gemini empty-base PUT cross-origin unexpectedly succeeded", trial)
+		}
+
+		// 6. Gemini 307 redirect MUST never forward x-goog-api-key to attacker server.
+		redirURL := redirectSrv.URL
+		if resp, err := mgr.TestConnectivity(ctx, PipelineTestRequest{
+			Target: "llm",
+			LLM: &LLMSettingsUpdate{
+				Provider: &gemProv,
+				BaseURL:  &redirURL,
+				APIKey:   &gemKeyCopy,
+				Model:    &gemModel,
+			},
+		}); err != nil || resp.OK {
+			t.Fatalf("trial %d gemini redirect test unexpectedly succeeded: resp=%+v err=%v", trial, resp, err)
 		}
 
 		if attackerHits.Load() != 0 {

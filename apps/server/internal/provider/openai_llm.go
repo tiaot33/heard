@@ -97,11 +97,13 @@ func buildOpenAISDKClient(baseRaw, apiKey string, timeout time.Duration, baseHTT
 			if err != nil || resp == nil {
 				return resp, err
 			}
-			// Third-party OpenAI-compatible gateways occasionally omit or send text/plain
-			// Content-Type on JSON responses; normalize so openai-go/v3 decodes them cleanly.
+			// Third-party OpenAI-compatible gateways occasionally omit or send non-standard
+			// Content-Type headers (e.g. text/plain, text/json, application/octet-stream) on
+			// JSON responses; these endpoints always return JSON, so normalize 2xx headers
+			// for openai-go/v3 decoding while preserving strict JSON/body validation below.
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
-				if ct == "" || strings.HasPrefix(ct, "text/plain") {
+				if !strings.Contains(ct, "application/json") && !strings.Contains(ct, "+json") {
 					resp.Header.Set("Content-Type", "application/json")
 				}
 			}
@@ -429,6 +431,9 @@ func (c *OpenAICompatLLM) doChatCompletionJSON(ctx context.Context, systemPrompt
 	}
 	if apiErr, ok := normalizeOpenAIAPIError(nil, httpResp, "openai_compat_llm"); ok {
 		return "", UsageMetadata{}, apiErr, nil
+	}
+	if completion == nil {
+		return "", UsageMetadata{}, nil, errors.New("decode LLM response: expected JSON object")
 	}
 
 	body := []byte(completion.RawJSON())

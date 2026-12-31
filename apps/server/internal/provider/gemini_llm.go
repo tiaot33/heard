@@ -40,21 +40,34 @@ func (t *geminiMetaTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	return resp, nil
 }
 
+func blockGeminiRedirects(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 func newGeminiSDKClient(baseURL, apiKey string, timeout time.Duration, baseHTTPClient *http.Client) (*genai.Client, error) {
 	var httpClient *http.Client
 	if baseHTTPClient != nil {
+		// Shallow-copy caller's client so we never mutate it while enforcing a strict
+		// no-redirect policy that prevents forwarding custom x-goog-api-key headers
+		// across origins (Go's stdlib only strips Authorization on cross-origin redirects).
 		cloned := *baseHTTPClient
 		cloned.Transport = &geminiMetaTransport{base: baseHTTPClient.Transport}
+		cloned.CheckRedirect = blockGeminiRedirects
 		httpClient = &cloned
 	} else {
 		httpClient = &http.Client{
-			Timeout:   timeout,
-			Transport: &geminiMetaTransport{base: http.DefaultTransport},
+			Timeout:       timeout,
+			Transport:     &geminiMetaTransport{base: http.DefaultTransport},
+			CheckRedirect: blockGeminiRedirects,
 		}
 	}
 
+	// Always pass an explicit non-empty BaseURL so genai.NewClient never silently
+	// falls back to host GOOGLE_GEMINI_BASE_URL env vars, keeping actual request
+	// destinations aligned with canonical origin validation.
+	resolvedBaseURL := cmp.Or(strings.TrimSpace(baseURL), DefaultGeminiBaseURL)
 	httpOpts := genai.HTTPOptions{
-		BaseURL: strings.TrimSpace(baseURL),
+		BaseURL: resolvedBaseURL,
 		// Disable SDK's built-in 5-attempt automatic retries so server retry/budget accounting owns retries.
 		RetryOptions: &genai.HTTPRetryOptions{
 			Attempts: new(int32(1)),
