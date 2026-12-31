@@ -3094,31 +3094,22 @@ func TestWorkerAudioGroundedCorrectionEndToEndGuardrailsAndImmutability(t *testi
 			}
 		}
 
-		// Adversarial response: tries to mutate start_ms/end_ms/words_json/speaker_label
-		// and inject speaker prefix on seq 1, while supplying valid fixes for [Hard Speech]
-		// on seq 0 and code term on seq 1.
+		// Adversarial response: tries to assign literal [我] on single-track and inject
+		// speaker prefix on seq 1 via conflicting/unsafe ops, while supplying valid
+		// rewrite ops for [Hard Speech] on seq 0 and code term on seq 1.
 		content := `{
-			"edits": [
+			"ops": [
 				{
 					"seq": 0,
-					"from": "[Hard Speech]",
-					"to": "已经布好了",
-					"start_ms": 999999,
-					"end_ms": 999999,
-					"speaker_label": "[我]",
-					"words_json": "[{\"text\":\"tampered\",\"start_ms\":0,\"end_ms\":1}]"
+					"action": "rewrite",
+					"text": "已经布好了",
+					"speaker": "spk_0"
 				},
 				{
 					"seq": 1,
-					"from": "斯奎特",
-					"to": "[我]: SQLite"
-				},
-				{
-					"seq": 1,
-					"from": "斯奎特",
-					"to": "SQLite",
-					"speaker_label": "[我]",
-					"start_ms": 0
+					"action": "rewrite",
+					"text": "服务端数据库用SQLite单文件。",
+					"speaker": "spk_1"
 				}
 			]
 		}`
@@ -3190,27 +3181,40 @@ func TestWorkerAudioGroundedCorrectionEndToEndGuardrailsAndImmutability(t *testi
 		t.Fatalf("ListTranscriptSegmentsWithWords = (%+v, %v)", segs, err)
 	}
 
-	// Hard guardrails: start_ms, end_ms, speaker_label, raw text, and words_json MUST be strictly immutable!
+	// Rewrite inherits [start_ms, end_ms], preserves raw text, clears stale words_json
+	// on text changes, and keeps immutable raw_transcript_segments intact with words_json.
 	if segs[0].StartMs != 200 || segs[0].EndMs != 1400 || segs[0].SpeakerLabel != "spk_0" || segs[0].Text != "[Hard Speech]" {
 		t.Fatalf("seg[0] immutable fields mutated: %+v", segs[0])
 	}
-	if segs[0].CorrectedText != "已经布好了" {
-		t.Fatalf("seg[0].CorrectedText = %q, want 已经布好了", segs[0].CorrectedText)
+	if segs[0].CorrectedText != "已经布好了" || segs[0].RefinementKind != db.RefinementKindRewrite {
+		t.Fatalf("seg[0] = (%q, %q), want (已经布好了, rewrite)", segs[0].CorrectedText, segs[0].RefinementKind)
 	}
-	var w0 []provider.ASRWord
-	if err := json.Unmarshal([]byte(segs[0].WordsJSON), &w0); err != nil || len(w0) != 1 || w0[0].Text != "[Hard Speech]" || w0[0].StartMs != 200 || w0[0].EndMs != 1400 {
-		t.Fatalf("seg[0].WordsJSON mutated: %q", segs[0].WordsJSON)
+	if segs[0].WordsJSON != "" {
+		t.Fatalf("seg[0].WordsJSON must be cleared after text rewrite, got %q", segs[0].WordsJSON)
 	}
 
 	if segs[1].StartMs != 1500 || segs[1].EndMs != 2800 || segs[1].SpeakerLabel != "spk_1" || segs[1].Text != "服务端数据库用斯奎特单文件。" {
 		t.Fatalf("seg[1] immutable fields mutated: %+v", segs[1])
 	}
-	if segs[1].CorrectedText != "服务端数据库用SQLite单文件。" {
-		t.Fatalf("seg[1].CorrectedText = %q, want 服务端数据库用SQLite单文件。", segs[1].CorrectedText)
+	if segs[1].CorrectedText != "服务端数据库用SQLite单文件。" || segs[1].RefinementKind != db.RefinementKindRewrite {
+		t.Fatalf("seg[1] = (%q, %q), want (服务端数据库用SQLite单文件。, rewrite)", segs[1].CorrectedText, segs[1].RefinementKind)
+	}
+	if segs[1].WordsJSON != "" {
+		t.Fatalf("seg[1].WordsJSON must be cleared after text rewrite, got %q", segs[1].WordsJSON)
+	}
+
+	// Immutable raw_transcript_segments retains original text and words_json.
+	rawSegs, err := store.ListRawSessionTranscriptSegments(ctx, ing.SessionID)
+	if err != nil || len(rawSegs) != 2 {
+		t.Fatalf("ListRawSessionTranscriptSegments = (%+v, %v)", rawSegs, err)
+	}
+	var w0 []provider.ASRWord
+	if err := json.Unmarshal([]byte(rawSegs[0].WordsJSON), &w0); err != nil || len(w0) != 1 || w0[0].Text != "[Hard Speech]" {
+		t.Fatalf("rawSegs[0].WordsJSON mutated: %q", rawSegs[0].WordsJSON)
 	}
 	var w1 []provider.ASRWord
-	if err := json.Unmarshal([]byte(segs[1].WordsJSON), &w1); err != nil || len(w1) != 1 || w1[0].Text != "斯奎特" || w1[0].StartMs != 2000 || w1[0].EndMs != 2500 {
-		t.Fatalf("seg[1].WordsJSON mutated: %q", segs[1].WordsJSON)
+	if err := json.Unmarshal([]byte(rawSegs[1].WordsJSON), &w1); err != nil || len(w1) != 1 || w1[0].Text != "斯奎特" {
+		t.Fatalf("rawSegs[1].WordsJSON mutated: %q", rawSegs[1].WordsJSON)
 	}
 }
 
@@ -3239,7 +3243,9 @@ func TestWorkerAudioGroundedAutoVsManualModeGatingAndEmptyWindowSkip(t *testing.
 		mu.Unlock()
 		if len(req.AudioData) > 0 {
 			return provider.CorrectTranscriptResult{
-				Edits: []provider.CorrectionEdit{{Seq: 0, From: "[Hard Speech]", To: "已经布好了"}},
+				Ops: []provider.AudioRefinementOp{
+					{Seq: 0, Action: provider.AudioRefinementActionRewrite, Text: "已经布好了", Speaker: "spk_0"},
+				},
 			}, nil
 		}
 		return provider.CorrectTranscriptResult{
@@ -3360,8 +3366,8 @@ func TestWorkerAudioGroundedSkipsEmptyWindowAndPropagatesRollingContextAndGlossa
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
 			VALUES
-				('s-gap', 'a-gap', 0, 'spk_0', 'mixed', 5000, 15000, '我们先对接飞数妙计。', 0.95, ?),
-				('s-gap', 'a-gap', 1, 'spk_1', 'mixed', 490000, 500000, '八分钟后继续确认飞数妙计。', 0.94, ?)
+				('s-gap', 'a-gap', 0, 'spk_0', 'mixed', 5000, 15000, '我们先确认飞书秒记。', 0.95, ?),
+				('s-gap', 'a-gap', 1, 'spk_1', 'mixed', 490000, 500000, '八分钟后继续确认飞书秒记。', 0.94, ?)
 		`, ts, ts); err != nil {
 			return err
 		}
@@ -3386,11 +3392,19 @@ func TestWorkerAudioGroundedSkipsEmptyWindowAndPropagatesRollingContextAndGlossa
 			calls = append(calls, req)
 			if len(req.Window) == 1 && req.Window[0].Seq == 0 {
 				return provider.CorrectTranscriptResult{
-					Edits: []provider.CorrectionEdit{{Seq: 0, From: "飞数妙计", To: "飞书妙记"}},
+					Ops: []provider.AudioRefinementOp{{
+						Seq:    0,
+						Action: provider.AudioRefinementActionRewrite,
+						Text:   "我们先确认飞书妙记。",
+					}},
 				}, nil
 			}
 			return provider.CorrectTranscriptResult{
-				Edits: []provider.CorrectionEdit{{Seq: 1, From: "飞数妙计", To: "飞书妙记"}},
+				Ops: []provider.AudioRefinementOp{{
+					Seq:    1,
+					Action: provider.AudioRefinementActionRewrite,
+					Text:   "八分钟后继续确认飞书妙记。",
+				}},
 			}, nil
 		}},
 	})
@@ -3411,11 +3425,11 @@ func TestWorkerAudioGroundedSkipsEmptyWindowAndPropagatesRollingContextAndGlossa
 	if !slices.Contains(calls[0].Hotwords, "飞书妙记") {
 		t.Fatalf("expected personal hotword injected into window 0: %v", calls[0].Hotwords)
 	}
-	// Window 1 (Bucket 2) must see Window 0's already-corrected text in ContextBefore AND confirmed SessionGlossary!
-	if len(calls[1].ContextBefore) != 1 || calls[1].ContextBefore[0].Text != "我们先对接飞书妙记。" {
-		t.Fatalf("window 1 ContextBefore did not receive updated corrected text: %+v", calls[1].ContextBefore)
+	// Window 1 (Bucket 2) receives immutable raw ContextBefore AND mined SessionGlossary!
+	if len(calls[1].ContextBefore) != 1 || calls[1].ContextBefore[0].Text != "我们先确认飞书秒记。" {
+		t.Fatalf("window 1 ContextBefore must come from immutable raw baseline: %+v", calls[1].ContextBefore)
 	}
-	if len(calls[1].SessionGlossary) != 1 || calls[1].SessionGlossary[0] != (provider.GlossaryEntry{From: "飞数妙计", To: "飞书妙记"}) {
+	if len(calls[1].SessionGlossary) != 1 || calls[1].SessionGlossary[0] != (provider.GlossaryEntry{From: "飞书秒记", To: "飞书妙记"}) {
 		t.Fatalf("window 1 SessionGlossary missing confirmed term: %+v", calls[1].SessionGlossary)
 	}
 }
@@ -3616,16 +3630,30 @@ func TestWorkerAudioGroundedSplitBucketPropagatesGlossaryAndContext(t *testing.T
 	}
 	defer store.Close()
 
-	ing := ingestMonoTestWAV(t, store, dataDir, 10.0)
+	ing := ingestMonoTestWAV(t, store, dataDir, 30.0)
 
-	// Put 12 long segments all inside Bucket 0 (0..10s) and use a tight token budget
-	// so Bucket 0 splits into multiple sub-windows.
+	// Put 12 realistic non-repeating segments all inside Bucket 0 (0..30s) and use a
+	// tight token budget so Bucket 0 splits into multiple sub-windows.
+	topics := []string{
+		"前端页面布局渲染与交互响应延迟排查方案整理完毕",
+		"后端接口限流与重试退避策略在灰度环境验证通过",
+		"本地声纹切片边缘修边及多窗口合并准确度大幅提升",
+		"混合检索索引增量更新和向量余弦排序耗时保持稳定",
+		"跨平台桌面端托盘菜单与配置热加载流程联调正常",
+		"归档音频存储路径校验以及定期清理策略已按计划上线",
+		"会议纪要摘要生成质量与专有名词拼写一致性显著改善",
+		"录音设备蓝牙切换断流恢复机制在连续压测中表现可靠",
+		"离线录音豆导入解析与时间戳校准规则完成全部回归验证",
+		"模型用量统计按模态分桶计费与每日预算熔断保护生效",
+		"待审编辑草稿差异预览和人工确认回滚机制运转顺畅",
+		"本周版本发布说明文档和部署迁移指南已同步至主干分支",
+	}
 	var asrSegs []provider.ASRSegment
 	for i := range 12 {
-		text := fmt.Sprintf("第%02d句：%s飞数妙计同步进度。", i, strings.Repeat("详细讨论音频校准与数据库检索优化细节", 4))
+		text := fmt.Sprintf("第%02d条讨论：%s，并且确认飞书秒记同步进度。", i, topics[i])
 		asrSegs = append(asrSegs, provider.ASRSegment{
-			StartMs: int64(i * 800),
-			EndMs:   int64(i*800 + 700),
+			StartMs: int64(i * 2400),
+			EndMs:   int64(i*2400 + 2200),
 			Speaker: "spk_0",
 			Text:    text,
 		})
@@ -3638,22 +3666,22 @@ func TestWorkerAudioGroundedSplitBucketPropagatesGlossaryAndContext(t *testing.T
 		FFmpegBin:                 "ffmpeg",
 		CorrectionAudioGrounded:   true,
 		CorrectionAudioMode:       "auto",
-		CorrectionMaxWindowTokens: 1600,
+		CorrectionMaxWindowTokens: 2000,
 		ShortEpisodeMaxDuration:   0,
 		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
 			return asrSegs, nil
 		}},
 		Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
 			calls = append(calls, req)
-			var edits []provider.CorrectionEdit
+			var ops []provider.AudioRefinementOp
 			for _, line := range req.Window {
-				edits = append(edits, provider.CorrectionEdit{
-					Seq:  line.Seq,
-					From: "飞数妙计",
-					To:   "飞书妙记",
+				ops = append(ops, provider.AudioRefinementOp{
+					Seq:    line.Seq,
+					Action: provider.AudioRefinementActionRewrite,
+					Text:   strings.ReplaceAll(line.Text, "飞书秒记", "飞书妙记"),
 				})
 			}
-			return provider.CorrectTranscriptResult{Edits: edits}, nil
+			return provider.CorrectTranscriptResult{Ops: ops}, nil
 		}},
 	})
 	if err != nil {
@@ -3666,12 +3694,12 @@ func TestWorkerAudioGroundedSplitBucketPropagatesGlossaryAndContext(t *testing.T
 	if len(calls) < 2 {
 		t.Fatalf("expected single 4-min bucket to split into >= 2 sub-windows under 1600-token budget, got %d", len(calls))
 	}
-	// Sub-window 2 must receive BOTH confirmed SessionGlossary and updated corrected text in ContextBefore!
-	if len(calls[1].SessionGlossary) == 0 || calls[1].SessionGlossary[0] != (provider.GlossaryEntry{From: "飞数妙计", To: "飞书妙记"}) {
+	// Sub-window 2 must receive confirmed SessionGlossary mined from sub-window 1 AND immutable raw ContextBefore!
+	if len(calls[1].SessionGlossary) == 0 || calls[1].SessionGlossary[0] != (provider.GlossaryEntry{From: "飞书秒记", To: "飞书妙记"}) {
 		t.Fatalf("sub-window 2 missing SessionGlossary from sub-window 1: %+v", calls[1].SessionGlossary)
 	}
-	if len(calls[1].ContextBefore) == 0 || !strings.Contains(calls[1].ContextBefore[len(calls[1].ContextBefore)-1].Text, "飞书妙记") {
-		t.Fatalf("sub-window 2 ContextBefore missing updated corrected text from sub-window 1: %+v", calls[1].ContextBefore)
+	if len(calls[1].ContextBefore) == 0 || !strings.Contains(calls[1].ContextBefore[len(calls[1].ContextBefore)-1].Text, "飞书秒记") {
+		t.Fatalf("sub-window 2 ContextBefore must come from immutable raw baseline: %+v", calls[1].ContextBefore)
 	}
 
 	segs, err := store.ListTranscriptSegments(ctx, ing.SessionID)

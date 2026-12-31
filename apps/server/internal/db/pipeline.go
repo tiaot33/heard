@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"uuid"
@@ -172,6 +173,11 @@ type AssetRefinedSegments struct {
 	AssetID  string
 	Segments []TranscriptSegment
 	MarkDone bool
+	// AllocatedNewLabels optionally lists newly minted canonical speaker labels
+	// (from spk_new_* during audio refinement) so ReplaceSessionAssetsRefinedSegments
+	// can atomically remap any label that collided with a concurrent human
+	// confirmation inside the same SQLite write transaction.
+	AllocatedNewLabels []string
 }
 
 type RestoreSessionRawResult struct {
@@ -266,19 +272,26 @@ type PipelineCompletion struct {
 	ExpectedSnapshotHash        string
 	ExpectedSpeakerSnapshotHash string
 	Chunks                      []SemanticChunk
-	Speakers              []SessionSpeaker
-	Drafts                []EditDraft
-	ReplacePipelineDrafts bool
-	RequireCorrection     bool
-	UpdateSummary         bool
-	UpdateKind            bool
-	Kind                  string
-	DurationMs            int64
-	Summary               string
-	KeyConclusionsJSON    string
-	NewTags               []string
-	StatsJSON             string
-	Now                   time.Time
+	Speakers                    []SessionSpeaker
+	Drafts                      []EditDraft
+	ReplacePipelineDrafts       bool
+	RequireCorrection           bool
+	UpdateSummary               bool
+	UpdateKind                  bool
+	Kind                        string
+	DurationMs                  int64
+	Summary                     string
+	KeyConclusionsJSON          string
+	NewTags                     []string
+	StatsJSON                   string
+	ResetVoiceprint             bool
+	SupersedeStaleVoiceprint    bool
+	EnqueueVoiceprint           bool
+	Now                         time.Time
+}
+
+type PipelineCompletionResult struct {
+	VoiceprintReset ResetSessionVoiceprintResult
 }
 
 type ownedJob struct {
@@ -2341,9 +2354,15 @@ func (s *Store) TrySettleStaleFinalizer(ctx context.Context, jobID, leaseToken, 
 }
 
 func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) error {
+	_, err := s.CompletePipelineJobWithResult(ctx, p)
+	return err
+}
+
+func (s *Store) CompletePipelineJobWithResult(ctx context.Context, p PipelineCompletion) (PipelineCompletionResult, error) {
 	enteredAt := time.Now()
 	nowUTC := p.Now.UTC()
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+	var compRes PipelineCompletionResult
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
 		curNow := txNow(nowUTC, enteredAt)
 		owned, err := assertJobOwnedTx(ctx, tx, p.JobID, p.LeaseToken, curNow)
 		if err != nil {
@@ -2443,7 +2462,21 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 		if _, err := tx.ExecContext(ctx, `DELETE FROM session_speakers WHERE session_id = ?`, p.SessionID); err != nil {
 			return fmt.Errorf("delete existing session speakers: %w", err)
 		}
-		if len(p.Speakers) > 0 {
+		activeSpeakerLabels := make(map[string]bool, len(p.Speakers))
+		for _, sp := range p.Speakers {
+			activeSpeakerLabels[sp.SpeakerLabel] = true
+		}
+		var confirmedZeroTurnLabels []string
+		for _, lbl := range slices.Sorted(maps.Keys(existingSpeakers)) {
+			if activeSpeakerLabels[lbl] {
+				continue
+			}
+			if strings.TrimSpace(existingSpeakers[lbl].confirmedAt) != "" {
+				confirmedZeroTurnLabels = append(confirmedZeroTurnLabels, lbl)
+			}
+		}
+
+		if len(p.Speakers) > 0 || len(confirmedZeroTurnLabels) > 0 {
 			var selfSpeaker *Speaker
 			for _, sp := range p.Speakers {
 				if sp.SpeakerLabel == SelfSpeakerLabel {
@@ -2478,20 +2511,25 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 					speakerID = sp.SpeakerID
 				}
 				if prev, ok := existingSpeakers[sp.SpeakerLabel]; ok {
-					if prev.displayName != "" {
-						displayName = prev.displayName
-					}
-					if prev.speakerID.Valid && speakerID == nil {
-						speakerID = prev.speakerID.String
-					}
-					if prev.resolutionSource != "" && resolutionSource == "" {
-						resolutionSource = prev.resolutionSource
-					}
-					if prev.confidence > 0 && confidence == 0 {
-						confidence = prev.confidence
-					}
-					if prev.confirmedAt != "" && confirmedAt == "" {
-						confirmedAt = prev.confirmedAt
+					skipStaleUnconfirmedVP := p.ResetVoiceprint &&
+						prev.resolutionSource == "voiceprint" &&
+						strings.TrimSpace(prev.confirmedAt) == ""
+					if !skipStaleUnconfirmedVP {
+						if prev.displayName != "" {
+							displayName = prev.displayName
+						}
+						if prev.speakerID.Valid && speakerID == nil {
+							speakerID = prev.speakerID.String
+						}
+						if prev.resolutionSource != "" && resolutionSource == "" {
+							resolutionSource = prev.resolutionSource
+						}
+						if prev.confidence > 0 && confidence == 0 {
+							confidence = prev.confidence
+						}
+						if prev.confirmedAt != "" && confirmedAt == "" {
+							confirmedAt = prev.confirmedAt
+						}
 					}
 				}
 				if sp.SpeakerLabel == SelfSpeakerLabel && selfSpeaker != nil {
@@ -2509,6 +2547,21 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 					resolutionSource, confidence, confirmedAt, nowStr,
 				); err != nil {
 					return fmt.Errorf("insert session speaker %q: %w", sp.SpeakerLabel, err)
+				}
+			}
+
+			for _, lbl := range confirmedZeroTurnLabels {
+				prev := existingSpeakers[lbl]
+				var speakerID any
+				if prev.speakerID.Valid {
+					speakerID = prev.speakerID.String
+				}
+				if _, err := stmt.ExecContext(ctx,
+					p.SessionID, lbl, speakerID, prev.displayName,
+					0, 0, 0.0,
+					prev.resolutionSource, prev.confidence, prev.confirmedAt, nowStr,
+				); err != nil {
+					return fmt.Errorf("preserve confirmed zero-turn session speaker %q: %w", lbl, err)
 				}
 			}
 		}
@@ -2601,8 +2654,58 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrLeaseLost
 		}
-		if err := ClearVoiceprintAttemptsTx(ctx, tx, p.SessionID); err != nil {
-			return err
+		if p.ResetVoiceprint {
+			vpRes, err := ResetSessionVoiceprintAfterStructuralChangeTx(ctx, tx, p.SessionID, nowStr, ResetSessionVoiceprintOptions{
+				EnqueueNew: p.EnqueueVoiceprint,
+			})
+			if err != nil {
+				return err
+			}
+			compRes.VoiceprintReset = vpRes
+		} else {
+			if p.SupersedeStaleVoiceprint {
+				leases, superseded, err := SupersedeActiveVoiceprintJobsTx(ctx, tx, p.SessionID, nowStr)
+				if err != nil {
+					return err
+				}
+				compRes.VoiceprintReset.CancelledLeases = leases
+				compRes.VoiceprintReset.SupersededJobs = superseded
+				needsSuccessor := superseded > 0
+				if !needsSuccessor && p.EnqueueVoiceprint {
+					// Also re-enqueue when an in-flight voiceprint job raced ahead of
+					// finalization and already settled itself as stale_transcript after
+					// our refined-segment replacement changed segment IDs.
+					var latestDoneStage string
+					stageErr := tx.QueryRowContext(ctx, `
+						SELECT stage
+						FROM jobs
+						WHERE session_id = ?
+						  AND job_type = 'voiceprint'
+						  AND status = 'done'
+						ORDER BY updated_at DESC, id DESC
+						LIMIT 1
+					`, p.SessionID).Scan(&latestDoneStage)
+					if stageErr == nil && latestDoneStage == "stale_transcript" {
+						needsSuccessor = true
+					} else if stageErr != nil && !errors.Is(stageErr, sql.ErrNoRows) {
+						return fmt.Errorf("check latest done voiceprint job for %s: %w", p.SessionID, stageErr)
+					}
+				}
+				if needsSuccessor && p.EnqueueVoiceprint {
+					jobID, enqueued, err := enqueueEligibleVoiceprintForSessionTx(ctx, tx, p.SessionID, nowStr)
+					if err != nil {
+						return err
+					}
+					compRes.VoiceprintReset.EnqueuedJobID = jobID
+					compRes.VoiceprintReset.Enqueued = enqueued
+				}
+			}
+			if _, err := DetachZeroTurnVerifiedEmbeddingsTx(ctx, tx, p.SessionID); err != nil {
+				return err
+			}
+			if err := ClearVoiceprintAttemptsTx(ctx, tx, p.SessionID); err != nil {
+				return err
+			}
 		}
 		if _, err := RecomputeSessionSelfParticipatedTx(ctx, tx, p.SessionID, "", nowStr); err != nil {
 			return err
@@ -2612,6 +2715,7 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 		}
 		return nil
 	})
+	return compRes, err
 }
 
 func (s *Store) CompleteStageRerunEmbedJob(ctx context.Context, jobID, leaseToken, sessionID, expectedSpeakerHash string, chunks []SemanticChunk, now time.Time) error {
@@ -3648,6 +3752,11 @@ func (s *Store) ReplaceSessionAssetsRefinedSegments(
 		activeSessionID := owned.sessionID
 		nowStr := FormatTimestamp(curNow)
 
+		speakerRemapByAsset, err := resolveAllocatedSpeakerCollisionsTx(ctx, tx, activeSessionID, assets)
+		if err != nil {
+			return err
+		}
+
 		for _, assetReq := range assets {
 			var isPrimaryOwned bool
 			if err := tx.QueryRowContext(ctx, `
@@ -3728,7 +3837,13 @@ func (s *Store) ReplaceSessionAssetsRefinedSegments(
 			}
 
 			normalized := make([]TranscriptSegment, len(assetReq.Segments))
+			assetRemap := speakerRemapByAsset[assetReq.AssetID]
 			for idx, seg := range assetReq.Segments {
+				if len(assetRemap) > 0 {
+					if remapped, ok := assetRemap[seg.SpeakerLabel]; ok {
+						seg.SpeakerLabel = remapped
+					}
+				}
 				if !IsValidRefinementKind(seg.RefinementKind) {
 					return &ValidationError{Msg: fmt.Sprintf("invalid refinement_kind %q", seg.RefinementKind)}
 				}
@@ -3871,7 +3986,7 @@ func (s *Store) ReplaceSessionAssetsRefinedSegments(
 		}
 
 		selfCompletedAssetID := ""
-		if len(assets) == 1 && assets[0].MarkDone {
+		if len(assets) == 1 {
 			selfCompletedAssetID = assets[0].AssetID
 		}
 		loaded, err := buildSessionTranscriptSnapshotTx(ctx, tx, activeSessionID, true, selfCompletedAssetID)
@@ -3885,6 +4000,204 @@ func (s *Store) ReplaceSessionAssetsRefinedSegments(
 		return SessionTranscriptSnapshot{}, err
 	}
 	return snap, nil
+}
+
+func splitSpeakerPrefixAndNum(label string) (prefix string, num int, ok bool) {
+	s := strings.TrimSpace(label)
+	if s == "" || s == SelfSpeakerLabel {
+		return "", 0, false
+	}
+	lower := strings.ToLower(s)
+	cut := 0
+	for len(lower)-cut >= 3 && (lower[cut] == 'c' || lower[cut] == 'w') {
+		i := cut + 1
+		for i < len(lower) && lower[i] >= '0' && lower[i] <= '9' {
+			i++
+		}
+		if i > cut+1 && i < len(lower) && lower[i] == '_' {
+			cut = i + 1
+			continue
+		}
+		break
+	}
+	rest := lower[cut:]
+	switch {
+	case strings.HasPrefix(rest, "spk_"):
+		rest = rest[len("spk_"):]
+	case strings.HasPrefix(rest, "speaker_"):
+		rest = rest[len("speaker_"):]
+	default:
+		return "", 0, false
+	}
+	if rest == "" {
+		return "", 0, false
+	}
+	for i := range len(rest) {
+		if rest[i] < '0' || rest[i] > '9' {
+			return "", 0, false
+		}
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil || n < 0 {
+		return "", 0, false
+	}
+	return s[:cut], n, true
+}
+
+// resolveAllocatedSpeakerCollisionsTx checks whether any newly minted speaker
+// label in assets (AllocatedNewLabels) collided with a concurrently confirmed
+// session_speakers label (confirmed_at != '') inside the active WriteTx. When a
+// collision is detected, it deterministically remaps each colliding newly minted
+// label to the next unused canonical speaker number while preserving chunk prefixes.
+func resolveAllocatedSpeakerCollisionsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	sessionID string,
+	assets []AssetRefinedSegments,
+) (map[string]map[string]string, error) {
+	hasAllocated := false
+	for _, a := range assets {
+		if len(a.AllocatedNewLabels) > 0 {
+			hasAllocated = true
+			break
+		}
+	}
+	if !hasAllocated {
+		return nil, nil
+	}
+
+	confRows, err := tx.QueryContext(ctx, `
+		SELECT speaker_label
+		FROM session_speakers
+		WHERE session_id = ? AND confirmed_at != ''
+	`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("load confirmed speakers for collision check (%s): %w", sessionID, err)
+	}
+	confirmedSet := make(map[string]bool)
+	for confRows.Next() {
+		var lbl string
+		if err := confRows.Scan(&lbl); err != nil {
+			_ = confRows.Close()
+			return nil, fmt.Errorf("scan confirmed speaker label: %w", err)
+		}
+		if trimmed := strings.TrimSpace(lbl); trimmed != "" {
+			confirmedSet[trimmed] = true
+		}
+	}
+	if err := confRows.Err(); err != nil {
+		_ = confRows.Close()
+		return nil, fmt.Errorf("iterate confirmed speakers: %w", err)
+	}
+	if err := confRows.Close(); err != nil {
+		return nil, fmt.Errorf("close confirmed speakers: %w", err)
+	}
+	if len(confirmedSet) == 0 {
+		return nil, nil
+	}
+
+	hasCollision := false
+	for _, a := range assets {
+		for _, lbl := range a.AllocatedNewLabels {
+			if confirmedSet[strings.TrimSpace(lbl)] {
+				hasCollision = true
+				break
+			}
+		}
+		if hasCollision {
+			break
+		}
+	}
+	if !hasCollision {
+		return nil, nil
+	}
+
+	rawRows, err := tx.QueryContext(ctx, `
+		SELECT DISTINCT speaker_label
+		FROM raw_transcript_segments
+		WHERE session_id = ?
+	`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("load raw speaker labels for collision check (%s): %w", sessionID, err)
+	}
+	rawSet := make(map[string]bool)
+	for rawRows.Next() {
+		var lbl string
+		if err := rawRows.Scan(&lbl); err != nil {
+			_ = rawRows.Close()
+			return nil, fmt.Errorf("scan raw speaker label: %w", err)
+		}
+		if trimmed := strings.TrimSpace(lbl); trimmed != "" {
+			rawSet[trimmed] = true
+		}
+	}
+	if err := rawRows.Err(); err != nil {
+		_ = rawRows.Close()
+		return nil, fmt.Errorf("iterate raw speaker labels: %w", err)
+	}
+	if err := rawRows.Close(); err != nil {
+		return nil, fmt.Errorf("close raw speaker labels: %w", err)
+	}
+
+	usedLabels := make(map[string]bool, len(confirmedSet)+len(rawSet)+8)
+	maxNum := -1
+	trackUsed := func(lbl string) {
+		lbl = strings.TrimSpace(lbl)
+		if lbl == "" {
+			return
+		}
+		usedLabels[lbl] = true
+		if _, n, ok := splitSpeakerPrefixAndNum(lbl); ok && n > maxNum {
+			maxNum = n
+		}
+	}
+	for lbl := range confirmedSet {
+		trackUsed(lbl)
+	}
+	for lbl := range rawSet {
+		trackUsed(lbl)
+	}
+	for _, a := range assets {
+		for _, seg := range a.Segments {
+			trackUsed(seg.SpeakerLabel)
+		}
+		for _, lbl := range a.AllocatedNewLabels {
+			trackUsed(lbl)
+		}
+	}
+
+	nextNum := maxNum + 1
+	remaps := make(map[string]map[string]string)
+	for _, a := range assets {
+		sortedAlloc := slices.Clone(a.AllocatedNewLabels)
+		slices.Sort(sortedAlloc)
+		for _, rawLbl := range sortedAlloc {
+			lbl := strings.TrimSpace(rawLbl)
+			if lbl == "" || lbl == SelfSpeakerLabel || !confirmedSet[lbl] || rawSet[lbl] {
+				continue
+			}
+			if remaps[a.AssetID] != nil {
+				if _, already := remaps[a.AssetID][lbl]; already {
+					continue
+				}
+			}
+			prefix, _, _ := splitSpeakerPrefixAndNum(lbl)
+			for {
+				cand := fmt.Sprintf("%sspk_%d", prefix, nextNum)
+				nextNum++
+				if usedLabels[cand] {
+					continue
+				}
+				usedLabels[cand] = true
+				if remaps[a.AssetID] == nil {
+					remaps[a.AssetID] = make(map[string]string)
+				}
+				remaps[a.AssetID][lbl] = cand
+				break
+			}
+		}
+	}
+	return remaps, nil
 }
 
 // RestoreSessionRawTranscript atomically restores a session's active

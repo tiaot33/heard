@@ -3,6 +3,8 @@ package pipeline
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -1314,12 +1316,450 @@ func (w *Worker) correctAssetTranscript(ctx context.Context, rt *workerRuntime, 
 	return w.correctAssetTranscriptWithMode(ctx, rt, job, asset, snap, false)
 }
 
+type correctionGlossaryPair struct {
+	from string
+	to   string
+}
+
+type assetAudioRefinementOutcome struct {
+	assetID            string
+	refinedSegments    []db.TranscriptSegment
+	allocatedNewLabels []string
+	markDone           bool
+	failedWindows      int
+	totalWindows       int
+	structuralChanged  bool
+	rewritten          int
+	splitSources       int
+	splitSegments      int
+	speakerFixed       int
+	dropped            int
+	rejected           int
+}
+
+func computeTranscriptStructuralSignature(segments []db.TranscriptSegment) string {
+	h := sha256.New()
+	for _, seg := range segments {
+		fmt.Fprintf(h, "%s\x00%d\x00%s\x00%s\x00%d\x00%d\n",
+			seg.AssetID, seg.Seq, seg.SpeakerLabel, seg.Channel, seg.StartMs, seg.EndMs)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (w *Worker) persistCorrectionGlossaryHits(ctx context.Context, sessionID string, counts map[correctionGlossaryPair]int) {
+	if len(counts) == 0 {
+		return
+	}
+	rawHits := make([]db.CorrectionGlossaryHit, 0, len(counts))
+	for pair, cnt := range counts {
+		rawHits = append(rawHits, db.CorrectionGlossaryHit{
+			From:        pair.from,
+			To:          pair.to,
+			Occurrences: cnt,
+		})
+	}
+	if hits := ExtractHotwordCandidatesFromPairs(rawHits); len(hits) > 0 {
+		if recErr := w.store.RecordCorrectionGlossaryHits(ctx, sessionID, hits, w.now()); recErr != nil {
+			w.logger.Warn("record correction glossary hits failed", "session_id", sessionID, "err", recErr)
+		}
+	}
+}
+
+func (w *Worker) loadConfirmedSpeakerLabels(ctx context.Context, sessionID string) []string {
+	speakers, err := w.store.ListSessionSpeakers(ctx, sessionID)
+	if err != nil || len(speakers) == 0 {
+		return nil
+	}
+	var out []string
+	for _, sp := range speakers {
+		if strings.TrimSpace(sp.ConfirmedAt) != "" {
+			if lbl := strings.TrimSpace(sp.SpeakerLabel); lbl != "" {
+				out = append(out, lbl)
+			}
+		}
+	}
+	return out
+}
+
+func (w *Worker) refineAssetAudioInMemory(
+	ctx context.Context,
+	rt *workerRuntime,
+	job db.Job,
+	sess db.Session,
+	asset db.AudioAsset,
+	audioPath string,
+	rawSegments []db.TranscriptSegment,
+	knownSpeakers []string,
+	reservedSpeakers []string,
+	hotwords []string,
+	tags []string,
+	glossary *[]provider.GlossaryEntry,
+	glossarySeen map[string]struct{},
+	glossaryCounts map[correctionGlossaryPair]int,
+	nextSpeakerNum *int,
+	rerunMode bool,
+) (assetAudioRefinementOutcome, error) {
+	out := assetAudioRefinementOutcome{
+		assetID:  asset.ID,
+		markDone: true,
+	}
+	if len(rawSegments) == 0 {
+		return out, nil
+	}
+
+	tmpDir, tmpErr := os.MkdirTemp("", "heard-corr-audio-*")
+	if tmpErr != nil {
+		return assetAudioRefinementOutcome{}, fmt.Errorf("create temp dir for audio-grounded correction: %w", tmpErr)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	dualTrack := asset.ChannelLayout == "dual_me_remote" || hasDualTrackChannel(rawSegments)
+	assetOffsetMs := computeAssetOffsetMs(sess.StartedAt, asset.StartedAt)
+	assetDurMs := asset.DurationMs
+	if asset.SourceEndMs > asset.SourceOffsetMs {
+		assetDurMs = asset.SourceEndMs - max(int64(0), asset.SourceOffsetMs)
+	}
+	segTenths := computeAudioSegmentTokenTenths(rawSegments, assetOffsetMs, dualTrack)
+	buckets := BuildAudioCorrectionBuckets(rawSegments, assetOffsetMs, assetDurMs)
+	baseFileOffsetMs := max(int64(0), asset.SourceOffsetMs)
+
+	out.refinedSegments = make([]db.TranscriptSegment, 0, len(rawSegments))
+	allocatedSeen := make(map[string]struct{})
+
+	appendUntouchedWindow := func(segs []db.TranscriptSegment) {
+		for _, seg := range segs {
+			out.refinedSegments = append(out.refinedSegments, buildUntouchedAudioSegment(seg))
+		}
+	}
+
+	for _, bucket := range buckets {
+		for start := bucket.StartIdx; start < bucket.EndIdx; {
+			if ctx.Err() != nil {
+				return assetAudioRefinementOutcome{}, context.Cause(ctx)
+			}
+			metaReq := provider.CorrectTranscriptRequest{
+				SessionTitle:       sess.Title,
+				SourceType:         sess.SourceType,
+				SourceApp:          sess.SourceApp,
+				Tags:               tags,
+				Speakers:           knownSpeakers,
+				Hotwords:           hotwords,
+				SessionGlossary:    *glossary,
+				AudioFormat:        provider.DefaultAudioGroundedFormat,
+				AudioWindowStartMs: bucket.AudioStartMs,
+				AudioWindowEndMs:   bucket.AudioEndMs,
+				DualTrack:          dualTrack,
+			}
+			win, nextStart := nextAudioCorrectionWindowInBucket(rawSegments, segTenths, start, bucket, assetOffsetMs, CorrectionWindowOptions{
+				MaxWindowTokens: w.correctionMaxWindowTokens,
+				ContextTokens:   DefaultCorrectionContextTokens,
+				PromptOverhead:  metaReq,
+			})
+			winIdx := out.totalWindows
+			out.totalWindows++
+
+			req := metaReq
+			req.Hotwords = win.Hotwords
+			req.SessionGlossary = win.SessionGlossary
+			req.AudioWindowStartMs = win.AudioStartMs
+			req.AudioWindowEndMs = win.AudioEndMs
+			req.ContextBefore = toCorrectionLines(win.ContextBefore)
+			req.Window = toAudioCorrectionLines(win.Segments, assetOffsetMs)
+			req.ContextAfter = toCorrectionLines(win.ContextAfter)
+
+			if estTokens := EstimateCorrectionPromptTokens(req); estTokens > w.correctionMaxWindowTokens {
+				out.failedWindows++
+				w.logger.Warn("audio refinement window exceeds token budget; skipping window",
+					"job_id", job.ID,
+					"session_id", job.SessionID,
+					"asset_id", asset.ID,
+					"window_index", winIdx,
+					"estimated_tokens", estTokens,
+					"max_window_tokens", w.correctionMaxWindowTokens,
+				)
+				if rerunMode {
+					return assetAudioRefinementOutcome{}, fmt.Errorf("audio refinement window %d exceeded token budget (%d > %d)", winIdx, estTokens, w.correctionMaxWindowTokens)
+				}
+				appendUntouchedWindow(win.Segments)
+				start = nextStart
+				continue
+			}
+
+			fileStartMs := baseFileOffsetMs + win.AudioStartMs
+			fileEndMs := baseFileOffsetMs + win.AudioEndMs
+			if asset.SourceEndMs > asset.SourceOffsetMs {
+				if fileStartMs >= asset.SourceEndMs {
+					out.failedWindows++
+					if rerunMode {
+						return assetAudioRefinementOutcome{}, fmt.Errorf("audio refinement window %d outside episode bounds", winIdx)
+					}
+					appendUntouchedWindow(win.Segments)
+					start = nextStart
+					continue
+				}
+				fileEndMs = min(fileEndMs, asset.SourceEndMs)
+			}
+			if fileEndMs <= fileStartMs {
+				out.failedWindows++
+				if rerunMode {
+					return assetAudioRefinementOutcome{}, fmt.Errorf("audio refinement window %d has non-positive duration", winIdx)
+				}
+				appendUntouchedWindow(win.Segments)
+				start = nextStart
+				continue
+			}
+
+			oggPath := filepath.Join(tmpDir, fmt.Sprintf("win-%04d.ogg", winIdx))
+			extErr := ExtractSpeechClipOpus(ctx, w.ffmpegBin, audioPath, oggPath, fileStartMs, fileEndMs)
+			var oggBytes []byte
+			if extErr == nil {
+				oggBytes, extErr = os.ReadFile(oggPath)
+			}
+			_ = os.Remove(oggPath)
+			if extErr != nil {
+				if ctx.Err() != nil {
+					return assetAudioRefinementOutcome{}, context.Cause(ctx)
+				}
+				out.failedWindows++
+				w.logger.Warn("audio refinement Ogg Opus extraction failed",
+					"job_id", job.ID,
+					"session_id", job.SessionID,
+					"asset_id", asset.ID,
+					"window_index", winIdx,
+					"err", extErr,
+				)
+				if rerunMode {
+					return assetAudioRefinementOutcome{}, fmt.Errorf("extract audio refinement window %d: %w", winIdx, extErr)
+				}
+				appendUntouchedWindow(win.Segments)
+				start = nextStart
+				continue
+			}
+			req.AudioData = oggBytes
+
+			winAudioDurMs := max(int64(0), win.AudioEndMs-win.AudioStartMs)
+			res, corrErr := w.callCorrect(ctx, rt, req, winAudioDurMs)
+			if corrErr != nil {
+				if _, isBudget := errors.AsType[*BudgetExceededError](corrErr); isBudget {
+					return assetAudioRefinementOutcome{}, corrErr
+				}
+				if ctx.Err() != nil {
+					return assetAudioRefinementOutcome{}, context.Cause(ctx)
+				}
+				out.failedWindows++
+				corrProv, _ := providerIdentity(rt.corrector)
+				provName, statusCode, errCategory := classifyCorrectionWindowError(corrErr, corrProv)
+				w.logger.Warn("audio refinement window failed",
+					"job_id", job.ID,
+					"session_id", job.SessionID,
+					"asset_id", asset.ID,
+					"window_index", winIdx,
+					"provider", provName,
+					"status_code", statusCode,
+					"error_category", errCategory,
+				)
+				if rerunMode {
+					return assetAudioRefinementOutcome{}, fmt.Errorf("audio refinement window %d failed (%s): %w", winIdx, errCategory, corrErr)
+				}
+				appendUntouchedWindow(win.Segments)
+				start = nextStart
+				continue
+			}
+
+			remainingAfterWindow := len(rawSegments) - nextStart
+			allowDropAll := len(out.refinedSegments) > 0 || remainingAfterWindow > 0
+			opRes := ApplyAudioRefinementOps(win.Segments, res.Ops, AudioRefinementOptions{
+				DualTrack:        dualTrack,
+				KnownSpeakers:    knownSpeakers,
+				ReservedSpeakers: reservedSpeakers,
+				ChunkIndex:       asset.ChunkIndex,
+				NextSpeakerNum:   *nextSpeakerNum,
+				AllowDropAll:     allowDropAll,
+			})
+			*nextSpeakerNum = opRes.NextSpeakerNum
+			if opRes.Rejected > 0 {
+				w.logger.Warn("rejected unsafe audio refinement ops",
+					"job_id", job.ID,
+					"session_id", job.SessionID,
+					"asset_id", asset.ID,
+					"window_index", winIdx,
+					"rewritten", opRes.Rewritten,
+					"split_sources", opRes.SplitSources,
+					"speaker_fixed", opRes.SpeakerFixed,
+					"dropped", opRes.Dropped,
+					"rejected", opRes.Rejected,
+				)
+			}
+
+			out.refinedSegments = append(out.refinedSegments, opRes.Segments...)
+			for _, allocated := range opRes.AllocatedNewLabels {
+				if _, seen := allocatedSeen[allocated]; !seen && allocated != "" {
+					allocatedSeen[allocated] = struct{}{}
+					out.allocatedNewLabels = append(out.allocatedNewLabels, allocated)
+				}
+			}
+			out.rewritten += opRes.Rewritten
+			out.splitSources += opRes.SplitSources
+			out.splitSegments += opRes.SplitSegments
+			out.speakerFixed += opRes.SpeakerFixed
+			out.dropped += opRes.Dropped
+			out.rejected += opRes.Rejected
+			if opRes.StructuralChanged {
+				out.structuralChanged = true
+			}
+
+			for _, hit := range opRes.HotwordDiffPairs {
+				normFrom := strings.TrimSpace(hit.From)
+				normTo := strings.TrimSpace(hit.To)
+				if normFrom == "" || normTo == "" || normFrom == normTo {
+					continue
+				}
+				glossaryCounts[correctionGlossaryPair{from: normFrom, to: normTo}] += max(1, hit.Occurrences)
+				if _, exists := glossarySeen[normFrom]; !exists && len(*glossary) < maxSessionGlossaryEntries {
+					glossarySeen[normFrom] = struct{}{}
+					*glossary = append(*glossary, provider.GlossaryEntry{
+						From: normFrom,
+						To:   normTo,
+					})
+				}
+			}
+
+			start = nextStart
+		}
+	}
+
+	// Defensive double guard: an asset with raw segments must never drop to 0 active segments.
+	if len(out.refinedSegments) == 0 && len(rawSegments) > 0 {
+		out.refinedSegments = make([]db.TranscriptSegment, len(rawSegments))
+		for i, seg := range rawSegments {
+			out.refinedSegments[i] = buildUntouchedAudioSegment(seg)
+		}
+		out.dropped = 0
+	}
+	out.markDone = out.failedWindows == 0
+	return out, nil
+}
+
 func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerRuntime, job db.Job, asset db.AudioAsset, snap db.SessionTranscriptSnapshot, rerunMode bool) (db.SessionTranscriptSnapshot, bool, error) {
 	assetID := asset.ID
 	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "correcting", w.now()); err != nil {
 		return db.SessionTranscriptSnapshot{}, false, err
 	}
 
+	useAudio := rt.shouldUseAudioGroundedCorrection(rerunMode)
+	corrStage := db.UsageStageTextCorrect
+	if useAudio {
+		corrStage = db.UsageStageAudioRefine
+	}
+	idProv, _ := providerIdentity(rt.corrector)
+	// Enforce soft daily budget once at asset correction entry so admitted
+	// multi-window correction finishes and persists without discarding paid windows.
+	if err := w.checkBudget(ctx, corrStage, cmp.Or(idProv, "openai_compat")); err != nil {
+		return db.SessionTranscriptSnapshot{}, false, err
+	}
+
+	var audioPath string
+	if useAudio {
+		resolvedPath, resolveErr := ResolveArchivedAudioPath(w.dataDir, asset.StoragePath)
+		if resolveErr != nil {
+			if rerunMode {
+				// Never silently downgrade an explicit audio-grounded rerun to pure text:
+				// returning empty edits would wipe previously accepted audio corrections.
+				return db.SessionTranscriptSnapshot{}, false, fmt.Errorf("audio-grounded correction rerun requires archived audio: %w", resolveErr)
+			}
+			w.logger.Warn("audio-grounded correction unavailable; archived audio inaccessible; falling back to pure-text correction",
+				"job_id", job.ID,
+				"session_id", job.SessionID,
+				"asset_id", assetID,
+				"err", resolveErr,
+			)
+			useAudio = false
+		} else {
+			audioPath = resolvedPath
+		}
+	}
+
+	hotwords, err := w.loadHotwordTerms(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
+		}
+		w.logger.Warn("load personal hotwords failed; continuing correction without hotwords",
+			"job_id", job.ID,
+			"session_id", job.SessionID,
+		)
+	}
+
+	var tags []string
+	if snap.Session.TagsJSON != "" {
+		_ = json.Unmarshal([]byte(snap.Session.TagsJSON), &tags)
+	}
+
+	if useAudio {
+		if err := w.store.EnsureAssetRawSnapshot(ctx, job.SessionID, assetID); err != nil {
+			return db.SessionTranscriptSnapshot{}, false, err
+		}
+		rawAssetSegs, err := w.store.ListRawAssetTranscriptSegments(ctx, job.SessionID, assetID)
+		if err != nil {
+			return db.SessionTranscriptSnapshot{}, false, err
+		}
+		if len(rawAssetSegs) == 0 {
+			saved, err := w.store.ReplaceAssetRefinedSegments(ctx, job.ID, job.LeaseToken, job.SessionID, assetID, nil, true, w.now())
+			if err == nil {
+				_ = w.store.UpdateSessionProcessingMetadata(ctx, job.SessionID, "", "audio_grounded", w.now())
+			}
+			return saved, err == nil, err
+		}
+
+		allRawSegs, _ := w.store.ListRawSessionTranscriptSegments(ctx, job.SessionID)
+		knownSpeakers := collectDistinctSpeakers(allRawSegs)
+		if len(knownSpeakers) == 0 {
+			knownSpeakers = collectDistinctSpeakers(snap.Segments)
+		}
+		reservedSpeakers := w.loadConfirmedSpeakerLabels(ctx, job.SessionID)
+		nextSpeakerNum := max(ComputeNextSpeakerNumber(knownSpeakers), ComputeNextSpeakerNumber(reservedSpeakers))
+
+		var (
+			glossary       []provider.GlossaryEntry
+			glossarySeen   = make(map[string]struct{})
+			glossaryCounts = make(map[correctionGlossaryPair]int)
+		)
+		outcome, refErr := w.refineAssetAudioInMemory(
+			ctx, rt, job, snap.Session, asset, audioPath, rawAssetSegs,
+			knownSpeakers, reservedSpeakers, hotwords, tags, &glossary, glossarySeen, glossaryCounts, &nextSpeakerNum, rerunMode,
+		)
+		if refErr != nil {
+			return db.SessionTranscriptSnapshot{}, false, refErr
+		}
+		if ctx.Err() != nil {
+			return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
+		}
+
+		w.persistCorrectionGlossaryHits(ctx, job.SessionID, glossaryCounts)
+		if !outcome.markDone {
+			w.logger.Warn("audio refinement completed with degraded windows; leaving correction_done=0 for retryability",
+				"job_id", job.ID,
+				"session_id", job.SessionID,
+				"asset_id", assetID,
+				"failed_windows", outcome.failedWindows,
+				"total_windows", outcome.totalWindows,
+			)
+		}
+		saved, err := w.store.ReplaceSessionAssetsRefinedSegments(ctx, job.ID, job.LeaseToken, job.SessionID, []db.AssetRefinedSegments{
+			{
+				AssetID:            assetID,
+				Segments:           outcome.refinedSegments,
+				MarkDone:           outcome.markDone,
+				AllocatedNewLabels: outcome.allocatedNewLabels,
+			},
+		}, w.now())
+		if err == nil && outcome.markDone {
+			_ = w.store.UpdateSessionProcessingMetadata(ctx, job.SessionID, "", "audio_grounded", w.now())
+		}
+		return saved, outcome.markDone && err == nil, err
+	}
+
+	// Pure-text sparse correction path (unchanged behavior and guardrails).
 	assetSegments := make([]db.TranscriptSegment, 0, len(snap.Segments))
 	idBySeq := make(map[int]int64, len(snap.Segments))
 	idxBySeq := make(map[int]int, len(snap.Segments))
@@ -1345,39 +1785,20 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 		return saved, err == nil, err
 	}
 
-	hotwords, err := w.loadHotwordTerms(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
-		}
-		w.logger.Warn("load personal hotwords failed; continuing correction without hotwords",
-			"job_id", job.ID,
-			"session_id", job.SessionID,
-		)
-	}
-
-	var tags []string
-	if snap.Session.TagsJSON != "" {
-		_ = json.Unmarshal([]byte(snap.Session.TagsJSON), &tags)
-	}
 	speakers := collectDistinctSpeakers(snap.Segments)
 	segTenths := computeSegmentTokenTenths(assetSegments)
 
-	type glossaryPair struct {
-		from string
-		to   string
-	}
 	var (
 		glossary       []provider.GlossaryEntry
 		glossarySeen   = make(map[string]struct{})
-		glossaryCounts = make(map[glossaryPair]int)
+		glossaryCounts = make(map[correctionGlossaryPair]int)
 		updatesByID    = make(map[int64]string)
 		failedWindows  int
 		totalWindows   int
 	)
 
-	applyWindowResult := func(winSegments []db.TranscriptSegment, res provider.CorrectTranscriptResult, winIdx int, audioAttached bool) {
-		applied, confirmed, rejected := applySparseCorrectionsWithGlossary(winSegments, res.Edits, audioAttached)
+	applyWindowResult := func(winSegments []db.TranscriptSegment, res provider.CorrectTranscriptResult, winIdx int) {
+		applied, confirmed, rejected := applySparseCorrectionsWithGlossary(winSegments, res.Edits, false)
 		if rejected > 0 {
 			w.logger.Warn("rejected unsafe transcript correction edits",
 				"job_id", job.ID,
@@ -1409,7 +1830,7 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 			if normFrom == "" || normTo == "" || normFrom == normTo {
 				continue
 			}
-			glossaryCounts[glossaryPair{from: normFrom, to: normTo}]++
+			glossaryCounts[correctionGlossaryPair{from: normFrom, to: normTo}]++
 			if _, exists := glossarySeen[normFrom]; !exists && len(glossary) < maxSessionGlossaryEntries {
 				glossarySeen[normFrom] = struct{}{}
 				glossary = append(glossary, provider.GlossaryEntry{
@@ -1432,17 +1853,25 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 		}
 	}
 
-	runWindow := func(win CorrectionWindow, metaReq provider.CorrectTranscriptRequest, winIdx int, winAudioDurMs int64, loadAudio func() ([]byte, error)) error {
+	for start := 0; start < len(assetSegments); {
+		if ctx.Err() != nil {
+			return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
+		}
+		metaReq := buildMetaReq()
+		win, nextStart := nextCorrectionWindow(assetSegments, segTenths, start, CorrectionWindowOptions{
+			MaxWindowTokens: w.correctionMaxWindowTokens,
+			ContextTokens:   DefaultCorrectionContextTokens,
+			PromptOverhead:  metaReq,
+		})
+		winIdx := totalWindows
+		totalWindows++
+
 		req := metaReq
 		req.Hotwords = win.Hotwords
 		req.SessionGlossary = win.SessionGlossary
 		req.ContextBefore = toCorrectionLines(win.ContextBefore)
 		req.Window = toCorrectionLines(win.Segments)
 		req.ContextAfter = toCorrectionLines(win.ContextAfter)
-		audioAttached := loadAudio != nil
-		if audioAttached {
-			req.AudioFormat = provider.DefaultAudioGroundedFormat
-		}
 
 		if estTokens := EstimateCorrectionPromptTokens(req); estTokens > w.correctionMaxWindowTokens {
 			failedWindows++
@@ -1451,39 +1880,21 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 				"session_id", job.SessionID,
 				"asset_id", assetID,
 				"window_index", winIdx,
-				"audio_grounded", audioAttached,
+				"audio_grounded", false,
 				"estimated_tokens", estTokens,
 				"max_window_tokens", w.correctionMaxWindowTokens,
 			)
-			return nil
+			start = nextStart
+			continue
 		}
 
-		if audioAttached {
-			audioBytes, audioErr := loadAudio()
-			if audioErr != nil {
-				if ctx.Err() != nil {
-					return context.Cause(ctx)
-				}
-				failedWindows++
-				w.logger.Warn("audio-grounded correction Ogg Opus extraction failed; degrading gracefully",
-					"job_id", job.ID,
-					"session_id", job.SessionID,
-					"asset_id", assetID,
-					"window_index", winIdx,
-					"err", audioErr,
-				)
-				return nil
-			}
-			req.AudioData = audioBytes
-		}
-
-		res, corrErr := w.callCorrect(ctx, rt, req, winAudioDurMs)
+		res, corrErr := w.callCorrect(ctx, rt, req, 0)
 		if corrErr != nil {
 			if _, isBudget := errors.AsType[*BudgetExceededError](corrErr); isBudget {
-				return corrErr
+				return db.SessionTranscriptSnapshot{}, false, corrErr
 			}
 			if ctx.Err() != nil {
-				return context.Cause(ctx)
+				return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
 			}
 			failedWindows++
 			corrProv, _ := providerIdentity(rt.corrector)
@@ -1493,137 +1904,16 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 				"session_id", job.SessionID,
 				"asset_id", assetID,
 				"window_index", winIdx,
-				"audio_grounded", audioAttached,
+				"audio_grounded", false,
 				"provider", provName,
 				"status_code", statusCode,
 				"error_category", errCategory,
 			)
-			return nil
-		}
-		applyWindowResult(win.Segments, res, winIdx, audioAttached)
-		return nil
-	}
-
-	useAudio := rt.shouldUseAudioGroundedCorrection(rerunMode)
-	corrStage := db.UsageStageTextCorrect
-	if useAudio {
-		corrStage = db.UsageStageAudioRefine
-	}
-	idProv, _ := providerIdentity(rt.corrector)
-	// Enforce soft daily budget once at asset correction entry so admitted
-	// multi-window correction finishes and persists without discarding paid windows.
-	if err := w.checkBudget(ctx, corrStage, cmp.Or(idProv, "openai_compat")); err != nil {
-		return db.SessionTranscriptSnapshot{}, false, err
-	}
-	var audioPath string
-	if useAudio {
-		resolvedPath, resolveErr := ResolveArchivedAudioPath(w.dataDir, asset.StoragePath)
-		if resolveErr != nil {
-			if rerunMode {
-				// Never silently downgrade an explicit audio-grounded rerun to pure text:
-				// returning empty edits would wipe previously accepted audio corrections.
-				return db.SessionTranscriptSnapshot{}, false, fmt.Errorf("audio-grounded correction rerun requires archived audio: %w", resolveErr)
-			}
-			w.logger.Warn("audio-grounded correction unavailable; archived audio inaccessible; falling back to pure-text correction",
-				"job_id", job.ID,
-				"session_id", job.SessionID,
-				"asset_id", assetID,
-				"err", resolveErr,
-			)
-			useAudio = false
-		} else {
-			audioPath = resolvedPath
-		}
-	}
-
-	if useAudio {
-		tmpDir, tmpErr := os.MkdirTemp("", "heard-corr-audio-*")
-		if tmpErr != nil {
-			if rerunMode {
-				return db.SessionTranscriptSnapshot{}, false, fmt.Errorf("create temp dir for audio-grounded correction rerun: %w", tmpErr)
-			}
-			w.logger.Warn("create temp dir for audio-grounded correction failed; falling back to pure-text correction",
-				"job_id", job.ID,
-				"session_id", job.SessionID,
-				"asset_id", assetID,
-				"err", tmpErr,
-			)
-			useAudio = false
-		} else {
-			defer os.RemoveAll(tmpDir)
-
-			assetOffsetMs := computeAssetOffsetMs(snap.Session.StartedAt, asset.StartedAt)
-			assetDurMs := asset.DurationMs
-			if asset.SourceEndMs > asset.SourceOffsetMs {
-				assetDurMs = asset.SourceEndMs - max(int64(0), asset.SourceOffsetMs)
-			}
-			buckets := BuildAudioCorrectionBuckets(assetSegments, assetOffsetMs, assetDurMs)
-			baseFileOffsetMs := max(int64(0), asset.SourceOffsetMs)
-
-			for _, bucket := range buckets {
-				for start := bucket.StartIdx; start < bucket.EndIdx; {
-					if ctx.Err() != nil {
-						return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
-					}
-					metaReq := buildMetaReq()
-					win, nextStart := nextAudioCorrectionWindowInBucket(assetSegments, segTenths, start, bucket, assetOffsetMs, CorrectionWindowOptions{
-						MaxWindowTokens: w.correctionMaxWindowTokens,
-						ContextTokens:   DefaultCorrectionContextTokens,
-						PromptOverhead:  metaReq,
-					})
-					winIdx := totalWindows
-					totalWindows++
-
-					loadAudio := func() ([]byte, error) {
-						fileStartMs := baseFileOffsetMs + win.AudioStartMs
-						fileEndMs := baseFileOffsetMs + win.AudioEndMs
-						if asset.SourceEndMs > asset.SourceOffsetMs {
-							if fileStartMs >= asset.SourceEndMs {
-								return nil, errors.New("audio window outside episode bounds")
-							}
-							fileEndMs = min(fileEndMs, asset.SourceEndMs)
-						}
-						if fileEndMs <= fileStartMs {
-							return nil, errors.New("audio window has non-positive duration")
-						}
-						oggPath := filepath.Join(tmpDir, fmt.Sprintf("win-%04d.ogg", winIdx))
-						if extErr := ExtractSpeechClipOpus(ctx, w.ffmpegBin, audioPath, oggPath, fileStartMs, fileEndMs); extErr != nil {
-							_ = os.Remove(oggPath)
-							return nil, extErr
-						}
-						oggBytes, readErr := os.ReadFile(oggPath)
-						_ = os.Remove(oggPath)
-						return oggBytes, readErr
-					}
-
-					winAudioDurMs := max(int64(0), win.AudioEndMs-win.AudioStartMs)
-					if err := runWindow(win.CorrectionWindow, metaReq, winIdx, winAudioDurMs, loadAudio); err != nil {
-						return db.SessionTranscriptSnapshot{}, false, err
-					}
-					start = nextStart
-				}
-			}
-		}
-	}
-
-	if !useAudio {
-		for start := 0; start < len(assetSegments); {
-			if ctx.Err() != nil {
-				return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
-			}
-			metaReq := buildMetaReq()
-			win, nextStart := nextCorrectionWindow(assetSegments, segTenths, start, CorrectionWindowOptions{
-				MaxWindowTokens: w.correctionMaxWindowTokens,
-				ContextTokens:   DefaultCorrectionContextTokens,
-				PromptOverhead:  metaReq,
-			})
-			winIdx := totalWindows
-			totalWindows++
-			if err := runWindow(win, metaReq, winIdx, 0, nil); err != nil {
-				return db.SessionTranscriptSnapshot{}, false, err
-			}
 			start = nextStart
+			continue
 		}
+		applyWindowResult(win.Segments, res, winIdx)
+		start = nextStart
 	}
 
 	if ctx.Err() != nil {
@@ -1639,21 +1929,7 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 		)
 		return db.SessionTranscriptSnapshot{}, false, fmt.Errorf("transcript correction rerun failed on %d/%d windows", failedWindows, totalWindows)
 	}
-	if len(glossaryCounts) > 0 {
-		rawHits := make([]db.CorrectionGlossaryHit, 0, len(glossaryCounts))
-		for pair, cnt := range glossaryCounts {
-			rawHits = append(rawHits, db.CorrectionGlossaryHit{
-				From:        pair.from,
-				To:          pair.to,
-				Occurrences: cnt,
-			})
-		}
-		if hits := ExtractHotwordCandidatesFromPairs(rawHits); len(hits) > 0 {
-			if recErr := w.store.RecordCorrectionGlossaryHits(ctx, job.SessionID, hits, w.now()); recErr != nil {
-				w.logger.Warn("record correction glossary hits failed", "session_id", job.SessionID, "err", recErr)
-			}
-		}
-	}
+	w.persistCorrectionGlossaryHits(ctx, job.SessionID, glossaryCounts)
 
 	markDone := failedWindows == 0
 	if failedWindows > 0 {
@@ -1666,20 +1942,16 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 		)
 	}
 
-	corrModeLabel := "text"
-	if useAudio {
-		corrModeLabel = "audio_grounded"
-	}
 	if rerunMode {
 		saved, err := w.store.ReplaceAssetCorrections(ctx, job.ID, job.LeaseToken, job.SessionID, assetID, updatesByID, w.now())
 		if err == nil {
-			_ = w.store.UpdateSessionProcessingMetadata(ctx, job.SessionID, "", corrModeLabel, w.now())
+			_ = w.store.UpdateSessionProcessingMetadata(ctx, job.SessionID, "", "text", w.now())
 		}
 		return saved, err == nil, err
 	}
 	saved, err := w.store.SaveAssetCorrectionsWithStatus(ctx, job.ID, job.LeaseToken, job.SessionID, assetID, updatesByID, markDone, w.now())
 	if err == nil && markDone {
-		_ = w.store.UpdateSessionProcessingMetadata(ctx, job.SessionID, "", corrModeLabel, w.now())
+		_ = w.store.UpdateSessionProcessingMetadata(ctx, job.SessionID, "", "text", w.now())
 	}
 	return saved, markDone && err == nil, err
 }
@@ -1834,22 +2106,168 @@ func (w *Worker) runStageRerunCorrect(ctx context.Context, rt *workerRuntime, jo
 		return fmt.Errorf("list session assets for correct rerun %s: %w", sess.ID, err)
 	}
 
-	var snap db.SessionTranscriptSnapshot
+	var pendingAssets []db.AudioAsset
 	for _, a := range assets {
-		if a.Role != "primary" || a.CorrectionDone {
-			continue
+		if a.Role == "primary" && !a.CorrectionDone {
+			pendingAssets = append(pendingAssets, a)
 		}
-		snap, err = w.store.LoadSessionTranscriptForRerun(ctx, job.ID, job.LeaseToken, sess.ID, a.ID, w.now())
-		if err != nil {
+	}
+
+	useAudio := rt.shouldUseAudioGroundedCorrection(true)
+	var (
+		structuralChanged bool
+		vpHashChanged     bool
+	)
+
+	if useAudio && len(pendingAssets) > 0 {
+		if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "correcting", w.now()); err != nil {
 			return err
 		}
-		var corrDone bool
-		snap, corrDone, err = w.correctAssetTranscriptWithMode(ctx, rt, job, a, snap, true)
-		if err != nil {
+		idProv, _ := providerIdentity(rt.corrector)
+		if err := w.checkBudget(ctx, db.UsageStageAudioRefine, cmp.Or(idProv, "openai_compat")); err != nil {
 			return err
 		}
-		if !corrDone {
-			return fmt.Errorf("correct rerun for asset %s did not complete cleanly", a.ID)
+
+		// Validate archived audio existence for ALL pending primary assets BEFORE
+		// running any model calls or mutating SQLite, never downgrading to pure text.
+		audioPaths := make(map[string]string, len(pendingAssets))
+		for _, a := range pendingAssets {
+			resolvedPath, resolveErr := ResolveArchivedAudioPath(w.dataDir, a.StoragePath)
+			if resolveErr != nil {
+				return fmt.Errorf("audio-grounded correction rerun requires archived audio for asset %s: %w", a.ID, resolveErr)
+			}
+			audioPaths[a.ID] = resolvedPath
+		}
+
+		beforeSegs, err := w.store.ListTranscriptSegmentsWithWords(ctx, sess.ID)
+		if err != nil {
+			return fmt.Errorf("load active segments before audio rerun %s: %w", sess.ID, err)
+		}
+		beforeStructSig := computeTranscriptStructuralSignature(beforeSegs)
+		beforeVPHash := db.ComputeVoiceprintTranscriptHashFromSegments(beforeSegs)
+
+		for _, a := range pendingAssets {
+			if err := w.store.EnsureAssetRawSnapshot(ctx, sess.ID, a.ID); err != nil {
+				return fmt.Errorf("ensure raw snapshot for asset %s: %w", a.ID, err)
+			}
+		}
+
+		allRawSegs, err := w.store.ListRawSessionTranscriptSegments(ctx, sess.ID)
+		if err != nil {
+			return fmt.Errorf("list raw session segments for audio rerun %s: %w", sess.ID, err)
+		}
+		knownSpeakers := collectDistinctSpeakers(allRawSegs)
+		if len(knownSpeakers) == 0 {
+			knownSpeakers = collectDistinctSpeakers(beforeSegs)
+		}
+		reservedSpeakers := w.loadConfirmedSpeakerLabels(ctx, sess.ID)
+		nextSpeakerNum := max(ComputeNextSpeakerNumber(knownSpeakers), ComputeNextSpeakerNumber(reservedSpeakers))
+
+		hotwords, hwErr := w.loadHotwordTerms(ctx)
+		if hwErr != nil {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			w.logger.Warn("load personal hotwords failed; continuing audio rerun without hotwords",
+				"job_id", job.ID,
+				"session_id", sess.ID,
+			)
+		}
+		var tags []string
+		if sess.TagsJSON != "" {
+			_ = json.Unmarshal([]byte(sess.TagsJSON), &tags)
+		}
+
+		var (
+			glossary       []provider.GlossaryEntry
+			glossarySeen   = make(map[string]struct{})
+			glossaryCounts = make(map[correctionGlossaryPair]int)
+			batch          = make([]db.AssetRefinedSegments, 0, len(pendingAssets))
+		)
+
+		for _, a := range pendingAssets {
+			rawAssetSegs, err := w.store.ListRawAssetTranscriptSegments(ctx, sess.ID, a.ID)
+			if err != nil {
+				return fmt.Errorf("list raw asset segments for audio rerun (%s/%s): %w", sess.ID, a.ID, err)
+			}
+			if len(rawAssetSegs) == 0 {
+				batch = append(batch, db.AssetRefinedSegments{
+					AssetID:  a.ID,
+					Segments: nil,
+					MarkDone: true,
+				})
+				continue
+			}
+
+			outcome, refErr := w.refineAssetAudioInMemory(
+				ctx, rt, job, sess, a, audioPaths[a.ID], rawAssetSegs,
+				knownSpeakers, reservedSpeakers, hotwords, tags, &glossary, glossarySeen, glossaryCounts, &nextSpeakerNum, true,
+			)
+			if refErr != nil {
+				// Fail the entire rerun without writing any asset so prior transcript remains intact.
+				return refErr
+			}
+			batch = append(batch, db.AssetRefinedSegments{
+				AssetID:            a.ID,
+				Segments:           outcome.refinedSegments,
+				MarkDone:           true,
+				AllocatedNewLabels: outcome.allocatedNewLabels,
+			})
+		}
+
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+
+		if _, err := w.store.ReplaceSessionAssetsRefinedSegments(ctx, job.ID, job.LeaseToken, sess.ID, batch, w.now()); err != nil {
+			return err
+		}
+		_ = w.store.UpdateSessionProcessingMetadata(ctx, sess.ID, "", "audio_grounded", w.now())
+		w.persistCorrectionGlossaryHits(ctx, sess.ID, glossaryCounts)
+
+		afterSegs, err := w.store.ListTranscriptSegmentsWithWords(ctx, sess.ID)
+		if err != nil {
+			return fmt.Errorf("reload active segments with words after audio rerun %s: %w", sess.ID, err)
+		}
+		afterStructSig := computeTranscriptStructuralSignature(afterSegs)
+		afterVPHash := db.ComputeVoiceprintTranscriptHashFromSegments(afterSegs)
+		structuralChanged = beforeStructSig != afterStructSig
+		vpHashChanged = beforeVPHash != afterVPHash
+
+		// Clear stale unconfirmed voiceprint bindings and supersede any in-flight
+		// voiceprint job BEFORE pre-summarize matching, semantic chunking, and AI
+		// summarization so old wrong speaker names never pollute new chunks/summary
+		// and a retry after a transient summarize failure never strands stale state.
+		if structuralChanged {
+			preReset, resetErr := w.store.ResetSessionVoiceprintAfterStructuralChange(ctx, sess.ID, w.now(), db.ResetSessionVoiceprintOptions{
+				EnqueueNew: false,
+			})
+			if resetErr != nil {
+				return resetErr
+			}
+			if len(preReset.CancelledLeases) > 0 {
+				w.CancelJobLeases(preReset.CancelledLeases...)
+			}
+		}
+	} else if useAudio && len(pendingAssets) == 0 && strings.TrimSpace(sess.RefinementSummaryJSON) != "" {
+		// Recovery retry after ReplaceSessionAssetsRefinedSegments already committed on an earlier attempt
+		// and failed later in chunking/embedding/summarizing: still ensure voiceprint re-enqueues cleanly.
+		structuralChanged = true
+	} else {
+		var snap db.SessionTranscriptSnapshot
+		for _, a := range pendingAssets {
+			snap, err = w.store.LoadSessionTranscriptForRerun(ctx, job.ID, job.LeaseToken, sess.ID, a.ID, w.now())
+			if err != nil {
+				return err
+			}
+			var corrDone bool
+			snap, corrDone, err = w.correctAssetTranscriptWithMode(ctx, rt, job, a, snap, true)
+			if err != nil {
+				return err
+			}
+			if !corrDone {
+				return fmt.Errorf("correct rerun for asset %s did not complete cleanly", a.ID)
+			}
 		}
 	}
 
@@ -1923,7 +2341,7 @@ func (w *Worker) runStageRerunCorrect(ctx context.Context, rt *workerRuntime, jo
 
 		doneNow := w.now()
 		doneNowStr := db.FormatTimestamp(doneNow)
-		err = w.store.CompletePipelineJob(ctx, db.PipelineCompletion{
+		compRes, err := w.store.CompletePipelineJobWithResult(ctx, db.PipelineCompletion{
 			JobID:                       job.ID,
 			LeaseToken:                  job.LeaseToken,
 			SessionID:                   sess.ID,
@@ -1940,6 +2358,9 @@ func (w *Worker) runStageRerunCorrect(ctx context.Context, rt *workerRuntime, jo
 			KeyConclusionsJSON:          summaryOut.KeyConclusionsJSON,
 			NewTags:                     summaryOut.NewTags,
 			StatsJSON:                   string(statsBytes),
+			ResetVoiceprint:             structuralChanged,
+			SupersedeStaleVoiceprint:    vpHashChanged,
+			EnqueueVoiceprint:           rt.voiceprintEnabled(),
 			Now:                         doneNow,
 		})
 		if errors.Is(err, db.ErrSpeakerSnapshotStale) {
@@ -1948,7 +2369,16 @@ func (w *Worker) runStageRerunCorrect(ctx context.Context, rt *workerRuntime, jo
 			}
 			continue
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		if len(compRes.VoiceprintReset.CancelledLeases) > 0 {
+			w.CancelJobLeases(compRes.VoiceprintReset.CancelledLeases...)
+		}
+		if compRes.VoiceprintReset.Enqueued {
+			w.Wake()
+		}
+		return nil
 	}
 	return nil
 }

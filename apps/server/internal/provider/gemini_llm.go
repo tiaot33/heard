@@ -252,14 +252,21 @@ func (c *GeminiLLM) CorrectTranscript(ctx context.Context, req CorrectTranscript
 	if len(req.Window) == 0 {
 		return CorrectTranscriptResult{}, nil
 	}
-	sysPrompt := CorrectSystemPrompt
 	userPrompt := BuildCorrectUserPrompt(req)
 	parts := []*genai.Part{genai.NewPartFromText(userPrompt)}
 	if len(req.AudioData) > 0 {
-		sysPrompt = CorrectAudioSystemPrompt
 		parts = append(parts, genai.NewPartFromBytes(req.AudioData, audioFormatToMIMEType(req.AudioFormat)))
+		rawJSON, usage, err := c.generateJSON(ctx, CorrectAudioSystemPrompt, parts, 0, AudioRefinementOpsJSONSchema)
+		if err != nil {
+			return CorrectTranscriptResult{Usage: usage}, err
+		}
+		ops, err := ParseAudioRefinementOpsJSON(rawJSON)
+		if err != nil {
+			return CorrectTranscriptResult{Usage: usage}, err
+		}
+		return CorrectTranscriptResult{Ops: ops, Usage: usage}, nil
 	}
-	rawJSON, usage, err := c.generateJSON(ctx, sysPrompt, parts, 0, nil)
+	rawJSON, usage, err := c.generateJSON(ctx, CorrectSystemPrompt, parts, 0, nil)
 	if err != nil {
 		return CorrectTranscriptResult{Usage: usage}, err
 	}

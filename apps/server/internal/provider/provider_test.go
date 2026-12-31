@@ -1791,24 +1791,26 @@ func TestOpenAICompatLLMCorrectTranscriptAudioGroundedInputAudio(t *testing.T) {
 		gotRawBody, _ = io.ReadAll(r.Body)
 		_ = json.Unmarshal(gotRawBody, &gotReq)
 
-		// Adversarial LLM returns extra fields attempting to mutate start_ms, end_ms,
-		// words_json, and speaker_label alongside valid sparse edits.
 		content := `{
-			"edits": [
+			"ops": [
 				{
 					"seq": 3,
-					"from": "[Hard Speech]",
-					"to": "已经布好了",
-					"start_ms": 99999,
-					"end_ms": 123456,
-					"speaker": "[我]",
-					"speaker_label": "[我]",
-					"words_json": "[]"
+					"action": "rewrite",
+					"text": "已经布好了",
+					"speaker": "spk_0"
 				},
 				{
 					"seq": 4,
-					"from": "挂了",
-					"to": "不喊了"
+					"action": "split",
+					"segments": [
+						{"speaker": "spk_0", "text": "前面说", "split_anchor": "前面说"},
+						{"speaker": "spk_new_1", "text": "不喊了"}
+					]
+				},
+				{
+					"seq": 5,
+					"action": "drop",
+					"reason": "noise_or_hallucination"
 				}
 			]
 		}`
@@ -1834,11 +1836,15 @@ func TestOpenAICompatLLMCorrectTranscriptAudioGroundedInputAudio(t *testing.T) {
 		Speakers:     []string{"[我]", "spk_0"},
 		Hotwords:     []string{"Seed-ASR"},
 		Window: []CorrectionLine{
-			{Seq: 3, Speaker: "spk_0", Text: "[Hard Speech]"},
-			{Seq: 4, Speaker: "spk_0", Text: "前面说挂了。"},
+			{Seq: 3, Speaker: "spk_0", Text: "[Hard Speech]", StartMs: 74_200, EndMs: 81_800, Channel: "right"},
+			{Seq: 4, Speaker: "spk_0", Text: "前面说挂了。", StartMs: 82_000, EndMs: 88_500, Channel: "right"},
+			{Seq: 5, Speaker: "[我]", Text: "咳咳", StartMs: 89_000, EndMs: 90_500, Channel: "left"},
 		},
-		AudioData:   sampleOgg,
-		AudioFormat: "", // should default to "ogg"
+		AudioData:          sampleOgg,
+		AudioFormat:        "", // should default to "ogg"
+		AudioWindowStartMs: 0,
+		AudioWindowEndMs:   240_000,
+		DualTrack:          true,
 	})
 	if err != nil {
 		t.Fatalf("CorrectTranscript(audio): %v", err)
@@ -1848,9 +1854,9 @@ func TestOpenAICompatLLMCorrectTranscriptAudioGroundedInputAudio(t *testing.T) {
 		t.Fatalf("message count = %d, want 2", len(gotReq.Messages))
 	}
 	sysPrompt := gotReq.Messages[0].Content
-	for _, needle := range []string{"锁定时间戳", "start_ms", "words_json", "严禁擅改说话人", "speaker_label", "[Hard Speech]", "[Unintelligible Speech]"} {
+	for _, needle := range []string{"ops", "rewrite", "split", "drop", "spk_new_", "[Hard Speech]", "[Unintelligible Speech]"} {
 		if !strings.Contains(sysPrompt, needle) {
-			t.Errorf("audio system prompt missing hard guardrail %q:\n%s", needle, sysPrompt)
+			t.Errorf("audio system prompt missing expected protocol rule %q:\n%s", needle, sysPrompt)
 		}
 	}
 
@@ -1861,7 +1867,9 @@ func TestOpenAICompatLLMCorrectTranscriptAudioGroundedInputAudio(t *testing.T) {
 	if len(userMsg.Parts) != 2 {
 		t.Fatalf("user content parts = %d, want 2: %+v", len(userMsg.Parts), userMsg.Parts)
 	}
-	if userMsg.Parts[0].Type != "text" || !strings.Contains(userMsg.Parts[0].Text, "[seq=3] spk_0: [Hard Speech]") {
+	if userMsg.Parts[0].Type != "text" ||
+		!strings.Contains(userMsg.Parts[0].Text, "[seq=3 | 01:14.2-01:21.8 | right | spk_0]: [Hard Speech]") ||
+		!strings.Contains(userMsg.Parts[0].Text, "[seq=5 | 01:29.0-01:30.5 | left | [我]]: 咳咳") {
 		t.Fatalf("unexpected text content part: %+v", userMsg.Parts[0])
 	}
 	if userMsg.Parts[1].Type != "input_audio" || userMsg.Parts[1].InputAudio == nil {
@@ -1898,11 +1906,15 @@ func TestOpenAICompatLLMCorrectTranscriptAudioGroundedInputAudio(t *testing.T) {
 		t.Fatalf("wire input_audio = %#v", ia)
 	}
 
-	// Verify parsed edits contain only seq/from/to (extra fields ignored).
-	if len(res.Edits) != 2 ||
-		res.Edits[0] != (CorrectionEdit{Seq: 3, From: "[Hard Speech]", To: "已经布好了"}) ||
-		res.Edits[1] != (CorrectionEdit{Seq: 4, From: "挂了", To: "不喊了"}) {
-		t.Fatalf("unexpected edits: %+v", res.Edits)
+	// Verify parsed ops contain rewrite, split, and drop.
+	if len(res.Edits) != 0 {
+		t.Fatalf("audio refinement must not populate legacy Edits: %+v", res.Edits)
+	}
+	if len(res.Ops) != 3 ||
+		res.Ops[0].Seq != 3 || res.Ops[0].Action != AudioRefinementActionRewrite || res.Ops[0].Text != "已经布好了" || res.Ops[0].Speaker != "spk_0" ||
+		res.Ops[1].Seq != 4 || res.Ops[1].Action != AudioRefinementActionSplit || len(res.Ops[1].Segments) != 2 || res.Ops[1].Segments[1].Speaker != "spk_new_1" ||
+		res.Ops[2].Seq != 5 || res.Ops[2].Action != AudioRefinementActionDrop || res.Ops[2].Reason != "noise_or_hallucination" {
+		t.Fatalf("unexpected ops: %+v", res.Ops)
 	}
 }
 
@@ -2024,7 +2036,7 @@ func TestOpenAICompatLLMCorrectTranscriptAudioUnsupportedTemperatureRetry(t *tes
 			sawInputAudioOnRetry.Store(true)
 		}
 		b, _ := json.Marshal(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"content": `{"edits":[]}`}}},
+			"choices": []map[string]any{{"message": map[string]any{"content": `{"ops":[]}`}}},
 		})
 		_, _ = w.Write(b)
 	}))
@@ -2047,5 +2059,106 @@ func TestOpenAICompatLLMCorrectTranscriptAudioUnsupportedTemperatureRetry(t *tes
 	}
 	if calls.Load() != 2 || !sawInputAudioOnRetry.Load() {
 		t.Fatalf("expected 2 calls with input_audio preserved on retry, got calls=%d sawAudio=%v", calls.Load(), sawInputAudioOnRetry.Load())
+	}
+}
+
+func TestParseAudioRefinementOpsJSONAndPromptAnchors(t *testing.T) {
+	// Schema must serialize cleanly as valid JSON with required ops array.
+	schemaBytes, err := json.Marshal(AudioRefinementOpsJSONSchema)
+	if err != nil {
+		t.Fatalf("marshal AudioRefinementOpsJSONSchema: %v", err)
+	}
+	if !strings.Contains(string(schemaBytes), `"ops"`) || !strings.Contains(string(schemaBytes), `"split_anchor"`) {
+		t.Fatalf("unexpected AudioRefinementOpsJSONSchema JSON: %s", string(schemaBytes))
+	}
+
+	// Empty ops array is valid (no changes needed).
+	ops, err := ParseAudioRefinementOpsJSON(`{"ops": []}`)
+	if err != nil || len(ops) != 0 {
+		t.Fatalf("empty ops = (%+v, %v), want ([], nil)", ops, err)
+	}
+
+	// Missing or non-array ops must fail.
+	for _, bad := range []string{`{}`, `{"ops": null}`, `{"ops": {}}`, `{"edits": []}`} {
+		if _, err := ParseAudioRefinementOpsJSON(bad); err == nil {
+			t.Fatalf("expected error for invalid ops envelope %s", bad)
+		}
+	}
+
+	// Polymorphic ops + isolating unknown action / malformed field / negative seq without failing sibling valid ops.
+	ops, err = ParseAudioRefinementOpsJSON(`{
+		"ops": [
+			{"seq": 10, "action": "REWRITE", "text": "整句重写\n带换行", "speaker": " spk_1 "},
+			{"seq": 11, "action": "split", "segments": [{"speaker": "spk_0", "text": "前半", "split_anchor": " 前半 "}, {"speaker": "spk_new_1", "text": "后半"}]},
+			{"seq": 12, "action": "drop", "reason": " hallucination "},
+			{"seq": 13, "action": "merge"},
+			{"seq": 14, "action": "rewrite", "text": 123},
+			{"seq": -1, "action": "drop"}
+		]
+	}`)
+	if err != nil {
+		t.Fatalf("ParseAudioRefinementOpsJSON: %v", err)
+	}
+	if len(ops) != 6 {
+		t.Fatalf("len(ops) = %d, want 6: %+v", len(ops), ops)
+	}
+	if ops[0].Action != AudioRefinementActionRewrite || ops[0].Text != "整句重写\n带换行" || ops[0].Speaker != "spk_1" {
+		t.Fatalf("unexpected op[0]: %+v", ops[0])
+	}
+	if ops[1].Action != AudioRefinementActionSplit || len(ops[1].Segments) != 2 || ops[1].Segments[0].SplitAnchor != "前半" {
+		t.Fatalf("unexpected op[1]: %+v", ops[1])
+	}
+	if ops[2].Action != AudioRefinementActionDrop || ops[2].Reason != "hallucination" {
+		t.Fatalf("unexpected op[2]: %+v", ops[2])
+	}
+	if ops[3].Seq != 13 || ops[3].Action != "merge" {
+		t.Fatalf("unknown action must be preserved with seq for downstream conflict detection, got %+v", ops[3])
+	}
+	if ops[4].Seq != 14 || ops[4].Action != "invalid" {
+		t.Fatalf("malformed op item must be isolated with seq and invalid action, got %+v", ops[4])
+	}
+	if ops[5].Seq != -1 || ops[5].Action != "invalid" {
+		t.Fatalf("negative seq must be isolated as invalid out-of-window op, got %+v", ops[5])
+	}
+
+	// Relative time anchor clamping (>= 0) + dual-track vs single-track prompt formatting.
+	dualPrompt := BuildCorrectUserPrompt(CorrectTranscriptRequest{
+		AudioFormat:        DefaultAudioGroundedFormat,
+		AudioWindowStartMs: 240_000,
+		AudioWindowEndMs:   480_000,
+		DualTrack:          true,
+		ContextBefore:      []CorrectionLine{{Seq: 0, Speaker: "spk_0", Text: "前文原句"}},
+		Window: []CorrectionLine{
+			{Seq: 1, Speaker: "[我]", Text: "左轨台词", StartMs: 239_000, EndMs: 245_200, Channel: "left"},
+			{Seq: 2, Speaker: "spk_0", Text: "右轨台词", StartMs: 314_200, EndMs: 321_800, Channel: "right"},
+		},
+		ContextAfter: []CorrectionLine{{Seq: 3, Speaker: "spk_0", Text: "后文原句"}},
+	})
+	for _, want := range []string{
+		"[seq=0] spk_0: 前文原句",
+		"[seq=1 | 00:00.0-00:05.2 | left | [我]]: 左轨台词",
+		"[seq=2 | 01:14.2-01:21.8 | right | spk_0]: 右轨台词",
+		"[seq=3] spk_0: 后文原句",
+		"当前音频切片时长: 04:00.0",
+	} {
+		if !strings.Contains(dualPrompt, want) {
+			t.Fatalf("dualPrompt missing %q:\n%s", want, dualPrompt)
+		}
+	}
+
+	singlePrompt := BuildCorrectUserPrompt(CorrectTranscriptRequest{
+		AudioFormat:        DefaultAudioGroundedFormat,
+		AudioWindowStartMs: 240_000,
+		AudioWindowEndMs:   480_000,
+		DualTrack:          false,
+		Window: []CorrectionLine{
+			{Seq: 2, Speaker: "spk_0", Text: "单轨台词", StartMs: 250_000, EndMs: 255_000, Channel: "mixed"},
+		},
+	})
+	if !strings.Contains(singlePrompt, "[seq=2 | 00:10.0-00:15.0 | spk_0]: 单轨台词") {
+		t.Fatalf("singlePrompt missing expected anchor line:\n%s", singlePrompt)
+	}
+	if strings.Contains(singlePrompt, "| left |") || strings.Contains(singlePrompt, "| right |") {
+		t.Fatalf("singlePrompt unexpectedly included dual-track channel tags:\n%s", singlePrompt)
 	}
 }

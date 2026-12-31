@@ -67,7 +67,7 @@ func TestOpenAICompatCorrectorUsagePassthrough(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"model": "gemini-2.5-flash-audio",
-			"choices": [{"message": {"content": "{\"edits\":[{\"seq\":1,\"from\":\"误字\",\"to\":\"错字\"}]}"}}],
+			"choices": [{"message": {"content": "{\"ops\":[{\"seq\":1,\"action\":\"rewrite\",\"text\":\"这是一个错字\"}]}"}}],
 			"usage": {
 				"input_tokens": 1500,
 				"output_tokens": 120,

@@ -254,22 +254,29 @@ func (c *OpenAICompatLLM) CorrectTranscript(ctx context.Context, req CorrectTran
 		return CorrectTranscriptResult{}, nil
 	}
 
-	sysPrompt := CorrectSystemPrompt
 	userPrompt := BuildCorrectUserPrompt(req)
-	userMsg := openai.UserMessage(userPrompt)
 	if len(req.AudioData) > 0 {
-		sysPrompt = CorrectAudioSystemPrompt
 		audioFormat := formatRelistenAudioFormat(req.AudioFormat)
-		userMsg = openai.UserMessage([]openai.ChatCompletionContentPartUnionParam{
+		userMsg := openai.UserMessage([]openai.ChatCompletionContentPartUnionParam{
 			openai.TextContentPart(userPrompt),
 			openai.InputAudioContentPart(openai.ChatCompletionContentPartInputAudioInputAudioParam{
 				Data:   base64.StdEncoding.EncodeToString(req.AudioData),
 				Format: audioFormat,
 			}),
 		})
+		rawJSON, usage, err := c.chatCompletionJSON(ctx, CorrectAudioSystemPrompt, userMsg, 0)
+		if err != nil {
+			return CorrectTranscriptResult{Usage: usage}, err
+		}
+		ops, err := ParseAudioRefinementOpsJSON(rawJSON)
+		if err != nil {
+			return CorrectTranscriptResult{Usage: usage}, err
+		}
+		return CorrectTranscriptResult{Ops: ops, Usage: usage}, nil
 	}
 
-	rawJSON, usage, err := c.chatCompletionJSON(ctx, sysPrompt, userMsg, 0)
+	userMsg := openai.UserMessage(userPrompt)
+	rawJSON, usage, err := c.chatCompletionJSON(ctx, CorrectSystemPrompt, userMsg, 0)
 	if err != nil {
 		return CorrectTranscriptResult{Usage: usage}, err
 	}

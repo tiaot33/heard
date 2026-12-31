@@ -3,9 +3,12 @@ package db
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"time"
@@ -178,9 +181,85 @@ func (s *Store) EnqueueVoiceprintJob(ctx context.Context, sessionID, assetID, st
 
 type VoiceprintCommitFunc func(tx *sql.Tx, sess Session, nowStr string) (doneStage string, requeueStage string, err error)
 
+func hashVoiceprintSegment(h io.Writer, id int64, assetID string, seq int, speakerLabel, channel string, startMs, endMs int64, wordsJSON string) {
+	fmt.Fprintf(h, "%d\x00%s\x00%d\x00%s\x00%s\x00%d\x00%d\x00%s\n",
+		id, assetID, seq, speakerLabel, channel, startMs, endMs, wordsJSON)
+}
+
+// ComputeVoiceprintTranscriptHashFromSegments hashes only the structural fields
+// of active transcript_segments (id, asset_id, seq, speaker_label, channel,
+// start_ms, end_ms, words_json) — intentionally excluding corrected_text and
+// correction_done so pure typo fixes never interrupt in-flight voiceprint jobs.
+func ComputeVoiceprintTranscriptHashFromSegments(segments []TranscriptSegment) string {
+	h := sha256.New()
+	for _, seg := range segments {
+		hashVoiceprintSegment(h, seg.ID, seg.AssetID, seg.Seq, seg.SpeakerLabel, seg.Channel, seg.StartMs, seg.EndMs, seg.WordsJSON)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func ComputeVoiceprintTranscriptHashTx(ctx context.Context, tx *sql.Tx, sessionID string) (string, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, asset_id, seq, speaker_label, channel, start_ms, end_ms, COALESCE(words_json, '')
+		FROM transcript_segments
+		WHERE session_id = ?
+		ORDER BY seq ASC, id ASC
+	`, sessionID)
+	if err != nil {
+		return "", fmt.Errorf("query transcript segments for voiceprint hash (%s): %w", sessionID, err)
+	}
+	defer rows.Close()
+
+	h := sha256.New()
+	for rows.Next() {
+		var (
+			id           int64
+			assetID      string
+			seq          int
+			speakerLabel string
+			channel      string
+			startMs      int64
+			endMs        int64
+			wordsJSON    string
+		)
+		if err := rows.Scan(&id, &assetID, &seq, &speakerLabel, &channel, &startMs, &endMs, &wordsJSON); err != nil {
+			return "", fmt.Errorf("scan transcript segment for voiceprint hash: %w", err)
+		}
+		hashVoiceprintSegment(h, id, assetID, seq, speakerLabel, channel, startMs, endMs, wordsJSON)
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("iterate transcript segments for voiceprint hash: %w", err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (s *Store) VoiceprintTranscriptHash(ctx context.Context, sessionID string) (string, error) {
+	tx, err := s.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", fmt.Errorf("begin read tx for voiceprint transcript hash: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	return ComputeVoiceprintTranscriptHashTx(ctx, tx, sessionID)
+}
+
 func (s *Store) CommitVoiceprintJob(ctx context.Context, jobID, leaseToken string, now time.Time, fn VoiceprintCommitFunc) error {
+	return s.CommitVoiceprintJobWithSnapshot(ctx, jobID, leaseToken, "", now, fn)
+}
+
+// CommitVoiceprintJobWithSnapshot commits a voiceprint job atomically while
+// verifying that the active transcript's structural hash still matches
+// expectedTranscriptHash (when non-empty). If the structure changed while
+// extraction was in flight, fn (including RecordVoiceprintAttemptTx) is skipped
+// and the job settles cleanly as status='done', stage='stale_transcript'.
+func (s *Store) CommitVoiceprintJobWithSnapshot(
+	ctx context.Context,
+	jobID, leaseToken, expectedTranscriptHash string,
+	now time.Time,
+	fn VoiceprintCommitFunc,
+) error {
 	enteredAt := time.Now()
 	nowUTC := now.UTC()
+	expectedTranscriptHash = strings.TrimSpace(expectedTranscriptHash)
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
 		curNow := txNow(nowUTC, enteredAt)
 		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, curNow)
@@ -227,7 +306,20 @@ func (s *Store) CommitVoiceprintJob(ctx context.Context, jobID, leaseToken strin
 			}
 			sess.DedupDismissed = dedupDismissedInt != 0
 			sess.SelfParticipated = selfParticipatedInt != 0
-			if fn != nil {
+
+			stale := false
+			if expectedTranscriptHash != "" {
+				curHash, hashErr := ComputeVoiceprintTranscriptHashTx(ctx, tx, sess.ID)
+				if hashErr != nil {
+					return hashErr
+				}
+				if curHash != expectedTranscriptHash {
+					stale = true
+					doneStage = "stale_transcript"
+					requeueStage = ""
+				}
+			}
+			if !stale && fn != nil {
 				doneStage, requeueStage, err = fn(tx, sess, nowStr)
 				if err != nil {
 					return err
@@ -259,6 +351,287 @@ func (s *Store) CommitVoiceprintJob(ctx context.Context, jobID, leaseToken strin
 		}
 		return nil
 	})
+}
+
+// ResetSessionVoiceprintOptions controls voiceprint re-enqueue behavior after
+// a structural transcript change (audio ops refinement, manual split/relabel,
+// or raw transcript restore).
+type ResetSessionVoiceprintOptions struct {
+	EnqueueNew bool
+}
+
+// ResetSessionVoiceprintResult summarizes the voiceprint cleanup and re-enqueue
+// actions performed inside a structural-change transaction.
+type ResetSessionVoiceprintResult struct {
+	CancelledLeases       []CancelledJobLease
+	SupersededJobs        int
+	DetachedVerifiedCount int
+	EnqueuedJobID         string
+	Enqueued              bool
+}
+
+// SupersedeActiveVoiceprintJobsTx settles any queued or processing voiceprint
+// jobs for sessionID as status='done', stage='superseded' (strictly conforming
+// to schema.go CHECK constraints), releases idx_jobs_active_voiceprint_session,
+// and returns in-flight leases for the caller to cancel via CancelJobLeases.
+func SupersedeActiveVoiceprintJobsTx(ctx context.Context, tx *sql.Tx, sessionID, nowStr string) ([]CancelledJobLease, int, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, 0, nil
+	}
+	if strings.TrimSpace(nowStr) == "" {
+		nowStr = FormatTimestamp(time.Now().UTC())
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, status, COALESCE(lease_token, '')
+		FROM jobs
+		WHERE session_id = ?
+		  AND job_type = 'voiceprint'
+		  AND status IN ('queued', 'processing')
+	`, sessionID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("query active voiceprint jobs for %s: %w", sessionID, err)
+	}
+	type activeVPJob struct {
+		id         string
+		status     string
+		leaseToken string
+	}
+	var active []activeVPJob
+	for rows.Next() {
+		var j activeVPJob
+		if err := rows.Scan(&j.id, &j.status, &j.leaseToken); err != nil {
+			_ = rows.Close()
+			return nil, 0, fmt.Errorf("scan active voiceprint job for %s: %w", sessionID, err)
+		}
+		active = append(active, j)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, 0, fmt.Errorf("iterate active voiceprint jobs for %s: %w", sessionID, err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, fmt.Errorf("close active voiceprint jobs for %s: %w", sessionID, err)
+	}
+
+	var (
+		cancelled []CancelledJobLease
+		count     int
+	)
+	for _, j := range active {
+		if j.status == "processing" && strings.TrimSpace(j.leaseToken) != "" {
+			if err := settleSupersededJobTx(ctx, tx, j.id, j.leaseToken, nowStr); err != nil {
+				return nil, 0, err
+			}
+			cancelled = append(cancelled, CancelledJobLease{
+				JobID:      j.id,
+				LeaseToken: j.leaseToken,
+			})
+			count++
+			continue
+		}
+		res, err := tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET status = 'done',
+			    stage = 'superseded',
+			    lease_until = NULL,
+			    lease_token = '',
+			    last_error = '',
+			    updated_at = ?
+			WHERE id = ? AND status IN ('queued', 'processing')
+		`, nowStr, j.id)
+		if err != nil {
+			return nil, 0, fmt.Errorf("supersede queued voiceprint job %s: %w", j.id, err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			count++
+		}
+	}
+	return cancelled, count, nil
+}
+
+// ClearUnconfirmedVoiceprintStateTx clears unconfirmed automatic voiceprint
+// speaker bindings (resolution_source='voiceprint' AND confirmed_at='') and
+// deletes pending voiceprint/hybrid rename drafts for sessionID.
+func ClearUnconfirmedVoiceprintStateTx(ctx context.Context, tx *sql.Tx, sessionID, nowStr string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	if strings.TrimSpace(nowStr) == "" {
+		nowStr = FormatTimestamp(time.Now().UTC())
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE session_speakers
+		SET speaker_id = NULL,
+		    display_name = '',
+		    resolution_source = '',
+		    confidence = 0,
+		    updated_at = ?
+		WHERE session_id = ?
+		  AND resolution_source = 'voiceprint'
+		  AND confirmed_at = ''
+	`, nowStr, sessionID); err != nil {
+		return fmt.Errorf("clear unconfirmed voiceprint bindings for %s: %w", sessionID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM edit_drafts
+		WHERE session_id = ?
+		  AND edit_type = 'rename_speaker'
+		  AND status = 'pending_review'
+		  AND source IN ('voiceprint', 'hybrid')
+	`, sessionID); err != nil {
+		return fmt.Errorf("delete pending voiceprint rename drafts for %s: %w", sessionID, err)
+	}
+	return nil
+}
+
+// ClearUnconfirmedVoiceprintState clears stale unconfirmed voiceprint bindings
+// and pending voiceprint/hybrid drafts in a standalone transaction (used before
+// pre-summarize matching, chunking, and summarizing after structural refinement).
+func (s *Store) ClearUnconfirmedVoiceprintState(ctx context.Context, sessionID string, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := FormatTimestamp(now.UTC())
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		return ClearUnconfirmedVoiceprintStateTx(ctx, tx, sessionID, nowStr)
+	})
+}
+
+// DetachZeroTurnVerifiedEmbeddingsTx preserves verified=1 voiceprint gallery
+// prototypes whose speaker_label no longer has any active transcript segments
+// in sessionID by detaching session_id = NULL instead of deleting them.
+func DetachZeroTurnVerifiedEmbeddingsTx(ctx context.Context, tx *sql.Tx, sessionID string) (int, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return 0, nil
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE speaker_embeddings
+		SET session_id = NULL,
+		    sample_start_ms = 0,
+		    sample_end_ms = 0
+		WHERE session_id = ?
+		  AND verified = 1
+		  AND NOT EXISTS (
+		      SELECT 1 FROM transcript_segments ts
+		      WHERE ts.session_id = speaker_embeddings.session_id
+		        AND ts.speaker_label = speaker_embeddings.speaker_label
+		  )
+	`, sessionID)
+	if err != nil {
+		return 0, fmt.Errorf("detach zero-turn verified embeddings for %s: %w", sessionID, err)
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// ResetSessionVoiceprintAfterStructuralChangeTx atomically supersedes active
+// voiceprint jobs, deletes verified=0 embeddings, clears voiceprint_attempts,
+// clears unconfirmed voiceprint bindings and pending voiceprint/hybrid drafts,
+// detaches zero-turn verified=1 gallery samples, and optionally enqueues a
+// fresh voiceprint job when the session is done and not media_or_noise.
+// Designed for reuse by audio ops rerun_correct (#120) and manual structural
+// edits / raw transcript restore (#121).
+func ResetSessionVoiceprintAfterStructuralChangeTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	sessionID, nowStr string,
+	opts ResetSessionVoiceprintOptions,
+) (ResetSessionVoiceprintResult, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return ResetSessionVoiceprintResult{}, nil
+	}
+	if strings.TrimSpace(nowStr) == "" {
+		nowStr = FormatTimestamp(time.Now().UTC())
+	}
+
+	var out ResetSessionVoiceprintResult
+	leases, superseded, err := SupersedeActiveVoiceprintJobsTx(ctx, tx, sessionID, nowStr)
+	if err != nil {
+		return ResetSessionVoiceprintResult{}, err
+	}
+	out.CancelledLeases = leases
+	out.SupersededJobs = superseded
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM speaker_embeddings
+		WHERE session_id = ? AND verified = 0
+	`, sessionID); err != nil {
+		return ResetSessionVoiceprintResult{}, fmt.Errorf("delete unverified speaker embeddings for %s: %w", sessionID, err)
+	}
+	if err := ClearVoiceprintAttemptsTx(ctx, tx, sessionID); err != nil {
+		return ResetSessionVoiceprintResult{}, err
+	}
+	if err := ClearUnconfirmedVoiceprintStateTx(ctx, tx, sessionID, nowStr); err != nil {
+		return ResetSessionVoiceprintResult{}, err
+	}
+	detached, err := DetachZeroTurnVerifiedEmbeddingsTx(ctx, tx, sessionID)
+	if err != nil {
+		return ResetSessionVoiceprintResult{}, err
+	}
+	out.DetachedVerifiedCount = detached
+
+	if opts.EnqueueNew {
+		jobID, enqueued, err := enqueueEligibleVoiceprintForSessionTx(ctx, tx, sessionID, nowStr)
+		if err != nil {
+			return ResetSessionVoiceprintResult{}, err
+		}
+		out.EnqueuedJobID = jobID
+		out.Enqueued = enqueued
+	}
+	return out, nil
+}
+
+func enqueueEligibleVoiceprintForSessionTx(ctx context.Context, tx *sql.Tx, sessionID, nowStr string) (string, bool, error) {
+	var (
+		status               string
+		kind                 string
+		primaryAssetID       sql.NullString
+		duplicateOfSessionID string
+	)
+	err := tx.QueryRowContext(ctx, `
+		SELECT status, kind, primary_asset_id, duplicate_of_session_id
+		FROM sessions
+		WHERE id = ?
+	`, sessionID).Scan(&status, &kind, &primaryAssetID, &duplicateOfSessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("load session %s for voiceprint re-enqueue: %w", sessionID, err)
+	}
+	if status != "done" || kind == SessionKindMediaOrNoise {
+		return "", false, nil
+	}
+	stage := "queued"
+	if strings.TrimSpace(duplicateOfSessionID) != "" {
+		stage = "cold_start_self"
+	}
+	return EnqueueVoiceprintJobTx(ctx, tx, sessionID, strings.TrimSpace(primaryAssetID.String), stage, nowStr)
+}
+
+// ResetSessionVoiceprintAfterStructuralChange executes
+// ResetSessionVoiceprintAfterStructuralChangeTx inside a WriteTx.
+func (s *Store) ResetSessionVoiceprintAfterStructuralChange(
+	ctx context.Context,
+	sessionID string,
+	now time.Time,
+	opts ResetSessionVoiceprintOptions,
+) (ResetSessionVoiceprintResult, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := FormatTimestamp(now.UTC())
+	var out ResetSessionVoiceprintResult
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		out, err = ResetSessionVoiceprintAfterStructuralChangeTx(ctx, tx, sessionID, nowStr, opts)
+		return err
+	})
+	return out, err
 }
 
 func HasVerifiedEmbeddingTx(ctx context.Context, tx *sql.Tx, sessionID, speakerLabel, modelID string) (bool, error) {
