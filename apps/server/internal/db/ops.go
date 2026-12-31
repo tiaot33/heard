@@ -461,6 +461,7 @@ func (s *Store) DeleteSessionWithOptions(ctx context.Context, sessionID string, 
 
 		for _, stmt := range []string{
 			`DELETE FROM transcript_segments WHERE session_id = ?`,
+			`DELETE FROM raw_transcript_segments WHERE session_id = ?`,
 			`DELETE FROM semantic_chunks WHERE session_id = ?`,
 			`DELETE FROM edit_drafts WHERE session_id = ?`,
 			`DELETE FROM speaker_embeddings WHERE session_id = ?`,
@@ -2023,6 +2024,7 @@ func DeleteSlicedSessionsTx(
 		}
 		for _, stmt := range []string{
 			`DELETE FROM transcript_segments WHERE session_id = ?`,
+			`DELETE FROM raw_transcript_segments WHERE session_id = ?`,
 			`DELETE FROM semantic_chunks WHERE session_id = ?`,
 			`DELETE FROM edit_drafts WHERE session_id = ?`,
 			`DELETE FROM speaker_embeddings WHERE session_id = ? AND (verified = 0 OR speaker_id IS NULL)`,

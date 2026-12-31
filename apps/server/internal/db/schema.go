@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 	audio_pruned INTEGER NOT NULL DEFAULT 0,
 	asr_provider TEXT NOT NULL DEFAULT '',
 	correction_mode TEXT NOT NULL DEFAULT '',
+	refinement_summary_json TEXT NOT NULL DEFAULT '',
 	self_participated INTEGER NOT NULL DEFAULT 1,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
@@ -121,6 +122,24 @@ CREATE TABLE IF NOT EXISTS transcript_segments (
 	end_ms INTEGER NOT NULL,
 	text TEXT NOT NULL,
 	corrected_text TEXT NOT NULL DEFAULT '',
+	confidence REAL NOT NULL DEFAULT 0,
+	words_json TEXT NOT NULL DEFAULT '',
+	source_raw_id INTEGER NOT NULL DEFAULT 0,
+	refinement_kind TEXT NOT NULL DEFAULT '',
+	manual_edited INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS raw_transcript_segments (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+	asset_id TEXT NOT NULL DEFAULT '',
+	seq INTEGER NOT NULL,
+	speaker_label TEXT NOT NULL DEFAULT '',
+	channel TEXT NOT NULL DEFAULT '',
+	start_ms INTEGER NOT NULL,
+	end_ms INTEGER NOT NULL,
+	text TEXT NOT NULL,
 	confidence REAL NOT NULL DEFAULT 0,
 	words_json TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL
@@ -455,6 +474,7 @@ CREATE INDEX IF NOT EXISTS idx_audio_assets_external ON audio_assets(external_so
 CREATE INDEX IF NOT EXISTS idx_audio_assets_raw_recording_id ON audio_assets(raw_recording_id);
 CREATE INDEX IF NOT EXISTS idx_transcript_segments_session_start ON transcript_segments(session_id, start_ms);
 CREATE INDEX IF NOT EXISTS idx_transcript_segments_session_asset ON transcript_segments(session_id, asset_id);
+CREATE INDEX IF NOT EXISTS idx_raw_transcript_segments_session_asset ON raw_transcript_segments(session_id, asset_id, seq);
 CREATE INDEX IF NOT EXISTS idx_semantic_chunks_session_id ON semantic_chunks(session_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_status_lease ON jobs(status, lease_until);
 CREATE INDEX IF NOT EXISTS idx_jobs_asset_id ON jobs(asset_id);
@@ -624,6 +644,10 @@ func ensureSessionsColumns(ctx context.Context, conn *sql.Conn) error {
 			ddl:  `ALTER TABLE sessions ADD COLUMN correction_mode TEXT NOT NULL DEFAULT ''`,
 		},
 		{
+			name: "refinement_summary_json",
+			ddl:  `ALTER TABLE sessions ADD COLUMN refinement_summary_json TEXT NOT NULL DEFAULT ''`,
+		},
+		{
 			name: "self_participated",
 			ddl:  `ALTER TABLE sessions ADD COLUMN self_participated INTEGER NOT NULL DEFAULT 1`,
 		},
@@ -738,6 +762,18 @@ func ensureTranscriptSegmentsColumns(ctx context.Context, conn *sql.Conn) error 
 		{
 			name: "words_json",
 			ddl:  `ALTER TABLE transcript_segments ADD COLUMN words_json TEXT NOT NULL DEFAULT ''`,
+		},
+		{
+			name: "source_raw_id",
+			ddl:  `ALTER TABLE transcript_segments ADD COLUMN source_raw_id INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "refinement_kind",
+			ddl:  `ALTER TABLE transcript_segments ADD COLUMN refinement_kind TEXT NOT NULL DEFAULT ''`,
+		},
+		{
+			name: "manual_edited",
+			ddl:  `ALTER TABLE transcript_segments ADD COLUMN manual_edited INTEGER NOT NULL DEFAULT 0`,
 		},
 	})
 }

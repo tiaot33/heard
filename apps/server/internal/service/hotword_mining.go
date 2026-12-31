@@ -115,21 +115,28 @@ func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, s
 
 		var (
 			segID        int64
+			assetID      string
 			rawText      string
 			oldCorrected string
 		)
 		err := tx.QueryRowContext(ctx, `
-			SELECT id, text, corrected_text
+			SELECT id, asset_id, text, corrected_text
 			FROM transcript_segments
 			WHERE session_id = ? AND seq = ?
 			ORDER BY id ASC
 			LIMIT 1
-		`, sessionID, seq).Scan(&segID, &rawText, &oldCorrected)
+		`, sessionID, seq).Scan(&segID, &assetID, &rawText, &oldCorrected)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("transcript segment seq=%d in session %q: %w", seq, sessionID, ErrNotFound)
 		}
 		if err != nil {
 			return fmt.Errorf("load transcript segment %s/%d: %w", sessionID, seq, err)
+		}
+
+		// Lazily freeze pure ASR raw_transcript_segments before persisting manual text edits
+		// so one-click restore and refinement summary stay deterministic for legacy sessions too.
+		if err := db.EnsureAssetRawSnapshotTx(ctx, tx, sessionID, assetID); err != nil {
+			return err
 		}
 
 		beforeEffective := cmp.Or(strings.TrimSpace(oldCorrected), strings.TrimSpace(rawText))
@@ -138,9 +145,11 @@ func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, s
 			nextStored = ""
 		}
 
+		// Keep refinement_kind untouched (e.g. preserving split badges) while setting orthogonal manual_edited = 1.
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE transcript_segments
-			SET corrected_text = ?
+			SET corrected_text = ?,
+			    manual_edited = 1
 			WHERE id = ?
 		`, nextStored, segID); err != nil {
 			return fmt.Errorf("update transcript_segments.corrected_text %d: %w", segID, err)
@@ -156,10 +165,8 @@ func (s *Service) EditTranscriptSegment(ctx context.Context, sessionID string, s
 			}
 		}
 
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE sessions SET updated_at = ? WHERE id = ?
-		`, nowStr, sessionID); err != nil {
-			return fmt.Errorf("touch session %s after transcript edit: %w", sessionID, err)
+		if _, _, err := db.RecomputeSessionRefinementSummaryTx(ctx, tx, sessionID, nowStr); err != nil {
+			return err
 		}
 
 		candidates := db.ExtractHotwordCandidatesFromDiff(beforeEffective, trimmed)

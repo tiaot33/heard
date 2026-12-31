@@ -234,6 +234,7 @@ func (s *Store) CleanupEmptySession(
 func deleteEmptySessionRowsTx(ctx context.Context, tx *sql.Tx, sessionID string) error {
 	for _, stmt := range []string{
 		`DELETE FROM transcript_segments WHERE session_id = ?`,
+		`DELETE FROM raw_transcript_segments WHERE session_id = ?`,
 		`DELETE FROM semantic_chunks WHERE session_id = ?`,
 		`DELETE FROM edit_drafts WHERE session_id = ?`,
 		`DELETE FROM speaker_embeddings WHERE session_id = ?`,
