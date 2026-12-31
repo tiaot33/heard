@@ -380,8 +380,9 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 
 type SessionDetailResponse struct {
 	service.SessionOverview
-	AudioAssets []service.SessionAudioAsset `json:"audio_assets"`
-	Job         *service.SessionJobStatus   `json:"job,omitempty"`
+	HasCorrectedSegments bool                        `json:"has_corrected_segments,omitzero"`
+	AudioAssets          []service.SessionAudioAsset `json:"audio_assets"`
+	Job                  *service.SessionJobStatus   `json:"job,omitempty"`
 }
 
 func (h *Handler) handleGetSessionDetail(w http.ResponseWriter, r *http.Request) {
@@ -389,6 +390,11 @@ func (h *Handler) handleGetSessionDetail(w http.ResponseWriter, r *http.Request)
 	overview, err := h.appSvc.GetSessionOverview(r.Context(), sessionID)
 	if err != nil {
 		h.writeServiceError(w, "get session overview", err)
+		return
+	}
+	hasCorrected, err := h.appSvc.HasCorrectedTranscriptSegments(r.Context(), sessionID)
+	if err != nil {
+		h.writeServiceError(w, "check corrected transcript segments", err)
 		return
 	}
 	assets, err := h.appSvc.ListSessionAudioAssets(r.Context(), sessionID)
@@ -402,9 +408,10 @@ func (h *Handler) handleGetSessionDetail(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, SessionDetailResponse{
-		SessionOverview: overview,
-		AudioAssets:     assets,
-		Job:             jobStatus,
+		SessionOverview:      overview,
+		HasCorrectedSegments: hasCorrected,
+		AudioAssets:          assets,
+		Job:                  jobStatus,
 	})
 }
 
@@ -416,10 +423,11 @@ func (h *Handler) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var (
-		page     *int
-		fromMs   *int64
-		fromSeq  *int
-		pageSize int
+		page              *int
+		fromMs            *int64
+		fromSeq           *int
+		pageSize          int
+		includeRawSources bool
 	)
 	if raw := strings.TrimSpace(q.Get("page")); raw != "" {
 		v, err := strconv.Atoi(raw)
@@ -453,13 +461,22 @@ func (h *Handler) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 		}
 		pageSize = v
 	}
+	if raw := strings.TrimSpace(q.Get("include_raw_sources")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "include_raw_sources must be a boolean")
+			return
+		}
+		includeRawSources = parsed
+	}
 
 	out, err := h.appSvc.GetTranscriptPage(r.Context(), service.GetTranscriptPageInput{
-		SessionID: sessionID,
-		Page:      page,
-		FromMs:    fromMs,
-		FromSeq:   fromSeq,
-		PageSize:  pageSize,
+		SessionID:         sessionID,
+		Page:              page,
+		FromMs:            fromMs,
+		FromSeq:           fromSeq,
+		PageSize:          pageSize,
+		IncludeRawSources: includeRawSources,
 	})
 	if err != nil {
 		h.writeServiceError(w, "get transcript page", err)

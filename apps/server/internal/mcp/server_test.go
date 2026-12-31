@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	json "encoding/json/v2"
@@ -753,5 +754,97 @@ func TestMCPNewToolsStrictSchemaTimezoneAndErrorSanitization(t *testing.T) {
 		if strings.Contains(lowerErr, strings.ToLower(forbidden)) {
 			t.Fatalf("MCP error leaked internal detail %q: %q", forbidden, errText)
 		}
+	}
+}
+
+func TestMCPGetTranscriptPageDoesNotLeakRawSources(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "mcp-raw-guard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	nowStr := db.FormatTimestamp(time.Date(2026, 12, 31, 9, 0, 0, 0, time.UTC))
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES ('s-mcp-raw', 'MCP防泄漏验证', 'meeting', 'desktop_macos', ?, ?, 6000, 'done', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO raw_transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, words_json, created_at)
+			VALUES ('s-mcp-raw', 'a-1', 0, 'spk_0', 'right', 0, 6000, '原始整句不应泄漏进MCP响应体', 0.9, '', ?)
+		`, nowStr)
+		if err != nil {
+			return err
+		}
+		rawID, _ := res.LastInsertId()
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, source_raw_id, refinement_kind, manual_edited, created_at)
+			VALUES
+				('s-mcp-raw', 'a-1', 0, 'spk_0', 'right', 0, 3000, '拆分前半句', '', 0.9, ?, 'split', 0, ?),
+				('s-mcp-raw', 'a-1', 1, 'spk_1', 'right', 3000, 6000, '拆分后半句', '', 0.9, ?, 'split', 0, ?)
+		`, rawID, nowStr, rawID, nowStr)
+		return err
+	}); err != nil {
+		t.Fatalf("seed s-mcp-raw: %v", err)
+	}
+
+	svc, err := service.New(store, nil)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+	ts := httptest.NewServer(NewStreamableHTTPHandler(svc, nil))
+	t.Cleanup(ts.Close)
+
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &sdkmcp.StreamableClientTransport{Endpoint: ts.URL}, nil)
+	if err != nil {
+		t.Fatalf("connect MCP: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	listRes, err := session.ListTools(ctx, &sdkmcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	var transcriptTool *sdkmcp.Tool
+	for _, tool := range listRes.Tools {
+		if tool.Name == "get_transcript_page" {
+			transcriptTool = tool
+			break
+		}
+	}
+	if transcriptTool == nil {
+		t.Fatal("get_transcript_page tool not found")
+	}
+	inSchemaBytes, _ := json.Marshal(transcriptTool.InputSchema)
+	if strings.Contains(string(inSchemaBytes), "include_raw_sources") {
+		t.Fatalf("get_transcript_page InputSchema leaked include_raw_sources: %s", string(inSchemaBytes))
+	}
+	outSchemaBytes, _ := json.Marshal(transcriptTool.OutputSchema)
+	if strings.Contains(string(outSchemaBytes), "raw_sources") || strings.Contains(string(outSchemaBytes), "transcript_version") {
+		t.Fatalf("get_transcript_page OutputSchema leaked HTTP-only field: %s", string(outSchemaBytes))
+	}
+
+	pageRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "get_transcript_page",
+		Arguments: map[string]any{"session_id": "s-mcp-raw", "page": 1},
+	})
+	if err != nil {
+		t.Fatalf("call get_transcript_page: %v", err)
+	}
+	for _, c := range pageRes.Content {
+		if tc, ok := c.(*sdkmcp.TextContent); ok {
+			if strings.Contains(tc.Text, "raw_sources") || strings.Contains(tc.Text, "transcript_version") || strings.Contains(tc.Text, "原始整句不应泄漏进MCP响应体") {
+				t.Fatalf("MCP get_transcript_page response leaked HTTP-only field: %s", tc.Text)
+			}
+		}
+	}
+	pageOut := decodeToolJSON[service.TranscriptPageOutput](t, pageRes)
+	if len(pageOut.Entries) != 2 || pageOut.Entries[0].Channel != "right" || pageOut.Entries[0].RefinementKind != "split" || pageOut.Entries[0].SourceRawID <= 0 || len(pageOut.RawSources) != 0 {
+		t.Fatalf("unexpected MCP transcript page output: %+v", pageOut)
 	}
 }

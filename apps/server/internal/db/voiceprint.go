@@ -585,6 +585,43 @@ func ResetSessionVoiceprintAfterStructuralChangeTx(
 	return out, nil
 }
 
+// ReenqueueActiveVoiceprintAfterIDChurnTx supersedes any active (queued or
+// processing) voiceprint job whose snapshot hash was invalidated by row-ID
+// re-insertion during a text-only restore, and optionally enqueues a fresh
+// replacement job without clearing existing embeddings or attempts.
+// When no active voiceprint job exists, this is a no-op.
+func ReenqueueActiveVoiceprintAfterIDChurnTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	sessionID, nowStr string,
+	enqueueNew bool,
+) (ResetSessionVoiceprintResult, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return ResetSessionVoiceprintResult{}, nil
+	}
+	if strings.TrimSpace(nowStr) == "" {
+		nowStr = FormatTimestamp(time.Now().UTC())
+	}
+	leases, superseded, err := SupersedeActiveVoiceprintJobsTx(ctx, tx, sessionID, nowStr)
+	if err != nil {
+		return ResetSessionVoiceprintResult{}, err
+	}
+	out := ResetSessionVoiceprintResult{
+		CancelledLeases: leases,
+		SupersededJobs:  superseded,
+	}
+	if superseded > 0 && enqueueNew {
+		jobID, enqueued, err := enqueueEligibleVoiceprintForSessionTx(ctx, tx, sessionID, nowStr)
+		if err != nil {
+			return ResetSessionVoiceprintResult{}, err
+		}
+		out.EnqueuedJobID = jobID
+		out.Enqueued = enqueued
+	}
+	return out, nil
+}
+
 func enqueueEligibleVoiceprintForSessionTx(ctx context.Context, tx *sql.Tx, sessionID, nowStr string) (string, bool, error) {
 	var (
 		status               string

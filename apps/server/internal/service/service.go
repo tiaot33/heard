@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -755,6 +756,9 @@ type SessionOverview struct {
 	AudioPruned          bool                  `json:"audio_pruned,omitzero"`
 	ASRProvider          string                `json:"asr_provider,omitempty"`
 	CorrectionMode       string                `json:"correction_mode,omitempty"`
+	HasRawTranscript     bool                  `json:"has_raw_transcript,omitzero"`
+	HasManualEdits       bool                  `json:"has_manual_edits,omitzero"`
+	RefinementSummary    *db.RefinementSummary `json:"refinement_summary,omitempty"`
 	TranscriptTotalPages int                   `json:"transcript_total_pages"`
 	PendingDrafts        []PendingDraftSummary `json:"pending_drafts"`
 	PendingDraftsCount   int                   `json:"pending_drafts_count"`
@@ -905,6 +909,30 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 		return SessionOverview{}, fmt.Errorf("get session quality flags: %w", err)
 	}
 
+	hasRawRows, err := s.store.HasRawTranscriptSegments(ctx, sessionID)
+	if err != nil {
+		return SessionOverview{}, fmt.Errorf("check raw transcript segments: %w", err)
+	}
+	hasLegacyCorrected := false
+	hasManualEdits := false
+	for _, seg := range segs {
+		if strings.TrimSpace(seg.CorrectedText) != "" {
+			hasLegacyCorrected = true
+		}
+		if seg.ManualEdited || strings.HasPrefix(seg.RefinementKind, "manual_") {
+			hasManualEdits = true
+		}
+	}
+	var refinementSummary *db.RefinementSummary
+	if trimmed := strings.TrimSpace(sess.RefinementSummaryJSON); trimmed != "" && trimmed != "{}" {
+		var rs db.RefinementSummary
+		if err := json.Unmarshal([]byte(trimmed), &rs); err == nil {
+			if rs.Rewritten > 0 || rs.SplitSources > 0 || rs.SplitSegments > 0 || rs.SpeakerFixed > 0 || rs.Dropped > 0 {
+				refinementSummary = &rs
+			}
+		}
+	}
+
 	return SessionOverview{
 		SessionID:            sess.ID,
 		Title:                sess.Title,
@@ -930,6 +958,9 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 		AudioPruned:          qFlags.AudioPruned,
 		ASRProvider:          sess.ASRProvider,
 		CorrectionMode:       sess.CorrectionMode,
+		HasRawTranscript:     hasRawRows || hasLegacyCorrected,
+		HasManualEdits:       hasManualEdits,
+		RefinementSummary:    refinementSummary,
 		TranscriptTotalPages: len(pages),
 		PendingDrafts:        pendingDrafts,
 		PendingDraftsCount:   pendingCount,
@@ -1045,43 +1076,61 @@ func (s *Service) ResolveSessionAudioAsset(ctx context.Context, sessionID, asset
 }
 
 type GetTranscriptPageInput struct {
-	SessionID string `json:"session_id" jsonschema:"Target session ID"`
-	Page      *int   `json:"page,omitempty" jsonschema:"1-based page number (defaults to 1 when from_ms and from_seq are omitted)"`
-	FromMs    *int64 `json:"from_ms,omitempty" jsonschema:"Optional offset in milliseconds to jump to the page containing that timestamp"`
-	FromSeq   *int   `json:"from_seq,omitempty" jsonschema:"Optional transcript segment sequence number to jump to the exact page containing that segment"`
-	PageSize  int    `json:"page_size,omitzero" jsonschema:"Target runes per page, clamped to 200..500 (default 350)"`
+	SessionID         string `json:"session_id" jsonschema:"Target session ID"`
+	Page              *int   `json:"page,omitempty" jsonschema:"1-based page number (defaults to 1 when from_ms and from_seq are omitted)"`
+	FromMs            *int64 `json:"from_ms,omitempty" jsonschema:"Optional offset in milliseconds to jump to the page containing that timestamp"`
+	FromSeq           *int   `json:"from_seq,omitempty" jsonschema:"Optional transcript segment sequence number to jump to the exact page containing that segment"`
+	PageSize          int    `json:"page_size,omitzero" jsonschema:"Target runes per page, clamped to 200..500 (default 350)"`
+	IncludeRawSources bool   `json:"-"`
 }
 
-type TranscriptEntry struct {
-	Seq          int    `json:"seq"`
-	Speaker      string `json:"speaker"`
+type RawTranscriptSource struct {
+	Text         string `json:"text"`
 	SpeakerLabel string `json:"speaker_label"`
 	StartMs      int64  `json:"start_ms"`
 	EndMs        int64  `json:"end_ms"`
-	StartAt      string `json:"start_at,omitempty"`
-	EndAt        string `json:"end_at,omitempty"`
-	Text         string `json:"text"`
-	RawText      string `json:"raw_text,omitempty"`
+}
+
+type TranscriptEntry struct {
+	Seq             int    `json:"seq"`
+	Speaker         string `json:"speaker"`
+	SpeakerLabel    string `json:"speaker_label"`
+	Channel         string `json:"channel,omitempty"`
+	StartMs         int64  `json:"start_ms"`
+	EndMs           int64  `json:"end_ms"`
+	StartAt         string `json:"start_at,omitempty"`
+	EndAt           string `json:"end_at,omitempty"`
+	Text            string `json:"text"`
+	RawText         string `json:"raw_text,omitempty"`
+	RefinementKind  string `json:"refinement_kind,omitempty"`
+	SourceRawID     int64  `json:"source_raw_id,omitzero"`
+	IsTruncatedPart bool   `json:"is_truncated_part,omitzero"`
 }
 
 type TranscriptPageOutput struct {
-	SessionID  string            `json:"session_id"`
-	StartedAt  string            `json:"started_at,omitempty"`
-	Entries    []TranscriptEntry `json:"entries"`
-	Page       int               `json:"page"`
-	TotalPages int               `json:"total_pages"`
-	HasMore    bool              `json:"has_more"`
-	NextPage   *int              `json:"next_page,omitempty"`
-	NextFromMs *int64            `json:"next_from_ms,omitempty"`
+	SessionID         string                         `json:"session_id"`
+	StartedAt         string                         `json:"started_at,omitempty"`
+	Entries           []TranscriptEntry              `json:"entries"`
+	RawSources        map[string]RawTranscriptSource `json:"raw_sources,omitempty"`
+	TranscriptVersion string                         `json:"transcript_version,omitempty"`
+	Page              int                            `json:"page"`
+	TotalPages        int                            `json:"total_pages"`
+	HasMore           bool                           `json:"has_more"`
+	NextPage          *int                           `json:"next_page,omitempty"`
+	NextFromMs        *int64                         `json:"next_from_ms,omitempty"`
 }
 
 type transcriptSlice struct {
-	seq          int
-	speakerLabel string
-	startMs      int64
-	endMs        int64
-	text         string
-	rawText      string
+	seq             int
+	speakerLabel    string
+	channel         string
+	startMs         int64
+	endMs           int64
+	text            string
+	rawText         string
+	refinementKind  string
+	sourceRawID     int64
+	isTruncatedPart bool
 }
 
 type segmentPage struct {
@@ -1103,16 +1152,20 @@ func splitOversizedSegments(segs []db.TranscriptSegment, pageSize int) []transcr
 		}
 		if utf8.RuneCountInString(effective) <= pageSize {
 			out = append(out, transcriptSlice{
-				seq:          seg.Seq,
-				speakerLabel: seg.SpeakerLabel,
-				startMs:      seg.StartMs,
-				endMs:        seg.EndMs,
-				text:         effective,
-				rawText:      rawText,
+				seq:            seg.Seq,
+				speakerLabel:   seg.SpeakerLabel,
+				channel:        seg.Channel,
+				startMs:        seg.StartMs,
+				endMs:          seg.EndMs,
+				text:           effective,
+				rawText:        rawText,
+				refinementKind: seg.RefinementKind,
+				sourceRawID:    seg.SourceRawID,
 			})
 			continue
 		}
 		parts := splitTextByRunes(effective, pageSize)
+		isTruncated := len(parts) > 1
 		var alignedRaw []string
 		if rawText != "" {
 			alignedRaw = splitAlignedRawParts(rawText, parts, pageSize)
@@ -1123,12 +1176,16 @@ func splitOversizedSegments(segs []db.TranscriptSegment, pageSize int) []transcr
 				partRaw = alignedRaw[i]
 			}
 			out = append(out, transcriptSlice{
-				seq:          seg.Seq,
-				speakerLabel: seg.SpeakerLabel,
-				startMs:      seg.StartMs,
-				endMs:        seg.EndMs,
-				text:         part,
-				rawText:      partRaw,
+				seq:             seg.Seq,
+				speakerLabel:    seg.SpeakerLabel,
+				channel:         seg.Channel,
+				startMs:         seg.StartMs,
+				endMs:           seg.EndMs,
+				text:            part,
+				rawText:         partRaw,
+				refinementKind:  seg.RefinementKind,
+				sourceRawID:     seg.SourceRawID,
+				isTruncatedPart: isTruncated,
 			})
 		}
 	}
@@ -1527,28 +1584,62 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 
 	pg := pages[targetPageIdx]
 	entries := make([]TranscriptEntry, 0, pg.endIdx-pg.startIdx)
+	var rawIDs []int64
 	for _, sl := range slicesOut[pg.startIdx:pg.endIdx] {
 		entries = append(entries, TranscriptEntry{
-			Seq:          sl.seq,
-			Speaker:      cmp.Or(displayNames[sl.speakerLabel], sl.speakerLabel),
-			SpeakerLabel: sl.speakerLabel,
-			StartMs:      sl.startMs,
-			EndMs:        sl.endMs,
-			StartAt:      db.ComputeWallClockRFC3339(sess.StartedAt, sl.startMs),
-			EndAt:        db.ComputeWallClockRFC3339(sess.StartedAt, sl.endMs),
-			Text:         sl.text,
-			RawText:      sl.rawText,
+			Seq:             sl.seq,
+			Speaker:         cmp.Or(displayNames[sl.speakerLabel], sl.speakerLabel),
+			SpeakerLabel:    sl.speakerLabel,
+			Channel:         sl.channel,
+			StartMs:         sl.startMs,
+			EndMs:           sl.endMs,
+			StartAt:         db.ComputeWallClockRFC3339(sess.StartedAt, sl.startMs),
+			EndAt:           db.ComputeWallClockRFC3339(sess.StartedAt, sl.endMs),
+			Text:            sl.text,
+			RawText:         sl.rawText,
+			RefinementKind:  sl.refinementKind,
+			SourceRawID:     sl.sourceRawID,
+			IsTruncatedPart: sl.isTruncatedPart,
 		})
+		if in.IncludeRawSources && sl.sourceRawID > 0 {
+			rawIDs = append(rawIDs, sl.sourceRawID)
+		}
+	}
+
+	var rawSources map[string]RawTranscriptSource
+	if in.IncludeRawSources && len(rawIDs) > 0 {
+		rawByID, err := s.store.GetRawSegmentsByIDs(ctx, sessionID, rawIDs)
+		if err != nil {
+			return TranscriptPageOutput{}, fmt.Errorf("load raw transcript sources: %w", err)
+		}
+		if len(rawByID) > 0 {
+			rawSources = make(map[string]RawTranscriptSource, len(rawByID))
+			for id, rawSeg := range rawByID {
+				rawSources[strconv.FormatInt(id, 10)] = RawTranscriptSource{
+					Text:         rawSeg.Text,
+					SpeakerLabel: rawSeg.SpeakerLabel,
+					StartMs:      rawSeg.StartMs,
+					EndMs:        rawSeg.EndMs,
+				}
+			}
+		}
+	}
+
+	var transcriptVersion string
+	if in.IncludeRawSources {
+		transcriptVersion = db.ComputeTranscriptVersionFromSegments(segs)
 	}
 
 	pageNum := targetPageIdx + 1
 	out := TranscriptPageOutput{
-		SessionID:  sessionID,
-		StartedAt:  sess.StartedAt,
-		Entries:    entries,
-		Page:       pageNum,
-		TotalPages: totalPages,
-		HasMore:    pageNum < totalPages,
+		SessionID:         sessionID,
+		StartedAt:         sess.StartedAt,
+		Entries:           entries,
+		RawSources:        rawSources,
+		TranscriptVersion: transcriptVersion,
+		Page:              pageNum,
+		TotalPages:        totalPages,
+		HasMore:           pageNum < totalPages,
 	}
 	if out.HasMore {
 		nextPage := pageNum + 1
