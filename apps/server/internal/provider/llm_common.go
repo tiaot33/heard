@@ -617,9 +617,12 @@ func parseCorrectionJSON(rawJSON string) ([]CorrectionEdit, error) {
 }
 
 // ParseAudioRefinementOpsJSON parses the provider-agnostic {"ops": [...]} JSON
-// envelope returned by multimodal audio refinement models. It requires "ops" to
-// be a JSON array (an empty array [] means no changes needed) and normalizes
-// valid ops while preserving raw text for downstream physical guardrails.
+// envelope returned by multimodal audio refinement models. It requires the top
+// level to be valid JSON with "ops" as a JSON array (an empty array [] means no
+// changes needed). Per-item malformed fields or unknown actions are isolated as
+// invalid/unknown ops (preserving seq when parseable) so ApplyAudioRefinementOps
+// enforces single-op rejection granularity and same-seq conflict protection
+// without discarding valid sibling ops in the same window.
 func ParseAudioRefinementOpsJSON(rawJSON string) ([]AudioRefinementOp, error) {
 	var envelope struct {
 		Ops jsontext.Value `json:"ops"`
@@ -638,6 +641,22 @@ func ParseAudioRefinementOpsJSON(rawJSON string) ([]AudioRefinementOp, error) {
 	}
 	ops := make([]AudioRefinementOp, 0, len(rawOps))
 	for _, item := range rawOps {
+		var fields map[string]jsontext.Value
+		if err := json.Unmarshal(item, &fields); err != nil || fields == nil {
+			ops = append(ops, AudioRefinementOp{Seq: -1, Action: "invalid"})
+			continue
+		}
+		rawSeq, hasSeq := fields["seq"]
+		if !hasSeq {
+			ops = append(ops, AudioRefinementOp{Seq: -1, Action: "invalid"})
+			continue
+		}
+		var seqVal *int
+		if err := json.Unmarshal(rawSeq, &seqVal); err != nil || seqVal == nil || *seqVal < 0 {
+			ops = append(ops, AudioRefinementOp{Seq: -1, Action: "invalid"})
+			continue
+		}
+
 		var parsed struct {
 			Seq      *int                          `json:"seq"`
 			Action   *string                       `json:"action"`
@@ -646,20 +665,19 @@ func ParseAudioRefinementOpsJSON(rawJSON string) ([]AudioRefinementOp, error) {
 			Segments []AudioRefinementSplitSegment `json:"segments"`
 			Reason   *string                       `json:"reason"`
 		}
-		if err := json.Unmarshal(item, &parsed); err != nil {
-			return nil, fmt.Errorf("decode LLM audio refinement op item: %w", err)
-		}
-		if parsed.Seq == nil || *parsed.Seq < 0 || parsed.Action == nil {
+		if err := json.Unmarshal(item, &parsed); err != nil || parsed.Action == nil {
+			// Preserve seq on malformed item so ApplyAudioRefinementOps rejects only
+			// this op and still detects same-seq conflicts against sibling ops.
+			ops = append(ops, AudioRefinementOp{Seq: *seqVal, Action: "invalid"})
 			continue
 		}
 		action := strings.ToLower(strings.TrimSpace(*parsed.Action))
-		switch action {
-		case AudioRefinementActionRewrite, AudioRefinementActionSplit, AudioRefinementActionDrop:
-		default:
+		if action == "" {
+			ops = append(ops, AudioRefinementOp{Seq: *seqVal, Action: "invalid"})
 			continue
 		}
 		op := AudioRefinementOp{
-			Seq:    *parsed.Seq,
+			Seq:    *seqVal,
 			Action: action,
 		}
 		if parsed.Text != nil {

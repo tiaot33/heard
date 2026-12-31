@@ -2664,7 +2664,28 @@ func (s *Store) CompletePipelineJobWithResult(ctx context.Context, p PipelineCom
 				}
 				compRes.VoiceprintReset.CancelledLeases = leases
 				compRes.VoiceprintReset.SupersededJobs = superseded
-				if superseded > 0 && p.EnqueueVoiceprint {
+				needsSuccessor := superseded > 0
+				if !needsSuccessor && p.EnqueueVoiceprint {
+					// Also re-enqueue when an in-flight voiceprint job raced ahead of
+					// finalization and already settled itself as stale_transcript after
+					// our refined-segment replacement changed segment IDs.
+					var latestDoneStage string
+					stageErr := tx.QueryRowContext(ctx, `
+						SELECT stage
+						FROM jobs
+						WHERE session_id = ?
+						  AND job_type = 'voiceprint'
+						  AND status = 'done'
+						ORDER BY updated_at DESC, id DESC
+						LIMIT 1
+					`, p.SessionID).Scan(&latestDoneStage)
+					if stageErr == nil && latestDoneStage == "stale_transcript" {
+						needsSuccessor = true
+					} else if stageErr != nil && !errors.Is(stageErr, sql.ErrNoRows) {
+						return fmt.Errorf("check latest done voiceprint job for %s: %w", p.SessionID, stageErr)
+					}
+				}
+				if needsSuccessor && p.EnqueueVoiceprint {
 					jobID, enqueued, err := enqueueEligibleVoiceprintForSessionTx(ctx, tx, p.SessionID, nowStr)
 					if err != nil {
 						return err

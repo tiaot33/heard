@@ -816,3 +816,354 @@ func TestWorkerAudioRefinementIdempotentAndConcurrentVoiceprintSelfHealing(t *te
 		t.Fatalf("confirmed zero-turn speaker spk_vanish corrupted: %+v", speakersAfter2[idxVanish])
 	}
 }
+
+func TestParseAndApplyAudioRefinementOpsMalformedIsolationAndConflict(t *testing.T) {
+	window := []db.TranscriptSegment{
+		{ID: 1, Seq: 0, SpeakerLabel: "spk_0", Channel: ChannelMixed, StartMs: 0, EndMs: 5000, Text: "第一句原文。", SourceRawID: 1},
+		{ID: 2, Seq: 1, SpeakerLabel: "spk_0", Channel: ChannelMixed, StartMs: 6000, EndMs: 11000, Text: "第二句原文。", SourceRawID: 2},
+	}
+
+	t.Run("bad_field_type_isolates_only_bad_op", func(t *testing.T) {
+		ops, err := provider.ParseAudioRefinementOpsJSON(`{"ops":[{"seq":0,"action":"rewrite","text":"合法精校"},{"seq":1,"action":"rewrite","text":123}]}`)
+		if err != nil {
+			t.Fatalf("ParseAudioRefinementOpsJSON must isolate malformed item instead of failing window: %v", err)
+		}
+		res := ApplyAudioRefinementOps(window, ops, AudioRefinementOptions{KnownSpeakers: []string{"spk_0"}})
+		if res.Rewritten != 1 || res.Rejected != 1 {
+			t.Fatalf("got rewritten=%d rejected=%d, want 1, 1", res.Rewritten, res.Rejected)
+		}
+		if res.Segments[0].CorrectedText != "合法精校" || res.Segments[1].CorrectedText != "" {
+			t.Fatalf("unexpected segments: %+v", res.Segments)
+		}
+	})
+
+	t.Run("conflicting_unknown_action_rejects_both_same_seq_ops", func(t *testing.T) {
+		ops, err := provider.ParseAudioRefinementOpsJSON(`{"ops":[{"seq":0,"action":"rewrite","text":"不应落盘的冲突修订"},{"seq":0,"action":"merge"}]}`)
+		if err != nil {
+			t.Fatalf("ParseAudioRefinementOpsJSON: %v", err)
+		}
+		res := ApplyAudioRefinementOps(window, ops, AudioRefinementOptions{KnownSpeakers: []string{"spk_0"}})
+		if res.Rewritten != 0 || res.Rejected != 2 {
+			t.Fatalf("conflicting unknown action must reject both ops: rewritten=%d rejected=%d", res.Rewritten, res.Rejected)
+		}
+		if res.Segments[0].CorrectedText != "" {
+			t.Fatalf("conflicting seq 0 should remain untouched, got %+v", res.Segments[0])
+		}
+	})
+
+	t.Run("conflicting_malformed_op_rejects_both_same_seq_ops", func(t *testing.T) {
+		ops, err := provider.ParseAudioRefinementOpsJSON(`{"ops":[{"seq":0,"action":"rewrite","text":"不应落盘"},{"seq":0,"action":"rewrite","text":123}]}`)
+		if err != nil {
+			t.Fatalf("ParseAudioRefinementOpsJSON: %v", err)
+		}
+		res := ApplyAudioRefinementOps(window, ops, AudioRefinementOptions{KnownSpeakers: []string{"spk_0"}})
+		if res.Rewritten != 0 || res.Rejected != 2 || res.Segments[0].CorrectedText != "" {
+			t.Fatalf("conflicting malformed op must reject both ops: %+v", res)
+		}
+	})
+}
+
+func TestApplyAudioRefinementOpsLongPhraseRepetition(t *testing.T) {
+	// 78-char unique sentence repeated 4 times consecutively (312 chars) inside a 60s segment
+	// (well under 60*15+30 = 930 speed limit) MUST still be rejected by repetition detection.
+	longPhrase := "今天下午我们针对多模态音频精校协议中的词级时间戳对齐逻辑以及并发声纹任务防竞态切换状态机进行了全面详细的架构评审与边界条件核对并确认最终实施细节"
+	if got := effectiveRuneCount(longPhrase); got <= 64 {
+		t.Fatalf("test setup error: phrase effective runes = %d, want > 64", got)
+	}
+	seg := db.TranscriptSegment{
+		ID: 1, Seq: 0, SpeakerLabel: "spk_0", Channel: ChannelMixed,
+		StartMs: 0, EndMs: 60_000, Text: "原始长句。", SourceRawID: 1,
+	}
+
+	// 4 consecutive repeats -> REJECTED.
+	fourRepeats := strings.Repeat(longPhrase+"，", 4)
+	resReject := ApplyAudioRefinementOps([]db.TranscriptSegment{seg}, []provider.AudioRefinementOp{{
+		Seq: 0, Action: provider.AudioRefinementActionRewrite, Text: fourRepeats,
+	}}, AudioRefinementOptions{KnownSpeakers: []string{"spk_0"}})
+	if resReject.Rewritten != 0 || resReject.Rejected != 1 || resReject.Segments[0].CorrectedText != "" {
+		t.Fatalf("expected 78-char phrase x4 to be rejected, got rewritten=%d rejected=%d", resReject.Rewritten, resReject.Rejected)
+	}
+
+	// 3 consecutive repeats (below threshold 4) -> ACCEPTED.
+	threeRepeats := strings.Repeat(longPhrase+"，", 3)
+	resAccept := ApplyAudioRefinementOps([]db.TranscriptSegment{seg}, []provider.AudioRefinementOp{{
+		Seq: 0, Action: provider.AudioRefinementActionRewrite, Text: threeRepeats,
+	}}, AudioRefinementOptions{KnownSpeakers: []string{"spk_0"}})
+	if resAccept.Rewritten != 1 || resAccept.Rejected != 0 {
+		t.Fatalf("expected 78-char phrase x3 to be accepted, got rewritten=%d rejected=%d", resAccept.Rewritten, resAccept.Rejected)
+	}
+}
+
+func TestWorkerAudioRefinementNewSpeakerDoesNotReuseConfirmedLabel(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	seedIng := ingestMonoTestWAV(t, store, dataDir, 8.0)
+	seedAsset, _ := store.GetAudioAsset(ctx, seedIng.AssetID)
+	now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	nowStr := db.FormatTimestamp(now)
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+			VALUES ('s-conf-reuse', '确认标签不复用', 'meeting', 'offline_bean', ?, ?, 8000, 'a-conf-reuse', 'done', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, asr_done, correction_done, created_at)
+			VALUES ('a-conf-reuse', 's-conf-reuse', 'primary', 'offline_bean', 'mono_mixed', 'wav', 'sha-conf-reuse', 1024, ?, '{}', ?, ?, 8000, 1, 1, ?)
+		`, seedAsset.StoragePath, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, created_at)
+			VALUES ('s-conf-reuse', 'a-conf-reuse', 0, 'spk_0', 'mixed', 0, 7500, '主持人开场新嘉宾乙先发言嘉宾甲后发言', ?)
+		`, nowStr)
+		return err
+	}); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	runNum := 0
+	var lastSumReq provider.SummarizeRequest
+	w, err := NewWorker(WorkerConfig{
+		Store:                   store,
+		DataDir:                 dataDir,
+		SliceOnly:               true,
+		FFmpegBin:               "ffmpeg",
+		CorrectionAudioGrounded: true,
+		CorrectionAudioMode:     "manual",
+		Corrector: fakeCorrector{fn: func(_ context.Context, _ provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			runNum++
+			if runNum == 1 {
+				// Run 1 splits spk_0 into spk_0 + spk_new_1 (-> spk_1).
+				return provider.CorrectTranscriptResult{
+					Ops: []provider.AudioRefinementOp{{
+						Seq: 0, Action: provider.AudioRefinementActionSplit,
+						Segments: []provider.AudioRefinementSplitSegment{
+							{Speaker: "spk_0", Text: "主持人开场"},
+							{Speaker: "spk_new_1", Text: "嘉宾甲后发言"},
+						},
+					}},
+				}, nil
+			}
+			// Run 2 detects an earlier guest B (spk_new_1) and guest A (spk_new_2).
+			return provider.CorrectTranscriptResult{
+				Ops: []provider.AudioRefinementOp{{
+					Seq: 0, Action: provider.AudioRefinementActionSplit,
+					Segments: []provider.AudioRefinementSplitSegment{
+						{Speaker: "spk_0", Text: "主持人开场"},
+						{Speaker: "spk_new_1", Text: "新嘉宾乙先发言"},
+						{Speaker: "spk_new_2", Text: "嘉宾甲后发言"},
+					},
+				}},
+			}, nil
+		}},
+		LLM: fakeLLM{fn: func(_ context.Context, req provider.SummarizeRequest) (provider.SummarizeResult, error) {
+			lastSumReq = req
+			return provider.SummarizeResult{Kind: db.SessionKindMeeting, Summary: "摘要"}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	// Run 1.
+	if _, err := store.EnqueueSessionStageRerun(ctx, "s-conf-reuse", "correct", now.Add(time.Second)); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun #1: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext #1 = (%v, %v)", ok, err)
+	}
+
+	// User confirms spk_1 as "已确认嘉宾甲".
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO speakers (id, display_name, is_self, notes, created_at, updated_at)
+			VALUES ('spk-guest-a', '已确认嘉宾甲', 0, '', ?, ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			UPDATE session_speakers
+			SET speaker_id = 'spk-guest-a', display_name = '已确认嘉宾甲', resolution_source = 'manual', confidence = 1.0, confirmed_at = ?
+			WHERE session_id = 's-conf-reuse' AND speaker_label = 'spk_1'
+		`, nowStr)
+		return err
+	}); err != nil {
+		t.Fatalf("confirm spk_1: %v", err)
+	}
+
+	// Run 2: new spk_new_1 MUST NOT reuse confirmed spk_1!
+	if _, err := store.EnqueueSessionStageRerun(ctx, "s-conf-reuse", "correct", now.Add(2*time.Second)); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun #2: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext #2 = (%v, %v)", ok, err)
+	}
+
+	segs, err := store.ListTranscriptSegments(ctx, "s-conf-reuse")
+	if err != nil || len(segs) != 3 {
+		t.Fatalf("ListTranscriptSegments = (%+v, %v)", segs, err)
+	}
+	if segs[1].SpeakerLabel == "spk_1" || segs[2].SpeakerLabel == "spk_1" {
+		t.Fatalf("new spk_new_* reused human-confirmed spk_1: %+v", segs)
+	}
+	if segs[1].SpeakerLabel != "spk_2" || segs[2].SpeakerLabel != "spk_3" {
+		t.Fatalf("expected fresh non-colliding labels spk_2/spk_3, got %q/%q", segs[1].SpeakerLabel, segs[2].SpeakerLabel)
+	}
+	for _, line := range lastSumReq.Lines {
+		if strings.Contains(line.Speaker, "已确认嘉宾甲") {
+			t.Fatalf("new guest erroneously inherited confirmed name in summary: %+v", lastSumReq.Lines)
+		}
+	}
+	speakers, _ := store.ListSessionSpeakers(ctx, "s-conf-reuse")
+	idxConf := slices.IndexFunc(speakers, func(sp db.SessionSpeaker) bool { return sp.SpeakerLabel == "spk_1" })
+	if idxConf < 0 || speakers[idxConf].DisplayName != "已确认嘉宾甲" || speakers[idxConf].TurnCount != 0 || speakers[idxConf].ConfirmedAt == "" {
+		t.Fatalf("confirmed spk_1 should be preserved with 0 turns: %+v", speakers)
+	}
+}
+
+func TestWorkerAudioRefinementRewriteOnlyStaleTranscriptHandoff(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	seedIng := ingestMonoTestWAV(t, store, dataDir, 5.0)
+	seedAsset, _ := store.GetAudioAsset(ctx, seedIng.AssetID)
+	now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	nowStr := db.FormatTimestamp(now)
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+			VALUES ('s-handoff', 'Rewrite Handoff', 'meeting', 'offline_bean', ?, ?, 5000, 'a-handoff', 'done', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, asr_done, correction_done, created_at)
+			VALUES ('a-handoff', 's-handoff', 'primary', 'offline_bean', 'mono_mixed', 'wav', 'sha-handoff', 1024, ?, '{}', ?, ?, 5000, 1, 1, ?)
+		`, seedAsset.StoragePath, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, created_at)
+			VALUES ('s-handoff', 'a-handoff', 0, 'spk_0', 'mixed', 0, 4000, '我们在飞书秒记讨论。', ?)
+		`, nowStr)
+		return err
+	}); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	preHash, err := store.VoiceprintTranscriptHash(ctx, "s-handoff")
+	if err != nil {
+		t.Fatalf("VoiceprintTranscriptHash: %v", err)
+	}
+	oldVPID, created, err := store.EnqueueVoiceprintJob(ctx, "s-handoff", "a-handoff", "queued", now)
+	if err != nil || !created {
+		t.Fatalf("EnqueueVoiceprintJob = (%q, %v, %v)", oldVPID, created, err)
+	}
+	oldVP, ok, err := store.ClaimNextJobOfTypes(ctx, now, 5*time.Minute, []string{"voiceprint"})
+	if err != nil || !ok || oldVP.ID != oldVPID {
+		t.Fatalf("claim old voiceprint = (%+v, %v, %v)", oldVP, ok, err)
+	}
+
+	vpStub := funcVoiceprintExtractor(func(_ context.Context, _ []voiceprint.SliceInput) (voiceprint.ExtractResponse, error) {
+		return voiceprint.ExtractResponse{ModelID: "wespeaker-v1", Dim: 2}, nil
+	})
+	raceCommitted := false
+	w, err := NewWorker(WorkerConfig{
+		Store:                   store,
+		DataDir:                 dataDir,
+		SliceOnly:               true,
+		FFmpegBin:               "ffmpeg",
+		CorrectionAudioGrounded: true,
+		CorrectionAudioMode:     "manual",
+		Voiceprint: VoiceprintConfig{
+			Enabled:   true,
+			ModelID:   "wespeaker-v1",
+			Extractor: vpStub,
+		},
+		Corrector: fakeCorrector{fn: func(_ context.Context, _ provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			// Pure text rewrite (no structural change), which still replaces rows & changes segment IDs.
+			return provider.CorrectTranscriptResult{
+				Ops: []provider.AudioRefinementOp{{
+					Seq: 0, Action: provider.AudioRefinementActionRewrite, Text: "我们在飞书妙记讨论。",
+				}},
+			}, nil
+		}},
+		LLM: fakeLLM{fn: func(callCtx context.Context, _ provider.SummarizeRequest) (provider.SummarizeResult, error) {
+			// Simulate the in-flight voiceprint job committing right between
+			// ReplaceSessionAssetsRefinedSegments and CompletePipelineJobWithResult.
+			if !raceCommitted {
+				raceCommitted = true
+				if cErr := store.CommitVoiceprintJobWithSnapshot(callCtx, oldVP.ID, oldVP.LeaseToken, preHash, now.Add(2*time.Second), func(_ *sql.Tx, _ db.Session, _ string) (string, string, error) {
+					return "done", "", nil
+				}); cErr != nil {
+					t.Errorf("in-flight voiceprint commit during summarize: %v", cErr)
+				}
+			}
+			return provider.SummarizeResult{Kind: db.SessionKindMeeting, Summary: "校对后摘要"}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	if _, err := store.EnqueueSessionStageRerun(ctx, "s-handoff", "correct", now.Add(time.Second)); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun #1: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext #1 = (%v, %v)", ok, err)
+	}
+
+	var oldStatus, oldStage string
+	_ = store.Reader().QueryRowContext(ctx, `SELECT status, stage FROM jobs WHERE id = ?`, oldVP.ID).Scan(&oldStatus, &oldStage)
+	if oldStatus != "done" || oldStage != "stale_transcript" {
+		t.Fatalf("old voiceprint job = (%q, %q), want (done, stale_transcript)", oldStatus, oldStage)
+	}
+
+	var activeSucc int
+	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE session_id = 's-handoff' AND job_type = 'voiceprint' AND status IN ('queued', 'processing')`).Scan(&activeSucc)
+	if activeSucc != 1 {
+		t.Fatalf("expected 1 successor voiceprint job after stale_transcript handoff, got %d", activeSucc)
+	}
+
+	// Mark the successor voiceprint job as completed (done/done); a subsequent rewrite-only
+	// rerun MUST NOT redundantly enqueue another voiceprint job.
+	succVP, ok, err := store.ClaimNextJobOfTypes(ctx, now.Add(3*time.Second), 5*time.Minute, []string{"voiceprint"})
+	if err != nil || !ok {
+		t.Fatalf("claim successor voiceprint = (%+v, %v, %v)", succVP, ok, err)
+	}
+	if err := store.CompleteVoiceprintJob(ctx, succVP.ID, succVP.LeaseToken, "done", now.Add(4*time.Second)); err != nil {
+		t.Fatalf("CompleteVoiceprintJob: %v", err)
+	}
+
+	if _, err := store.EnqueueSessionStageRerun(ctx, "s-handoff", "correct", now.Add(5*time.Second)); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun #2: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext #2 = (%v, %v)", ok, err)
+	}
+	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE session_id = 's-handoff' AND job_type = 'voiceprint' AND status IN ('queued', 'processing')`).Scan(&activeSucc)
+	if activeSucc != 0 {
+		t.Fatalf("rewrite-only rerun after completed voiceprint should not redundantly enqueue, got %d active jobs", activeSucc)
+	}
+}

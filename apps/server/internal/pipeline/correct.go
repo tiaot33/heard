@@ -36,7 +36,6 @@ const (
 	maxAudioSpeechCharsPerSec   = 15.0
 	audioSpeechCharsAllowance   = 30
 	repetitionMinPhraseRunes    = 4
-	repetitionMaxPhraseRunes    = 64
 	repetitionMinPhraseRepeats  = 4
 	repetitionMinSingleRepeats  = 12
 
@@ -1053,10 +1052,14 @@ func toAudioCorrectionLines(segs []db.TranscriptSegment, assetOffsetMs int64) []
 }
 
 type AudioRefinementOptions struct {
-	DualTrack      bool
-	KnownSpeakers  []string
-	ChunkIndex     int
-	NextSpeakerNum int
+	DualTrack     bool
+	KnownSpeakers []string
+	// ReservedSpeakers lists labels (such as human-confirmed session_speakers from
+	// prior refinements) that must never be allocated to newly minted spk_new_*
+	// speakers, while not being added to AllowedCanonical unless also in KnownSpeakers.
+	ReservedSpeakers []string
+	ChunkIndex       int
+	NextSpeakerNum   int
 	// AllowDropAll permits dropping every segment in this window when sibling
 	// windows of the same asset still hold surviving segments. The caller MUST
 	// still enforce that an asset never drops to zero total segments.
@@ -1184,21 +1187,25 @@ func hasRepetitionLoop(s string) bool {
 		}
 	}
 
-	// Phrase (len >= 4) consecutive repetition >= 4.
-	if n < repetitionMinPhraseRunes*repetitionMinPhraseRepeats {
+	// Phrase (len >= 4, up to full n/4) consecutive repetition >= 4.
+	// Using a per-period equality run scan keeps worst-case runtime O(N^2) with
+	// zero allocations while catching arbitrarily long repeated sentences.
+	maxL := n / repetitionMinPhraseRepeats
+	if maxL < repetitionMinPhraseRunes {
 		return false
 	}
-	for i := 0; i <= n-repetitionMinPhraseRunes*repetitionMinPhraseRepeats; i++ {
-		maxL := min(repetitionMaxPhraseRunes, (n-i)/repetitionMinPhraseRepeats)
-		for l := repetitionMinPhraseRunes; l <= maxL; l++ {
-			if compact[i] != compact[i+l] || compact[i] != compact[i+2*l] || compact[i] != compact[i+3*l] {
-				continue
-			}
-			phrase := compact[i : i+l]
-			if runesEqual(phrase, compact[i+l:i+2*l]) &&
-				runesEqual(phrase, compact[i+2*l:i+3*l]) &&
-				runesEqual(phrase, compact[i+3*l:i+4*l]) {
-				return true
+	for l := repetitionMinPhraseRunes; l <= maxL; l++ {
+		need := (repetitionMinPhraseRepeats - 1) * l
+		matchRun := 0
+		limit := n - l
+		for i := 0; i < limit; i++ {
+			if compact[i] == compact[i+l] {
+				matchRun++
+				if matchRun >= need {
+					return true
+				}
+			} else {
+				matchRun = 0
 			}
 		}
 	}
@@ -1249,9 +1256,14 @@ func ApplyAudioRefinementOps(
 		addKnown(seg.SpeakerLabel)
 	}
 
-	nextSpeakerNum := max(opts.NextSpeakerNum, ComputeNextSpeakerNumber(allLabels))
-	usedLabels := make(map[string]struct{}, len(allowedCanonical)+4)
+	nextSpeakerNum := max(opts.NextSpeakerNum, ComputeNextSpeakerNumber(allLabels), ComputeNextSpeakerNumber(opts.ReservedSpeakers))
+	usedLabels := make(map[string]struct{}, len(allowedCanonical)+len(opts.ReservedSpeakers)+4)
 	maps.Copy(usedLabels, allowedCanonical)
+	for _, lbl := range opts.ReservedSpeakers {
+		if trimmed := strings.TrimSpace(lbl); trimmed != "" {
+			usedLabels[trimmed] = struct{}{}
+		}
+	}
 
 	if len(window) == 0 {
 		return AudioRefinementResult{

@@ -1364,6 +1364,22 @@ func (w *Worker) persistCorrectionGlossaryHits(ctx context.Context, sessionID st
 	}
 }
 
+func (w *Worker) loadConfirmedSpeakerLabels(ctx context.Context, sessionID string) []string {
+	speakers, err := w.store.ListSessionSpeakers(ctx, sessionID)
+	if err != nil || len(speakers) == 0 {
+		return nil
+	}
+	var out []string
+	for _, sp := range speakers {
+		if strings.TrimSpace(sp.ConfirmedAt) != "" {
+			if lbl := strings.TrimSpace(sp.SpeakerLabel); lbl != "" {
+				out = append(out, lbl)
+			}
+		}
+	}
+	return out
+}
+
 func (w *Worker) refineAssetAudioInMemory(
 	ctx context.Context,
 	rt *workerRuntime,
@@ -1373,6 +1389,7 @@ func (w *Worker) refineAssetAudioInMemory(
 	audioPath string,
 	rawSegments []db.TranscriptSegment,
 	knownSpeakers []string,
+	reservedSpeakers []string,
 	hotwords []string,
 	tags []string,
 	glossary *[]provider.GlossaryEntry,
@@ -1550,11 +1567,12 @@ func (w *Worker) refineAssetAudioInMemory(
 			remainingAfterWindow := len(rawSegments) - nextStart
 			allowDropAll := len(out.refinedSegments) > 0 || remainingAfterWindow > 0
 			opRes := ApplyAudioRefinementOps(win.Segments, res.Ops, AudioRefinementOptions{
-				DualTrack:      dualTrack,
-				KnownSpeakers:  knownSpeakers,
-				ChunkIndex:     asset.ChunkIndex,
-				NextSpeakerNum: *nextSpeakerNum,
-				AllowDropAll:   allowDropAll,
+				DualTrack:        dualTrack,
+				KnownSpeakers:    knownSpeakers,
+				ReservedSpeakers: reservedSpeakers,
+				ChunkIndex:       asset.ChunkIndex,
+				NextSpeakerNum:   *nextSpeakerNum,
+				AllowDropAll:     allowDropAll,
 			})
 			*nextSpeakerNum = opRes.NextSpeakerNum
 			if opRes.Rejected > 0 {
@@ -1690,7 +1708,8 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 		if len(knownSpeakers) == 0 {
 			knownSpeakers = collectDistinctSpeakers(snap.Segments)
 		}
-		nextSpeakerNum := ComputeNextSpeakerNumber(knownSpeakers)
+		reservedSpeakers := w.loadConfirmedSpeakerLabels(ctx, job.SessionID)
+		nextSpeakerNum := max(ComputeNextSpeakerNumber(knownSpeakers), ComputeNextSpeakerNumber(reservedSpeakers))
 
 		var (
 			glossary       []provider.GlossaryEntry
@@ -1699,7 +1718,7 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 		)
 		outcome, refErr := w.refineAssetAudioInMemory(
 			ctx, rt, job, snap.Session, asset, audioPath, rawAssetSegs,
-			knownSpeakers, hotwords, tags, &glossary, glossarySeen, glossaryCounts, &nextSpeakerNum, rerunMode,
+			knownSpeakers, reservedSpeakers, hotwords, tags, &glossary, glossarySeen, glossaryCounts, &nextSpeakerNum, rerunMode,
 		)
 		if refErr != nil {
 			return db.SessionTranscriptSnapshot{}, false, refErr
@@ -2126,7 +2145,8 @@ func (w *Worker) runStageRerunCorrect(ctx context.Context, rt *workerRuntime, jo
 		if len(knownSpeakers) == 0 {
 			knownSpeakers = collectDistinctSpeakers(beforeSegs)
 		}
-		nextSpeakerNum := ComputeNextSpeakerNumber(knownSpeakers)
+		reservedSpeakers := w.loadConfirmedSpeakerLabels(ctx, sess.ID)
+		nextSpeakerNum := max(ComputeNextSpeakerNumber(knownSpeakers), ComputeNextSpeakerNumber(reservedSpeakers))
 
 		hotwords, hwErr := w.loadHotwordTerms(ctx)
 		if hwErr != nil {
@@ -2166,7 +2186,7 @@ func (w *Worker) runStageRerunCorrect(ctx context.Context, rt *workerRuntime, jo
 
 			outcome, refErr := w.refineAssetAudioInMemory(
 				ctx, rt, job, sess, a, audioPaths[a.ID], rawAssetSegs,
-				knownSpeakers, hotwords, tags, &glossary, glossarySeen, glossaryCounts, &nextSpeakerNum, true,
+				knownSpeakers, reservedSpeakers, hotwords, tags, &glossary, glossarySeen, glossaryCounts, &nextSpeakerNum, true,
 			)
 			if refErr != nil {
 				// Fail the entire rerun without writing any asset so prior transcript remains intact.

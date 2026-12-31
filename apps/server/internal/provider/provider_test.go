@@ -2085,21 +2085,22 @@ func TestParseAudioRefinementOpsJSONAndPromptAnchors(t *testing.T) {
 		}
 	}
 
-	// Polymorphic ops + skipping unknown action / negative seq + preserving raw newline for applier guardrail.
+	// Polymorphic ops + isolating unknown action / malformed field / negative seq without failing sibling valid ops.
 	ops, err = ParseAudioRefinementOpsJSON(`{
 		"ops": [
 			{"seq": 10, "action": "REWRITE", "text": "整句重写\n带换行", "speaker": " spk_1 "},
 			{"seq": 11, "action": "split", "segments": [{"speaker": "spk_0", "text": "前半", "split_anchor": " 前半 "}, {"speaker": "spk_new_1", "text": "后半"}]},
 			{"seq": 12, "action": "drop", "reason": " hallucination "},
 			{"seq": 13, "action": "merge"},
+			{"seq": 14, "action": "rewrite", "text": 123},
 			{"seq": -1, "action": "drop"}
 		]
 	}`)
 	if err != nil {
 		t.Fatalf("ParseAudioRefinementOpsJSON: %v", err)
 	}
-	if len(ops) != 3 {
-		t.Fatalf("len(ops) = %d, want 3: %+v", len(ops), ops)
+	if len(ops) != 6 {
+		t.Fatalf("len(ops) = %d, want 6: %+v", len(ops), ops)
 	}
 	if ops[0].Action != AudioRefinementActionRewrite || ops[0].Text != "整句重写\n带换行" || ops[0].Speaker != "spk_1" {
 		t.Fatalf("unexpected op[0]: %+v", ops[0])
@@ -2109,6 +2110,15 @@ func TestParseAudioRefinementOpsJSONAndPromptAnchors(t *testing.T) {
 	}
 	if ops[2].Action != AudioRefinementActionDrop || ops[2].Reason != "hallucination" {
 		t.Fatalf("unexpected op[2]: %+v", ops[2])
+	}
+	if ops[3].Seq != 13 || ops[3].Action != "merge" {
+		t.Fatalf("unknown action must be preserved with seq for downstream conflict detection, got %+v", ops[3])
+	}
+	if ops[4].Seq != 14 || ops[4].Action != "invalid" {
+		t.Fatalf("malformed op item must be isolated with seq and invalid action, got %+v", ops[4])
+	}
+	if ops[5].Seq != -1 || ops[5].Action != "invalid" {
+		t.Fatalf("negative seq must be isolated as invalid out-of-window op, got %+v", ops[5])
 	}
 
 	// Relative time anchor clamping (>= 0) + dual-track vs single-track prompt formatting.
