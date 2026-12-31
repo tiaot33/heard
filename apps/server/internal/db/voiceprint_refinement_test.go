@@ -328,3 +328,83 @@ func TestResetSessionVoiceprintAfterStructuralChangeAndCompletePipelineJobPreser
 		t.Fatalf("media_or_noise session should supersede old job and skip re-enqueue: %+v", noiseRes)
 	}
 }
+
+func TestReplaceSessionAssetsRefinedSegmentsRemapsConcurrentConfirmedChunkLabel(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "heard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	nowStr := FormatTimestamp(now)
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+			VALUES ('s-chunk-remap', 'Chunk Remap', 'meeting', 'desktop_macos', ?, ?, 10000, 'a-c1', 'done', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, chunk_index, role, source_type, channel_layout, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, asr_done, correction_done, created_at)
+			VALUES ('a-c1', 's-chunk-remap', 1, 'primary', 'desktop_macos', 'mono_mixed', 'sha-c1', 100, 'archive/c1.ogg', '{}', ?, ?, 10000, 1, 1, ?)
+		`, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, created_at)
+			VALUES ('s-chunk-remap', 'a-c1', 0, 'c1_spk_0', 'mixed', 0, 6000, '原始一句', ?)
+		`, nowStr); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO session_speakers (session_id, speaker_label, display_name, talk_duration_ms, turn_count, talk_ratio, resolution_source, confidence, confirmed_at, updated_at)
+			VALUES ('s-chunk-remap', 'c1_spk_1', '并发确认嘉宾', 0, 0, 0, 'manual', 1.0, ?, ?)
+		`, nowStr, nowStr)
+		return err
+	}); err != nil {
+		t.Fatalf("seed chunk remap: %v", err)
+	}
+
+	if err := store.EnsureAssetRawSnapshot(ctx, "s-chunk-remap", "a-c1"); err != nil {
+		t.Fatalf("EnsureAssetRawSnapshot: %v", err)
+	}
+	raws, err := store.ListRawAssetTranscriptSegments(ctx, "s-chunk-remap", "a-c1")
+	if err != nil || len(raws) != 1 {
+		t.Fatalf("ListRawAssetTranscriptSegments = (%+v, %v)", raws, err)
+	}
+
+	job, err := store.EnqueueSessionStageRerun(ctx, "s-chunk-remap", "correct", now)
+	if err != nil {
+		t.Fatalf("EnqueueSessionStageRerun: %v", err)
+	}
+	claimed, ok, err := store.ClaimNextJobOfTypes(ctx, now, 5*time.Minute, []string{"rerun_correct"})
+	if err != nil || !ok || claimed.ID != job.ID {
+		t.Fatalf("claim rerun_correct = (%+v, %v, %v)", claimed, ok, err)
+	}
+
+	callerSegs := []TranscriptSegment{
+		{SessionID: "s-chunk-remap", AssetID: "a-c1", Seq: 0, SpeakerLabel: "c1_spk_0", Channel: "mixed", StartMs: 0, EndMs: 2000, Text: "第一句", SourceRawID: raws[0].ID, RefinementKind: RefinementKindSplit},
+		{SessionID: "s-chunk-remap", AssetID: "a-c1", Seq: 1, SpeakerLabel: "c1_spk_1", Channel: "mixed", StartMs: 2000, EndMs: 4000, Text: "新嘉宾乙", SourceRawID: raws[0].ID, RefinementKind: RefinementKindSplit},
+		{SessionID: "s-chunk-remap", AssetID: "a-c1", Seq: 2, SpeakerLabel: "c1_spk_2", Channel: "mixed", StartMs: 4000, EndMs: 6000, Text: "嘉宾甲", SourceRawID: raws[0].ID, RefinementKind: RefinementKindSplit},
+	}
+	snap, err := store.ReplaceSessionAssetsRefinedSegments(ctx, claimed.ID, claimed.LeaseToken, "s-chunk-remap", []AssetRefinedSegments{
+		{
+			AssetID:            "a-c1",
+			Segments:           callerSegs,
+			MarkDone:           true,
+			AllocatedNewLabels: []string{"c1_spk_1", "c1_spk_2"},
+		},
+	}, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("ReplaceSessionAssetsRefinedSegments: %v", err)
+	}
+	if callerSegs[1].SpeakerLabel != "c1_spk_1" {
+		t.Fatalf("ReplaceSessionAssetsRefinedSegments mutated caller's slice: %+v", callerSegs)
+	}
+	if len(snap.Segments) != 3 || snap.Segments[0].SpeakerLabel != "c1_spk_0" || snap.Segments[1].SpeakerLabel != "c1_spk_3" || snap.Segments[2].SpeakerLabel != "c1_spk_2" {
+		t.Fatalf("expected c1_spk_1 atomically remapped to c1_spk_3 while preserving chunk prefix, got %+v", snap.Segments)
+	}
+}

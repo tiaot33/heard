@@ -1322,18 +1322,19 @@ type correctionGlossaryPair struct {
 }
 
 type assetAudioRefinementOutcome struct {
-	assetID           string
-	refinedSegments   []db.TranscriptSegment
-	markDone          bool
-	failedWindows     int
-	totalWindows      int
-	structuralChanged bool
-	rewritten         int
-	splitSources      int
-	splitSegments     int
-	speakerFixed      int
-	dropped           int
-	rejected          int
+	assetID            string
+	refinedSegments    []db.TranscriptSegment
+	allocatedNewLabels []string
+	markDone           bool
+	failedWindows      int
+	totalWindows       int
+	structuralChanged  bool
+	rewritten          int
+	splitSources       int
+	splitSegments      int
+	speakerFixed       int
+	dropped            int
+	rejected           int
 }
 
 func computeTranscriptStructuralSignature(segments []db.TranscriptSegment) string {
@@ -1423,6 +1424,7 @@ func (w *Worker) refineAssetAudioInMemory(
 	baseFileOffsetMs := max(int64(0), asset.SourceOffsetMs)
 
 	out.refinedSegments = make([]db.TranscriptSegment, 0, len(rawSegments))
+	allocatedSeen := make(map[string]struct{})
 
 	appendUntouchedWindow := func(segs []db.TranscriptSegment) {
 		for _, seg := range segs {
@@ -1590,6 +1592,12 @@ func (w *Worker) refineAssetAudioInMemory(
 			}
 
 			out.refinedSegments = append(out.refinedSegments, opRes.Segments...)
+			for _, allocated := range opRes.AllocatedNewLabels {
+				if _, seen := allocatedSeen[allocated]; !seen && allocated != "" {
+					allocatedSeen[allocated] = struct{}{}
+					out.allocatedNewLabels = append(out.allocatedNewLabels, allocated)
+				}
+			}
 			out.rewritten += opRes.Rewritten
 			out.splitSources += opRes.SplitSources
 			out.splitSegments += opRes.SplitSegments
@@ -1737,7 +1745,14 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 				"total_windows", outcome.totalWindows,
 			)
 		}
-		saved, err := w.store.ReplaceAssetRefinedSegments(ctx, job.ID, job.LeaseToken, job.SessionID, assetID, outcome.refinedSegments, outcome.markDone, w.now())
+		saved, err := w.store.ReplaceSessionAssetsRefinedSegments(ctx, job.ID, job.LeaseToken, job.SessionID, []db.AssetRefinedSegments{
+			{
+				AssetID:            assetID,
+				Segments:           outcome.refinedSegments,
+				MarkDone:           outcome.markDone,
+				AllocatedNewLabels: outcome.allocatedNewLabels,
+			},
+		}, w.now())
 		if err == nil && outcome.markDone {
 			_ = w.store.UpdateSessionProcessingMetadata(ctx, job.SessionID, "", "audio_grounded", w.now())
 		}
@@ -2193,9 +2208,10 @@ func (w *Worker) runStageRerunCorrect(ctx context.Context, rt *workerRuntime, jo
 				return refErr
 			}
 			batch = append(batch, db.AssetRefinedSegments{
-				AssetID:  a.ID,
-				Segments: outcome.refinedSegments,
-				MarkDone: true,
+				AssetID:            a.ID,
+				Segments:           outcome.refinedSegments,
+				MarkDone:           true,
+				AllocatedNewLabels: outcome.allocatedNewLabels,
 			})
 		}
 
