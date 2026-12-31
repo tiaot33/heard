@@ -1031,3 +1031,79 @@ func TestReplaceAssetRefinedSegmentsRefreshesSelfParticipatedOnLeftDrop(t *testi
 		t.Fatal("expected self_participated=false after rerun_correct drops sole [我] even when stale session_speakers existed")
 	}
 }
+
+func TestReplaceAssetRefinedSegmentsRemoteRelabelPreservesNonParticipation(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "remote-relabel-self-part.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	nowStr := FormatTimestamp(now)
+	sessID, assetID, jobID := seedTestJob(t, store, 3)
+
+	job, ok, err := store.ClaimNextJob(ctx, now, time.Minute)
+	if err != nil || !ok || job.ID != jobID {
+		t.Fatalf("ClaimNextJob = (%+v, %v, %v)", job, ok, err)
+	}
+	// Dual-track session with ONLY right-track remote speech (no [我] left-track segment).
+	snap0, err := store.SaveAssetTranscript(ctx, job.ID, job.LeaseToken, sessID, assetID, []TranscriptSegment{
+		{Seq: 0, SpeakerLabel: "spk_0", Channel: "right", StartMs: 1000, EndMs: 4000, Text: "纯远端发言", CreatedAt: nowStr},
+	}, now)
+	if err != nil {
+		t.Fatalf("SaveAssetTranscript: %v", err)
+	}
+	if err := store.CompletePipelineJob(ctx, PipelineCompletion{
+		JobID:      job.ID,
+		LeaseToken: job.LeaseToken,
+		SessionID:  sessID,
+		StatsJSON:  "{}",
+		Speakers: []SessionSpeaker{
+			{SessionID: sessID, SpeakerLabel: "spk_0", TalkDurationMs: 3000, TurnCount: 1, TalkRatio: 1.0},
+		},
+		Now: now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("CompletePipelineJob: %v", err)
+	}
+
+	sessBefore, err := store.GetSession(ctx, sessID)
+	if err != nil || sessBefore.SelfParticipated {
+		t.Fatalf("expected remote-only dual-track session self_participated=false before relabel, got %v err=%v", sessBefore.SelfParticipated, err)
+	}
+
+	// Enqueue rerun_correct and relabel spk_0 -> spk_1 (still pure remote speech, zero [我]).
+	rerunJob, err := store.EnqueueSessionStageRerun(ctx, sessID, "correct", now.Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("EnqueueSessionStageRerun: %v", err)
+	}
+	rc, ok, err := store.ClaimNextJob(ctx, now.Add(2*time.Second), time.Minute)
+	if err != nil || !ok || rc.ID != rerunJob.ID {
+		t.Fatalf("ClaimNextJob rerun = (%+v, %v, %v)", rc, ok, err)
+	}
+
+	snap1, err := store.ReplaceAssetRefinedSegments(ctx, rc.ID, rc.LeaseToken, sessID, assetID, []TranscriptSegment{
+		{
+			Seq:            0,
+			SpeakerLabel:   "spk_1",
+			Channel:        "right",
+			StartMs:        1000,
+			EndMs:          4000,
+			Text:           "纯远端发言",
+			SourceRawID:    snap0.Segments[0].SourceRawID,
+			RefinementKind: RefinementKindSpeakerFixed,
+			CreatedAt:      nowStr,
+		},
+	}, true, now.Add(3*time.Second))
+	if err != nil {
+		t.Fatalf("ReplaceAssetRefinedSegments remote relabel: %v", err)
+	}
+	if snap1.Session.SelfParticipated {
+		t.Fatal("relabeling spk_0 -> spk_1 in a remote-only dual-track session must preserve self_participated=false")
+	}
+	sessAfter, err := store.GetSession(ctx, sessID)
+	if err != nil || sessAfter.SelfParticipated {
+		t.Fatalf("persisted self_participated after remote relabel = %v (err=%v), want false", sessAfter.SelfParticipated, err)
+	}
+}

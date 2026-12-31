@@ -84,7 +84,6 @@ func computeSessionSelfParticipatedTx(ctx context.Context, tx *sql.Tx, sessionID
 		hasBoundSelf          bool
 		remoteTalkMs          int64
 		remoteTurns           int
-		hasSpeakerRows        bool
 		resolvedNonSelfLabels map[string]bool
 	)
 	for rows.Next() {
@@ -100,7 +99,6 @@ func computeSessionSelfParticipatedTx(ctx context.Context, tx *sql.Tx, sessionID
 			_ = rows.Close()
 			return true, fmt.Errorf("scan session_speaker for self_participated %s: %w", sessionID, err)
 		}
-		hasSpeakerRows = true
 		label = strings.TrimSpace(label)
 		if label == SelfSpeakerLabel || isSelfInt != 0 {
 			selfTalkMs += max(int64(0), talkMs)
@@ -159,7 +157,9 @@ func computeSessionSelfParticipatedTx(ctx context.Context, tx *sql.Tx, sessionID
 		return true, nil
 	}
 
-	hasRemoteSpeech := remoteTalkMs > 0 || remoteTurns > 0 || (!hasSpeakerRows && hasRemoteSeg)
+	// Count active remote transcript segments even when session_speakers only holds
+	// zeroed/confirmed legacy rows (e.g. after relabeling spk_0 -> spk_1 during refinement).
+	hasRemoteSpeech := remoteTalkMs > 0 || remoteTurns > 0 || hasRemoteSeg
 	if !hasRemoteSpeech {
 		// Never fold sessions that have no effective remote speech yet.
 		return true, nil
