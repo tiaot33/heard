@@ -164,12 +164,14 @@ type asrFileConfig struct {
 }
 
 type embeddingFileConfig struct {
-	BaseURL *string `yaml:"base_url"`
-	APIKey  *string `yaml:"api_key"`
-	Model   *string `yaml:"model"`
+	Provider *string `yaml:"provider"`
+	BaseURL  *string `yaml:"base_url"`
+	APIKey   *string `yaml:"api_key"`
+	Model    *string `yaml:"model"`
 }
 
 type llmFileConfig struct {
+	Provider            *string            `yaml:"provider"`
 	BaseURL             *string            `yaml:"base_url"`
 	APIKey              *string            `yaml:"api_key"`
 	Model               *string            `yaml:"model"`
@@ -184,6 +186,7 @@ type llmFileConfig struct {
 
 type correctionFileConfig struct {
 	Enabled             *bool              `yaml:"enabled"`
+	Provider            *string            `yaml:"provider"`
 	BaseURL             *string            `yaml:"base_url"`
 	APIKey              *string            `yaml:"api_key"`
 	Model               *string            `yaml:"model"`
@@ -379,11 +382,18 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyDuration(&cfg.ASRSeedTimeout, a.SeedTimeout)
 	}
 	if e := f.Embedding; e != nil {
+		applyString(&cfg.EmbeddingProvider, e.Provider)
 		applyString(&cfg.EmbeddingBaseURL, e.BaseURL)
 		applyString(&cfg.EmbeddingAPIKey, e.APIKey)
 		applyString(&cfg.EmbeddingModel, e.Model)
 	}
 	if l := f.LLM; l != nil {
+		if l.Provider != nil {
+			cfg.LLMProvider = strings.TrimSpace(*l.Provider)
+			if cfg.LLMProvider != "" {
+				cfg.setFieldSource("llm.provider", "yaml")
+			}
+		}
 		if l.BaseURL != nil {
 			cfg.LLMBaseURL = strings.TrimSpace(*l.BaseURL)
 			if cfg.LLMBaseURL != "" {
@@ -419,6 +429,12 @@ func (f *fileConfig) apply(cfg *Config) {
 		if c.Enabled != nil {
 			cfg.CorrectionEnabled = new(*c.Enabled)
 			cfg.setFieldSource("correction.enabled", "yaml")
+		}
+		if c.Provider != nil {
+			cfg.CorrectionProvider = strings.TrimSpace(*c.Provider)
+			if cfg.CorrectionProvider != "" {
+				cfg.setFieldSource("correction.provider", "yaml")
+			}
 		}
 		if c.BaseURL != nil {
 			cfg.CorrectionBaseURL = strings.TrimSpace(*c.BaseURL)

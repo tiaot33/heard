@@ -4748,14 +4748,66 @@
       }
     }
 
+    const llmProvider = ($("cfg-llm-provider") && $("cfg-llm-provider").value.trim()) || "openai_compat";
+    const corrProviderRaw = ($("cfg-corr-provider") && $("cfg-corr-provider").value.trim()) || "";
+    const corrProviderEff = corrProviderRaw || llmProvider;
+    const isLLMGemini = llmProvider === "gemini";
+    const isCorrGemini = corrProviderEff === "gemini";
+    const isCrossProvider = Boolean(corrProviderRaw) && corrProviderRaw !== llmProvider;
+
+    const llmBaseLabel = $("llm-base-url-label");
+    if (llmBaseLabel) {
+      llmBaseLabel.textContent = isLLMGemini ? "Base URL（可选，留空直连 AI Studio）" : "Base URL";
+    }
+    const llmBaseInput = $("cfg-llm-base-url");
+    if (llmBaseInput) {
+      llmBaseInput.placeholder = isLLMGemini
+        ? "留空直连 AI Studio（generativelanguage.googleapis.com），也可填反代地址"
+        : "例如 api.openai.com/v1 或兼容 OpenAI 网关";
+    }
+    const llmKeyInput = $("cfg-llm-api-key");
+    if (llmKeyInput && !(ps && ps.llm && ps.llm.api_key_configured)) {
+      llmKeyInput.placeholder = isLLMGemini ? "填写 Gemini AI Studio API Key" : "填写 OpenAI 兼容 API Key";
+    }
+
+    const corrBaseLabel = $("corr-base-url-label");
+    if (corrBaseLabel) {
+      corrBaseLabel.textContent = isCorrGemini ? "精校 Base URL（可选，留空直连 AI Studio）" : "精校 Base URL";
+    }
+    const corrBaseInput = $("cfg-corr-base-url");
+    if (corrBaseInput) {
+      if (isCorrGemini) {
+        corrBaseInput.placeholder = isCrossProvider
+          ? "留空直连 AI Studio（generativelanguage.googleapis.com），也可填反代地址"
+          : "留空自动继承基础 LLM（或直连 AI Studio）";
+      } else {
+        corrBaseInput.placeholder = isCrossProvider
+          ? "跨提供商覆盖必填，例如 api.openai.com/v1"
+          : "留空自动继承基础 LLM Base URL";
+      }
+    }
+    const corrKeyInput = $("cfg-corr-api-key");
+    if (corrKeyInput && !(ps && ps.correction && ps.correction.api_key_configured)) {
+      corrKeyInput.placeholder = isCrossProvider
+        ? "跨提供商覆盖必须单独填写 API Key"
+        : "同源留空自动继承，跨源需单独填写";
+    }
+
     const inheritNote = $("cfg-corr-inherit-note");
     if (inheritNote) {
       const llmModel = ($("cfg-llm-model") && $("cfg-llm-model").value.trim()) || "";
       const corrModel = ($("cfg-corr-model") && $("cfg-corr-model").value.trim()) || "";
-      const effModel = corrModel || llmModel;
-      inheritNote.textContent = corrModel
-        ? `当前使用单独覆盖模型：${corrModel}`
-        : (effModel ? `默认继承下方基础 LLM 配置（当前生效模型：${effModel}）` : "默认继承下方基础 LLM 配置（请先填写基础 LLM 或展开下方覆盖项）");
+      const effModel = isCrossProvider ? corrModel : (corrModel || llmModel);
+      const provLabel = corrProviderEff === "gemini" ? "Gemini 原生" : "OpenAI 兼容";
+      if (isCrossProvider) {
+        inheritNote.textContent = effModel
+          ? `当前跨提供商独立覆盖（${provLabel} · 模型：${effModel}，不继承基础 LLM 的地址、密钥与模型）`
+          : `当前跨提供商独立覆盖（${provLabel}，不继承基础 LLM 的地址、密钥与模型，请填写精校 API Key 与 Model）`;
+      } else {
+        inheritNote.textContent = corrModel
+          ? `当前使用单独覆盖模型：${corrModel}（${provLabel}）`
+          : (effModel ? `默认继承下方基础 LLM 配置（${provLabel} · 当前生效模型：${effModel}）` : "默认继承下方基础 LLM 配置（请先填写基础 LLM 或展开下方覆盖项）");
+      }
     }
   }
 
@@ -4894,9 +4946,17 @@
     const llmBadge = $("tier-llm-badge");
     if (llmBadge) {
       const llmReady = Boolean(data.readiness && data.readiness.llm_ready);
-      llmBadge.textContent = llmReady ? `已就绪 · ${llm.model}` : "未配置";
+      const llmProvLabel = llm.provider === "gemini" ? "Gemini" : "OpenAI 兼容";
+      llmBadge.textContent = llmReady ? `已就绪 · ${llmProvLabel} · ${llm.model}` : "未配置";
       llmBadge.className = llmReady ? "badge badge-ok" : "badge badge-muted";
     }
+    const llmProvSelect = $("cfg-llm-provider");
+    if (llmProvSelect) {
+      llmProvSelect.value = llm.provider || "openai_compat";
+      llmProvSelect.disabled = llm.provider_source === "env_locked";
+    }
+    renderSourceBadge("src-llm-provider", llm.provider_source);
+
     const llmUrlInput = $("cfg-llm-base-url");
     if (llmUrlInput) {
       llmUrlInput.value = llm.base_url || "";
@@ -4947,6 +5007,13 @@
 
     state.settingsAudioMode = corr.audio_mode === "manual" ? "manual" : "auto";
     renderSourceBadge("src-corr-audio-mode", corr.audio_mode_source);
+
+    const corrProvSelect = $("cfg-corr-provider");
+    if (corrProvSelect) {
+      corrProvSelect.value = corr.provider || "";
+      corrProvSelect.disabled = corr.provider_source === "env_locked";
+    }
+    renderSourceBadge("src-corr-provider", corr.provider_source);
 
     const corrUrlInput = $("cfg-corr-base-url");
     if (corrUrlInput) {
@@ -5053,6 +5120,13 @@
 
     const llm = ps.llm || {};
     const llmOut = {};
+    if (!isLocked(llm.provider_source) && $("cfg-llm-provider")) {
+      const val = $("cfg-llm-provider").value.trim() || "openai_compat";
+      const initVal = (llm.provider || "openai_compat").trim();
+      if (shouldSend(llm.provider_source, val, initVal)) {
+        llmOut.provider = val;
+      }
+    }
     if (!isLocked(llm.base_url_source) && $("cfg-llm-base-url")) {
       const val = $("cfg-llm-base-url").value.trim();
       if (shouldSend(llm.base_url_source, val, (llm.base_url || "").trim())) {
@@ -5094,6 +5168,13 @@
       const initVal = corr.audio_mode === "manual" ? "manual" : "auto";
       if (shouldSend(corr.audio_mode_source, val, initVal)) {
         corrOut.audio_mode = val;
+      }
+    }
+    if (!isLocked(corr.provider_source) && $("cfg-corr-provider")) {
+      const val = $("cfg-corr-provider").value.trim();
+      const initVal = (corr.provider || "").trim();
+      if (shouldSend(corr.provider_source, val, initVal)) {
+        corrOut.provider = val;
       }
     }
     if (!isLocked(corr.base_url_source) && $("cfg-corr-base-url")) {
@@ -7368,6 +7449,10 @@
     for (const id of ["cfg-llm-model", "cfg-corr-model"]) {
       const inp = $(id);
       if (inp) inp.addEventListener("input", updateSettingsVisualState);
+    }
+    for (const id of ["cfg-llm-provider", "cfg-corr-provider"]) {
+      const sel = $(id);
+      if (sel) sel.addEventListener("change", updateSettingsVisualState);
     }
     const testSeedBtn = $("test-seed-btn");
     if (testSeedBtn) testSeedBtn.addEventListener("click", () => handleTestPipelineTarget("seed_asr", "test-seed-btn", "test-seed-result"));

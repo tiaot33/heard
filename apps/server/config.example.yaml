@@ -12,8 +12,8 @@
 #
 # 优先级（高 -> 低）：
 #   常规静态字段：CLI 参数 (--listen 等) > 环境变量 (HEARD_*) > config.yaml > 容器默认 (HEARD_DEFAULT_* / TZ) > 内置默认值
-#   Web 方案配置托管字段（asr_mode、seed_asr.*、local_infer.*、llm.{base_url,api_key,model,reasoning_effort}、
-#   correction.{enabled,audio_grounded,audio_mode,base_url,api_key,model,reasoning_effort}）：
+#   Web 方案配置托管字段（asr_mode、seed_asr.*、local_infer.*、llm.{provider,base_url,api_key,model,reasoning_effort}、
+#   correction.{enabled,audio_grounded,audio_mode,provider,base_url,api_key,model,reasoning_effort}）：
 #     env_locked (CLI / 环境变量) > db (SQLite runtime_settings / Web 方案配置) > yaml (config.yaml) > default
 #   提示：在 Web 管理台「方案配置」保存后，托管字段持久化在 SQLite runtime_settings；
 #         此后单独编辑 config.yaml 不会覆盖已保存的 db 档位，需在 Web 端修改或用环境变量锁定。
@@ -59,12 +59,14 @@ asr:
   language: "zh"
 
 # 可选：补齐即自动点亮「AI 纪要 + 关键结论 + LLM 错字校对」（错字校对随 llm 默认开启）
+# 支持 openai_compat（默认，OpenAI 官方 SDK）与 gemini（AI Studio 原生 SDK，base_url 可留空直连）
 llm:
+  # provider: "openai_compat" # openai_compat（默认）| gemini
   base_url: ""
   api_key: ""
   model: ""
 
-# 可选：语义向量检索（仅填 model 时自动复用 llm.base_url 与同源 llm.api_key）
+# 可选：语义向量检索（仅填 model 时同 provider 自动复用 llm.base_url 与同源 llm.api_key）
 embedding:
   model: ""
 
@@ -91,12 +93,17 @@ embedding:
 #   timeout: "5m"
 
 # embedding:
-#   # 仅在 Embedding 使用独立端点或独立密钥时填写（跨源 base_url 必须显式填 api_key）
+#   # 可选提供商覆盖（openai_compat | gemini；留空继承 llm.provider；跨提供商不继承 llm 的地址与密钥）
+#   provider: ""
+#   # 仅在 Embedding 使用独立端点或独立密钥时填写（gemini 可留空直连 AI Studio；跨源 base_url 必须显式填 api_key）
 #   base_url: ""
 #   api_key: ""
 
 # llm:
+#   # 提供商：openai_compat（默认，经官方 openai-go/v3 调用）| gemini（经官方 google.golang.org/genai 调用 AI Studio）
+#   provider: "openai_compat"
 #   # 可选推理强度（none | minimal | low | medium | high | xhigh | max | omit）；留空时不传
+#   # 说明：gemini 留空时不传 ThinkingConfig（兼容非思考模型）；gemini-3* 映射 ThinkingLevel，gemini-2.5* 映射 ThinkingBudget
 #   reasoning_effort: ""
 #   # 可选采样温度（0..2，或 "omit" 显式不传）；留空时对推理模型（如 gpt-6.1-terra / gpt-5.x / o1 / o3 / o4）及非 none reasoning_effort 自动省略，普通模型默认摘要 0.2 / 校对 0
 #   temperature: ""
@@ -114,7 +121,9 @@ embedding:
 # correction:
 #   # 错字校对默认随 llm 开启；设为 false 可显式关闭
 #   enabled: true
-#   # 留空自动复用 llm.*；跨源 base_url 必须显式填写 api_key
+#   # 可选提供商覆盖（openai_compat | gemini；留空继承 llm.provider；跨提供商不继承 llm 的 base_url/api_key/model）
+#   provider: ""
+#   # 留空同 provider 自动复用 llm.*；gemini 可留空直连 AI Studio；跨提供商或跨源 base_url 必须显式填写 api_key
 #   base_url: ""
 #   api_key: ""
 #   model: ""
@@ -127,7 +136,7 @@ embedding:
 #   seed: ""
 #   # timeout: "5m"
 #   max_window_tokens: 32000
-#   # 可选多模态带音频稀疏校准（需校对模型支持 OpenAI 兼容 input_audio）；默认 false 保持纯文本校对
+#   # 可选多模态带音频稀疏校准（openai_compat 走 input_audio，gemini 原生走 audio/ogg inline bytes）；默认 false 保持纯文本校对
 #   audio_grounded: false
 #   # auto（自动对所有会话生效）| manual（仅在 Web 管理台点击「重跑校对」时按需附带音频触发，自动流水线保持纯文本校对）
 #   audio_mode: "auto"

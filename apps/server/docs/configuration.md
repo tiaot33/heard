@@ -77,22 +77,24 @@
 | `asr.response_format` | `HEARD_ASR_RESPONSE_FORMAT` | `--asr-response-format` | `string` | `""`（自动选择） | 可选 `openai_compat` 覆盖：`verbose_json`、`diarized_json`、`json` |
 | `asr.timeout` | `HEARD_ASR_TIMEOUT` | `--asr-timeout` | `duration` | `"0s"`（默认 `5m`） | 须 `>= 0`；可选单次 `openai_compat` ASR 请求超时覆盖 |
 
-### 2.6 `embedding`（语义向量提供方）
+### 2.6 `embedding`（语义向量提供方，静态 YAML/Env/CLI 配置）
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
-| `embedding.base_url` | `HEARD_EMBEDDING_BASE_URL` | `--embedding-base-url` | `string` | 留空继承 `llm.base_url` | 仅填 `embedding.model` 时自动复用 `llm.base_url`（请求拼接 `/embeddings`） |
-| `embedding.api_key` | `HEARD_EMBEDDING_API_KEY` | `--embedding-api-key` | `string` | 同源时继承 `llm.api_key` | **跨源保护**：`embedding.base_url` 留空或与 `llm.base_url` 同源时自动复用 `llm.api_key`，跨源须显式填写 |
+| `embedding.provider` | `HEARD_EMBEDDING_PROVIDER` | `--embedding-provider` | `string` | 留空继承 `llm.provider` | 可选 `openai_compat` \| `gemini`；不纳入 Web「方案配置」运行时托管，跨提供商不继承 `llm.base_url` / `llm.api_key` |
+| `embedding.base_url` | `HEARD_EMBEDDING_BASE_URL` | `--embedding-base-url` | `string` | 同提供商留空继承 `llm.base_url` | `openai_compat` 须合法 `http(s)` URL（拼接 `/embeddings`）；`gemini` 可留空直连 AI Studio，或填自定义反代地址 |
+| `embedding.api_key` | `HEARD_EMBEDDING_API_KEY` | `--embedding-api-key` | `string` | 同提供商且同源时继承 `llm.api_key` | **跨提供商与跨源保护**：跨提供商或与 `llm` 规范源站不同时不会继承 `llm.api_key`，必须显式填写 |
 | `embedding.model` | `HEARD_EMBEDDING_MODEL` | `--embedding-model` | `string` | `""` | 启用语义向量检索时必填 |
 
-### 2.7 `llm`（摘要与说话人推断模型）
+### 2.7 `llm`（摘要、简报与说话人推断模型）
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
-| `llm.base_url` | `HEARD_LLM_BASE_URL` | `--llm-base-url` | `string` | `""` | 与 `api_key`/`model` 三项须**同时配置或同时留空**；配置时须为合法 `http(s)` URL（请求拼接 `/chat/completions`） |
-| `llm.api_key` | `HEARD_LLM_API_KEY` | `--llm-api-key` | `string` | `""` | 启用 LLM 时必填 |
+| `llm.provider` | `HEARD_LLM_PROVIDER` | `--llm-provider` | `string` | `"openai_compat"` | 可选 `openai_compat`（官方 `openai-go/v3`）\| `gemini`（官方 `google.golang.org/genai` AI Studio `BackendGeminiAPI`）；支持 Web「方案配置」热切换 |
+| `llm.base_url` | `HEARD_LLM_BASE_URL` | `--llm-base-url` | `string` | `""` | `openai_compat` 启用时必填合法 `http(s)` URL（支持 Query String 与内网明文 HTTP 网关）；`gemini` 可留空直连 `https://generativelanguage.googleapis.com` 或填反代地址 |
+| `llm.api_key` | `HEARD_LLM_API_KEY` | `--llm-api-key` | `string` | `""` | 启用 LLM 时必填（`gemini` 强校验非空，绝不静默读取宿主机 `GEMINI_API_KEY` / `GOOGLE_API_KEY`）；切换提供商或源站时须显式重填 |
 | `llm.model` | `HEARD_LLM_MODEL` | `--llm-model` | `string` | `""` | 启用 LLM 时必填 |
-| `llm.reasoning_effort` | `HEARD_LLM_REASONING_EFFORT` | `--llm-reasoning-effort` | `string` | `""`（不传） | 可选 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，或 `omit` / `default`（显式不传）；留空时不向请求体写入 `reasoning_effort` |
+| `llm.reasoning_effort` | `HEARD_LLM_REASONING_EFFORT` | `--llm-reasoning-effort` | `string` | `""`（不传） | 可选 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，或 `omit` / `default`（显式不传）；`openai_compat` 透传 `reasoning_effort`，`gemini` 留空时不传 `ThinkingConfig`（`gemini-3*` 映射 `ThinkingLevel`，`gemini-2.5*` 映射 `ThinkingBudget`，其中 `gemini-2.5-pro` 的 `none` 自动钳制到最小支持预算 `128`） |
 | `llm.temperature` | `HEARD_LLM_TEMPERATURE` | `--llm-temperature` | `float64 \| "omit"` | 自动策略 | 范围 `[0, 2]`，或填 `"omit"` / `"none"` / `"off"` / `"default"` 显式省略不传（环境变量/CLI 亦支持 `"auto"` 恢复自动）。留空时：对 OpenAI 推理模型（`gpt-6*` / `gpt-5*` / `o1*` / `o3*` / `o4*`，兼容 `provider/model` 前缀）或非 `none` 的 `reasoning_effort` 默认**省略不传**；其余普通模型（或 `reasoning_effort: "none"`）沿用摘要 `0.2` / 校对 `0`，若遭遇网关返回 `temperature` `unsupported_value` 400 会自动去参重试一次并记忆 |
 | `llm.top_p` | `HEARD_LLM_TOP_P` | `--llm-top-p` | `float64 \| "omit"` | 留空不传 | 范围 `[0, 1]`，或 `"omit"` 显式不传；留空时省略 |
 | `llm.max_completion_tokens` | `HEARD_LLM_MAX_COMPLETION_TOKENS` | `--llm-max-completion-tokens` | `int` | `0`（不传） | 须 `>= 0`；OpenAI 推理模型与新版接口推荐，与 `llm.max_tokens` 互斥（不可同时 `> 0`）；`0` 表示省略 |
@@ -104,10 +106,11 @@
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
-| `correction.enabled` | `HEARD_CORRECTION_ENABLED` | `--correction-enabled` | `*bool`（三态） | 随 `llm` 默认 `true` | 配置了 `llm` 时自动开启并复用 `llm.*`；仅显式设为 `false` 关闭 |
-| `correction.base_url` | `HEARD_LLM_CORRECT_BASE_URL` | `--llm-correct-base-url` | `string` | 留空复用 `llm.base_url` | 启用校对时最终有效值须为合法 `http(s)` URL |
-| `correction.api_key` | `HEARD_LLM_CORRECT_API_KEY` | `--llm-correct-api-key` | `string` | 同源时复用 `llm.api_key` | **跨源保护**：若 `correction.base_url` 与 `llm.base_url` 不同源，不会自动继承 `llm.api_key`，必须显式填写 |
-| `correction.model` | `HEARD_LLM_CORRECT_MODEL` | `--llm-correct-model` | `string` | 留空复用 `llm.model` | 启用校对时最终有效值须非空 |
+| `correction.enabled` | `HEARD_CORRECTION_ENABLED` | `--correction-enabled` | `*bool`（三态） | 随 `llm` 默认 `true` | 配置了 `llm` 时自动开启并复用同提供商 `llm.*`；仅显式设为 `false` 关闭 |
+| `correction.provider` | `HEARD_CORRECTION_PROVIDER` | `--correction-provider` | `string` | 留空继承 `llm.provider` | 可选 `openai_compat` \| `gemini`；支持 Web「方案配置」热切换；**跨提供商严格隔离**，与 `llm.provider` 不同时绝不继承 `llm.base_url` / `llm.api_key` / `llm.model` |
+| `correction.base_url` | `HEARD_LLM_CORRECT_BASE_URL` | `--llm-correct-base-url` | `string` | 同提供商留空复用 `llm.base_url` | `openai_compat` 启用校对时最终有效值须为合法 `http(s)` URL；`gemini` 可留空直连 AI Studio |
+| `correction.api_key` | `HEARD_LLM_CORRECT_API_KEY` | `--llm-correct-api-key` | `string` | 同提供商且同源时复用 `llm.api_key` | **跨提供商与跨源保护**：跨提供商或与 `llm` 规范源站不同时不会继承 `llm.api_key`，必须显式填写 |
+| `correction.model` | `HEARD_LLM_CORRECT_MODEL` | `--llm-correct-model` | `string` | 同提供商留空复用 `llm.model` | 启用校对时最终有效值须非空 |
 | `correction.reasoning_effort` | `HEARD_LLM_CORRECT_REASONING_EFFORT` | `--llm-correct-reasoning-effort` | `string` | 留空继承 `llm.reasoning_effort` | 取值同 `llm.reasoning_effort`；若 `llm` 配置了推理强度但校对切换为非推理模型，可填 `"omit"` 清除继承值不发送该字段 |
 | `correction.temperature` | `HEARD_LLM_CORRECT_TEMPERATURE` | `--llm-correct-temperature` | `float64 \| "omit"` | 留空继承 `llm.temperature` | 取值与自动策略同 `llm.temperature`；显式设置数值或 `"omit"` 时覆盖继承值 |
 | `correction.top_p` | `HEARD_LLM_CORRECT_TOP_P` | `--llm-correct-top-p` | `float64 \| "omit"` | 留空继承 `llm.top_p` | 取值同 `llm.top_p`；填 `"omit"` 可清除从 `llm.top_p` 继承的值 |
@@ -116,7 +119,7 @@
 | `correction.seed` | `HEARD_LLM_CORRECT_SEED` | `--llm-correct-seed` | `int \| "omit"` | 留空继承 `llm.seed` | 取值同 `llm.seed`；填 `"omit"` 可清除继承值 |
 | `correction.timeout` | `HEARD_LLM_CORRECT_TIMEOUT` | `--llm-correct-timeout` | `duration` | 留空继承 `llm.timeout` | 须 `>= 0`；显式设为 `"0s"` 表示回退默认 `3m` |
 | `correction.max_window_tokens` | `HEARD_CORRECTION_MAX_WINDOW_TOKENS` | `--correction-max-window-tokens` | `int` | `32000` | 须 `> 0`；单次校对窗口估算 Prompt Token 上限 |
-| `correction.audio_grounded` | `HEARD_CORRECTION_AUDIO_GROUNDED` | `--correction-audio-grounded` | `bool` | `false` | 开启后按固定 4 分钟连续窗口将原声编码为 16 kHz 单声道 Ogg Opus（`libopus`，`format: "ogg"`）并通过 OpenAI 兼容 `input_audio` 块送入校对模型（模型/密钥/推理参数直接沿用 `correction.*` / `llm.*`）；锁定时间轴与说话人 ID，仅写 `corrected_text`，请求失败时无损保留上游 ASR 逐字稿 |
+| `correction.audio_grounded` | `HEARD_CORRECTION_AUDIO_GROUNDED` | `--correction-audio-grounded` | `bool` | `false` | 开启后按固定 4 分钟连续窗口将原声编码为 16 kHz 单声道 Ogg Opus（`libopus`）；`openai_compat` 走 `input_audio`（`format: "ogg"`），`gemini` 原生走 `inlineData`（`audio/ogg`），锁定时间轴与说话人 ID，仅写 `corrected_text`，请求失败时无损保留上游 ASR 逐字稿 |
 | `correction.audio_mode` | `HEARD_CORRECTION_AUDIO_MODE` | `--correction-audio-mode` | `string` | `"auto"` | 可选 `auto` \| `manual`；仅在 `correction.audio_grounded: true` 时生效：`auto` 对所有会话自动附带音频校准，`manual` 在自动流水线中保持纯文本校对，仅在 Web 管理台点击「重跑校对」时按需附带音频触发 |
 
 ### 2.9 `pipeline`（后台流水线调度）

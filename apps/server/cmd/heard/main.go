@@ -741,18 +741,20 @@ func buildEmbeddingProvider(cfg config.Config) (provider.EmbeddingProvider, erro
 	if !cfg.EmbeddingEnabled() {
 		return nil, nil
 	}
-	return provider.NewOpenAICompatEmbedding(provider.OpenAICompatEmbeddingConfig{
-		BaseURL: cfg.EffectiveEmbeddingBaseURL(),
-		APIKey:  cfg.EffectiveEmbeddingAPIKey(),
-		Model:   cfg.EmbeddingModel,
+	return provider.NewEmbeddingClient(provider.EmbeddingClientConfig{
+		Provider: cfg.EffectiveEmbeddingProvider(),
+		BaseURL:  cfg.EffectiveEmbeddingBaseURL(),
+		APIKey:   cfg.EffectiveEmbeddingAPIKey(),
+		Model:    cfg.EmbeddingModel,
 	})
 }
 
-func buildLLMProviderConfig(cfg config.Config) provider.OpenAICompatLLMConfig {
+func buildLLMProviderConfig(cfg config.Config) provider.LLMClientConfig {
 	temp := cfg.EffectiveLLMTemperature()
 	topP := cfg.EffectiveLLMTopP()
 	seed := cfg.EffectiveLLMSeed()
-	return provider.OpenAICompatLLMConfig{
+	return provider.LLMClientConfig{
+		Provider:            cfg.EffectiveLLMProvider(),
 		BaseURL:             strings.TrimSpace(cfg.LLMBaseURL),
 		APIKey:              strings.TrimSpace(cfg.LLMAPIKey),
 		Model:               strings.TrimSpace(cfg.LLMModel),
@@ -767,11 +769,12 @@ func buildLLMProviderConfig(cfg config.Config) provider.OpenAICompatLLMConfig {
 	}
 }
 
-func buildCorrectionProviderConfig(cfg config.Config) provider.OpenAICompatLLMConfig {
+func buildCorrectionProviderConfig(cfg config.Config) provider.LLMClientConfig {
 	temp := cfg.EffectiveCorrectionTemperature()
 	topP := cfg.EffectiveCorrectionTopP()
 	seed := cfg.EffectiveCorrectionSeed()
-	return provider.OpenAICompatLLMConfig{
+	return provider.LLMClientConfig{
+		Provider:            cfg.EffectiveCorrectionProvider(),
 		BaseURL:             cfg.EffectiveCorrectionBaseURL(),
 		APIKey:              cfg.EffectiveCorrectionAPIKey(),
 		Model:               cfg.EffectiveCorrectionModel(),
@@ -800,8 +803,9 @@ func equalIntPtr(a, b *int) bool {
 	return *a == *b
 }
 
-func sameLLMProviderConfig(a, b provider.OpenAICompatLLMConfig) bool {
-	return a.BaseURL == b.BaseURL &&
+func sameLLMProviderConfig(a, b provider.LLMClientConfig) bool {
+	return provider.NormalizeCloudProvider(a.Provider) == provider.NormalizeCloudProvider(b.Provider) &&
+		a.BaseURL == b.BaseURL &&
 		a.APIKey == b.APIKey &&
 		a.Model == b.Model &&
 		a.ReasoningEffort == b.ReasoningEffort &&
@@ -895,14 +899,14 @@ func buildPipelineVADConfig(cfg config.Config, resolvedONNX config.ResolvedONNX)
 
 func buildServiceLLMs(cfg config.Config) (provider.DigestProvider, provider.AudioRelistener, error) {
 	var (
-		llmClient *provider.OpenAICompatLLM
-		llmCfg    provider.OpenAICompatLLMConfig
+		llmClient provider.LLMClient
+		llmCfg    provider.LLMClientConfig
 		digestLLM provider.DigestProvider
 		err       error
 	)
 	if cfg.LLMEnabled() {
 		llmCfg = buildLLMProviderConfig(cfg)
-		llmClient, err = provider.NewOpenAICompatLLM(llmCfg)
+		llmClient, err = provider.NewLLMClient(llmCfg)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -914,7 +918,7 @@ func buildServiceLLMs(cfg config.Config) (provider.DigestProvider, provider.Audi
 		if llmClient != nil && sameLLMProviderConfig(llmCfg, corrCfg) {
 			relistenLLM = llmClient
 		} else {
-			relistenLLM, err = provider.NewOpenAICompatLLM(corrCfg)
+			relistenLLM, err = provider.NewLLMClient(corrCfg)
 			if err != nil {
 				return nil, nil, fmt.Errorf("init relisten multimodal LLM: %w", err)
 			}
@@ -969,14 +973,14 @@ func buildRuntimeProvidersWithPause(
 	vadCfg := buildPipelineVADConfig(cfg, resolvedONNX)
 
 	var (
-		llmClient *provider.OpenAICompatLLM
-		llmCfg    provider.OpenAICompatLLMConfig
+		llmClient provider.LLMClient
+		llmCfg    provider.LLMClientConfig
 		llm       provider.LLMProvider
 		err       error
 	)
 	if cfg.LLMEnabled() {
 		llmCfg = buildLLMProviderConfig(cfg)
-		llmClient, err = provider.NewOpenAICompatLLM(llmCfg)
+		llmClient, err = provider.NewLLMClient(llmCfg)
 		if err != nil {
 			return pipeline.RuntimeProviders{}, "", false, err
 		}
@@ -989,7 +993,7 @@ func buildRuntimeProvidersWithPause(
 		if llmClient != nil && sameLLMProviderConfig(llmCfg, corrCfg) {
 			corrector = llmClient
 		} else {
-			corrector, err = provider.NewOpenAICompatLLM(corrCfg)
+			corrector, err = provider.NewLLMClient(corrCfg)
 			if err != nil {
 				return pipeline.RuntimeProviders{}, "", false, fmt.Errorf("init transcript corrector: %w", err)
 			}
@@ -1196,13 +1200,13 @@ func buildPipelineWorkerWithDeps(
 	}
 
 	var (
-		llmClient *provider.OpenAICompatLLM
-		llmCfg    provider.OpenAICompatLLMConfig
+		llmClient provider.LLMClient
+		llmCfg    provider.LLMClientConfig
 		llm       provider.LLMProvider
 	)
 	if cfg.LLMEnabled() {
 		llmCfg = buildLLMProviderConfig(cfg)
-		llmClient, err = provider.NewOpenAICompatLLM(llmCfg)
+		llmClient, err = provider.NewLLMClient(llmCfg)
 		if err != nil {
 			return nil, err
 		}
@@ -1215,7 +1219,7 @@ func buildPipelineWorkerWithDeps(
 		if llmClient != nil && sameLLMProviderConfig(llmCfg, corrCfg) {
 			corrector = llmClient
 		} else {
-			corrector, err = provider.NewOpenAICompatLLM(corrCfg)
+			corrector, err = provider.NewLLMClient(corrCfg)
 			if err != nil {
 				return nil, fmt.Errorf("init transcript corrector: %w", err)
 			}

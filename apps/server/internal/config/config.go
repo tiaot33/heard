@@ -38,6 +38,10 @@ const (
 	MinPipelineLeaseTTL              = 10 * time.Millisecond
 	DefaultPipelinePollInterval      = 2 * time.Second
 	DefaultFFmpegBin                 = "ffmpeg"
+	DefaultCloudProvider             = "openai_compat"
+	CloudProviderOpenAICompat        = "openai_compat"
+	CloudProviderGemini              = "gemini"
+	DefaultGeminiBaseURL             = "https://generativelanguage.googleapis.com"
 	DefaultCorrectionMaxWindowTokens = 32000
 	DefaultCorrectionAudioMode       = "auto"
 	DefaultVADMode                         = "auto"
@@ -173,9 +177,11 @@ type Config struct {
 	ASRSeedResourceID         string
 	ASRSeedBaseURL            string
 	ASRSeedTimeout            time.Duration
+	EmbeddingProvider         string
 	EmbeddingBaseURL          string
 	EmbeddingAPIKey           string
 	EmbeddingModel            string
+	LLMProvider                   string
 	LLMBaseURL                    string
 	LLMAPIKey                     string
 	LLMModel                      string
@@ -187,6 +193,7 @@ type Config struct {
 	LLMSeed                       OptionalInt
 	LLMTimeout                    time.Duration
 	CorrectionEnabled             *bool
+	CorrectionProvider            string
 	CorrectionBaseURL             string
 	CorrectionAPIKey              string
 	CorrectionModel               string
@@ -265,12 +272,14 @@ type Config struct {
 
 	// FieldSources records the cold-start source ("yaml" or "env_locked") of runtime-configurable
 	// pipeline fields so Web/API settings can enforce env/CLI lock precedence and show field origins.
-	FieldSources         map[string]string
-	RawEmbeddingBaseURL  string
-	RawEmbeddingAPIKey   string
-	RawCorrectionBaseURL string
-	RawCorrectionAPIKey  string
-	RawCorrectionModel   string
+	FieldSources          map[string]string
+	RawEmbeddingProvider  string
+	RawEmbeddingBaseURL   string
+	RawEmbeddingAPIKey    string
+	RawCorrectionProvider string
+	RawCorrectionBaseURL  string
+	RawCorrectionAPIKey   string
+	RawCorrectionModel    string
 }
 
 func (c *Config) setFieldSource(key, source string) {
@@ -470,6 +479,46 @@ func (c Config) ShouldNearfieldFilter(sourceType string) bool {
 	return false
 }
 
+// NormalizeCloudProvider normalizes an optional cloud LLM/Embedding provider name,
+// defaulting empty strings to openai_compat for backward compatibility.
+func NormalizeCloudProvider(raw string) string {
+	p := strings.ToLower(strings.TrimSpace(raw))
+	if p == "" {
+		return DefaultCloudProvider
+	}
+	return p
+}
+
+// EffectiveProviderOriginURL resolves the canonical origin URL for a cloud provider,
+// normalizing gemini with an empty base_url to AI Studio's default endpoint.
+func EffectiveProviderOriginURL(providerName, baseURL string) string {
+	if trimmed := strings.TrimSpace(baseURL); trimmed != "" {
+		return trimmed
+	}
+	if NormalizeCloudProvider(providerName) == CloudProviderGemini {
+		return DefaultGeminiBaseURL
+	}
+	return ""
+}
+
+func (c Config) EffectiveLLMProvider() string {
+	return NormalizeCloudProvider(c.LLMProvider)
+}
+
+func (c Config) EffectiveEmbeddingProvider() string {
+	if p := strings.ToLower(strings.TrimSpace(c.EmbeddingProvider)); p != "" {
+		return p
+	}
+	return c.EffectiveLLMProvider()
+}
+
+func (c Config) EffectiveCorrectionProvider() string {
+	if p := strings.ToLower(strings.TrimSpace(c.CorrectionProvider)); p != "" {
+		return p
+	}
+	return c.EffectiveLLMProvider()
+}
+
 func (c Config) EmbeddingEnabled() bool {
 	return strings.TrimSpace(c.EmbeddingBaseURL) != "" ||
 		strings.TrimSpace(c.EmbeddingAPIKey) != "" ||
@@ -480,7 +529,13 @@ func (c Config) EffectiveEmbeddingBaseURL() string {
 	if !c.EmbeddingEnabled() {
 		return ""
 	}
-	return cmp.Or(strings.TrimSpace(c.EmbeddingBaseURL), strings.TrimSpace(c.LLMBaseURL))
+	if base := strings.TrimSpace(c.EmbeddingBaseURL); base != "" {
+		return base
+	}
+	if c.EffectiveEmbeddingProvider() == c.EffectiveLLMProvider() {
+		return strings.TrimSpace(c.LLMBaseURL)
+	}
+	return ""
 }
 
 func (c Config) EffectiveEmbeddingAPIKey() string {
@@ -490,8 +545,16 @@ func (c Config) EffectiveEmbeddingAPIKey() string {
 	if key := strings.TrimSpace(c.EmbeddingAPIKey); key != "" {
 		return key
 	}
+	embProv := c.EffectiveEmbeddingProvider()
+	llmProv := c.EffectiveLLMProvider()
+	if embProv != llmProv {
+		return ""
+	}
 	embURL := strings.TrimSpace(c.EmbeddingBaseURL)
-	if embURL == "" || sameURLOrigin(embURL, c.LLMBaseURL) {
+	if embURL == "" {
+		return strings.TrimSpace(c.LLMAPIKey)
+	}
+	if sameURLOrigin(EffectiveProviderOriginURL(embProv, embURL), EffectiveProviderOriginURL(llmProv, c.LLMBaseURL)) {
 		return strings.TrimSpace(c.LLMAPIKey)
 	}
 	return ""
@@ -517,22 +580,42 @@ func (c Config) CorrectionActive() bool {
 }
 
 func (c Config) EffectiveCorrectionBaseURL() string {
-	return cmp.Or(strings.TrimSpace(c.CorrectionBaseURL), strings.TrimSpace(c.LLMBaseURL))
+	if base := strings.TrimSpace(c.CorrectionBaseURL); base != "" {
+		return base
+	}
+	if c.EffectiveCorrectionProvider() == c.EffectiveLLMProvider() {
+		return strings.TrimSpace(c.LLMBaseURL)
+	}
+	return ""
 }
 
 func (c Config) EffectiveCorrectionAPIKey() string {
 	if key := strings.TrimSpace(c.CorrectionAPIKey); key != "" {
 		return key
 	}
+	corrProv := c.EffectiveCorrectionProvider()
+	llmProv := c.EffectiveLLMProvider()
+	if corrProv != llmProv {
+		return ""
+	}
 	corrURL := strings.TrimSpace(c.CorrectionBaseURL)
-	if corrURL == "" || sameURLOrigin(corrURL, c.LLMBaseURL) {
+	if corrURL == "" {
+		return strings.TrimSpace(c.LLMAPIKey)
+	}
+	if sameURLOrigin(EffectiveProviderOriginURL(corrProv, corrURL), EffectiveProviderOriginURL(llmProv, c.LLMBaseURL)) {
 		return strings.TrimSpace(c.LLMAPIKey)
 	}
 	return ""
 }
 
 func (c Config) EffectiveCorrectionModel() string {
-	return cmp.Or(strings.TrimSpace(c.CorrectionModel), strings.TrimSpace(c.LLMModel))
+	if model := strings.TrimSpace(c.CorrectionModel); model != "" {
+		return model
+	}
+	if c.EffectiveCorrectionProvider() == c.EffectiveLLMProvider() {
+		return strings.TrimSpace(c.LLMModel)
+	}
+	return ""
 }
 
 func normalizeReasoningEffortWire(raw string) string {
@@ -1202,9 +1285,29 @@ func (c Config) Validate() error {
 		errs = append(errs, errors.New("HEARD_ASR_SEED_TIMEOUT must be >= 0"))
 	}
 
+	if err := validateCloudProvider("HEARD_EMBEDDING_PROVIDER", c.EmbeddingProvider); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateCloudProvider("HEARD_LLM_PROVIDER", c.LLMProvider); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateCloudProvider("HEARD_CORRECTION_PROVIDER", c.CorrectionProvider); err != nil {
+		errs = append(errs, err)
+	}
+
 	if c.EmbeddingEnabled() {
-		if err := validateHTTPURL("HEARD_EMBEDDING_BASE_URL", c.EffectiveEmbeddingBaseURL()); err != nil {
-			errs = append(errs, err)
+		effEmbProv := c.EffectiveEmbeddingProvider()
+		effEmbBase := c.EffectiveEmbeddingBaseURL()
+		if effEmbProv == CloudProviderGemini {
+			if effEmbBase != "" {
+				if err := validateHTTPURL("HEARD_EMBEDDING_BASE_URL", effEmbBase); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		} else {
+			if err := validateHTTPURL("HEARD_EMBEDDING_BASE_URL", effEmbBase); err != nil {
+				errs = append(errs, err)
+			}
 		}
 		if c.EffectiveEmbeddingAPIKey() == "" {
 			errs = append(errs, errors.New("HEARD_EMBEDDING_API_KEY (or HEARD_LLM_API_KEY) is required when embedding provider is configured"))
@@ -1215,8 +1318,17 @@ func (c Config) Validate() error {
 	}
 
 	if c.LLMEnabled() {
-		if err := validateHTTPURL("HEARD_LLM_BASE_URL", c.LLMBaseURL); err != nil {
-			errs = append(errs, err)
+		effLLMProv := c.EffectiveLLMProvider()
+		if effLLMProv == CloudProviderGemini {
+			if strings.TrimSpace(c.LLMBaseURL) != "" {
+				if err := validateHTTPURL("HEARD_LLM_BASE_URL", c.LLMBaseURL); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		} else {
+			if err := validateHTTPURL("HEARD_LLM_BASE_URL", c.LLMBaseURL); err != nil {
+				errs = append(errs, err)
+			}
 		}
 		if strings.TrimSpace(c.LLMAPIKey) == "" {
 			errs = append(errs, errors.New("HEARD_LLM_API_KEY is required when LLM provider is configured"))
@@ -1248,8 +1360,18 @@ func (c Config) Validate() error {
 	}
 
 	if c.CorrectionActive() {
-		if err := validateHTTPURL("HEARD_LLM_CORRECT_BASE_URL", c.EffectiveCorrectionBaseURL()); err != nil {
-			errs = append(errs, err)
+		effCorrProv := c.EffectiveCorrectionProvider()
+		effCorrBase := c.EffectiveCorrectionBaseURL()
+		if effCorrProv == CloudProviderGemini {
+			if effCorrBase != "" {
+				if err := validateHTTPURL("HEARD_LLM_CORRECT_BASE_URL", effCorrBase); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		} else {
+			if err := validateHTTPURL("HEARD_LLM_CORRECT_BASE_URL", effCorrBase); err != nil {
+				errs = append(errs, err)
+			}
 		}
 		if c.EffectiveCorrectionAPIKey() == "" {
 			errs = append(errs, errors.New("HEARD_LLM_CORRECT_API_KEY (or HEARD_LLM_API_KEY) is required when correction is enabled"))
@@ -1472,6 +1594,15 @@ func (c Config) Validate() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+func validateCloudProvider(name, raw string) error {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", CloudProviderOpenAICompat, CloudProviderGemini:
+		return nil
+	default:
+		return fmt.Errorf("unsupported %s %q (expected openai_compat or gemini)", name, raw)
+	}
 }
 
 func validateReasoningEffort(name, raw string) error {
@@ -1954,9 +2085,11 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	if err := applyEnvDuration("HEARD_ASR_SEED_TIMEOUT", &cfg.ASRSeedTimeout); err != nil {
 		return err
 	}
+	applyEnvString("HEARD_EMBEDDING_PROVIDER", &cfg.EmbeddingProvider)
 	applyEnvString("HEARD_EMBEDDING_BASE_URL", &cfg.EmbeddingBaseURL)
 	applyEnvString("HEARD_EMBEDDING_API_KEY", &cfg.EmbeddingAPIKey)
 	applyEnvString("HEARD_EMBEDDING_MODEL", &cfg.EmbeddingModel)
+	applyEnvStringLocked("HEARD_LLM_PROVIDER", "llm.provider", &cfg.LLMProvider)
 	applyEnvStringLocked("HEARD_LLM_BASE_URL", "llm.base_url", &cfg.LLMBaseURL)
 	applyEnvStringLocked("HEARD_LLM_API_KEY", "llm.api_key", &cfg.LLMAPIKey)
 	applyEnvStringLocked("HEARD_LLM_MODEL", "llm.model", &cfg.LLMModel)
@@ -1987,6 +2120,7 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 		cfg.CorrectionEnabled = new(b)
 		cfg.setFieldSource("correction.enabled", "env_locked")
 	}
+	applyEnvStringLocked("HEARD_CORRECTION_PROVIDER", "correction.provider", &cfg.CorrectionProvider)
 	applyEnvStringLocked("HEARD_LLM_CORRECT_BASE_URL", "correction.base_url", &cfg.CorrectionBaseURL)
 	applyEnvStringLocked("HEARD_LLM_CORRECT_API_KEY", "correction.api_key", &cfg.CorrectionAPIKey)
 	applyEnvStringLocked("HEARD_LLM_CORRECT_MODEL", "correction.model", &cfg.CorrectionModel)
@@ -2201,12 +2335,17 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, ov flagOverrides, visited ma
 			cfg.setFieldSource("seed_asr.base_url", "env_locked")
 		case "asr-seed-timeout":
 			cfg.ASRSeedTimeout = flagCfg.ASRSeedTimeout
+		case "embedding-provider":
+			cfg.EmbeddingProvider = flagCfg.EmbeddingProvider
 		case "embedding-base-url":
 			cfg.EmbeddingBaseURL = flagCfg.EmbeddingBaseURL
 		case "embedding-api-key":
 			cfg.EmbeddingAPIKey = flagCfg.EmbeddingAPIKey
 		case "embedding-model":
 			cfg.EmbeddingModel = flagCfg.EmbeddingModel
+		case "llm-provider":
+			cfg.LLMProvider = flagCfg.LLMProvider
+			cfg.setFieldSource("llm.provider", "env_locked")
 		case "llm-base-url":
 			cfg.LLMBaseURL = flagCfg.LLMBaseURL
 			cfg.setFieldSource("llm.base_url", "env_locked")
@@ -2246,6 +2385,9 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, ov flagOverrides, visited ma
 		case "correction-enabled":
 			cfg.CorrectionEnabled = new(ov.correctionEnabled)
 			cfg.setFieldSource("correction.enabled", "env_locked")
+		case "correction-provider":
+			cfg.CorrectionProvider = flagCfg.CorrectionProvider
+			cfg.setFieldSource("correction.provider", "env_locked")
 		case "llm-correct-base-url":
 			cfg.CorrectionBaseURL = flagCfg.CorrectionBaseURL
 			cfg.setFieldSource("correction.base_url", "env_locked")
@@ -2414,13 +2556,16 @@ func normalizeConfig(cfg *Config) {
 	cfg.ASRSeedAPIKey = strings.TrimSpace(cfg.ASRSeedAPIKey)
 	cfg.ASRSeedResourceID = strings.TrimSpace(cfg.ASRSeedResourceID)
 	cfg.ASRSeedBaseURL = strings.TrimSpace(cfg.ASRSeedBaseURL)
+	cfg.EmbeddingProvider = strings.ToLower(strings.TrimSpace(cfg.EmbeddingProvider))
 	cfg.EmbeddingBaseURL = strings.TrimSpace(cfg.EmbeddingBaseURL)
 	cfg.EmbeddingAPIKey = strings.TrimSpace(cfg.EmbeddingAPIKey)
 	cfg.EmbeddingModel = strings.TrimSpace(cfg.EmbeddingModel)
+	cfg.LLMProvider = strings.ToLower(strings.TrimSpace(cfg.LLMProvider))
 	cfg.LLMBaseURL = strings.TrimSpace(cfg.LLMBaseURL)
 	cfg.LLMAPIKey = strings.TrimSpace(cfg.LLMAPIKey)
 	cfg.LLMModel = strings.TrimSpace(cfg.LLMModel)
 	cfg.LLMReasoningEffort = strings.ToLower(strings.TrimSpace(cfg.LLMReasoningEffort))
+	cfg.CorrectionProvider = strings.ToLower(strings.TrimSpace(cfg.CorrectionProvider))
 	cfg.CorrectionBaseURL = strings.TrimSpace(cfg.CorrectionBaseURL)
 	cfg.CorrectionAPIKey = strings.TrimSpace(cfg.CorrectionAPIKey)
 	cfg.CorrectionModel = strings.TrimSpace(cfg.CorrectionModel)
@@ -2452,6 +2597,7 @@ func normalizeConfig(cfg *Config) {
 	cfg.VoiceprintModelID = strings.TrimSpace(cfg.VoiceprintModelID)
 	cfg.StorageBackupDir = strings.TrimSpace(cfg.StorageBackupDir)
 
+	cfg.RawEmbeddingProvider = cfg.EmbeddingProvider
 	cfg.RawEmbeddingBaseURL = cfg.EmbeddingBaseURL
 	cfg.RawEmbeddingAPIKey = cfg.EmbeddingAPIKey
 	if cfg.EmbeddingEnabled() {
@@ -2460,6 +2606,7 @@ func normalizeConfig(cfg *Config) {
 		cfg.EmbeddingAPIKey = effEmbAPIKey
 	}
 
+	cfg.RawCorrectionProvider = cfg.CorrectionProvider
 	cfg.RawCorrectionBaseURL = cfg.CorrectionBaseURL
 	cfg.RawCorrectionAPIKey = cfg.CorrectionAPIKey
 	cfg.RawCorrectionModel = cfg.CorrectionModel
@@ -2508,10 +2655,12 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, ov *flagOverrides) {
 	fs.StringVar(&cfg.ASRSeedResourceID, "asr-seed-resource-id", cfg.ASRSeedResourceID, "Optional Volcano Engine Seed-ASR X-Api-Resource-Id override (default volc.seedasr.auc)")
 	fs.StringVar(&cfg.ASRSeedBaseURL, "asr-seed-base-url", cfg.ASRSeedBaseURL, "Optional Volcano Engine Seed-ASR base URL override")
 	fs.DurationVar(&cfg.ASRSeedTimeout, "asr-seed-timeout", cfg.ASRSeedTimeout, "Optional Volcano Engine Seed-ASR job timeout override (e.g. 10m; 0 uses default 10m)")
-	fs.StringVar(&cfg.EmbeddingBaseURL, "embedding-base-url", cfg.EmbeddingBaseURL, "Cloud embedding base URL (inherits llm.base_url when omitted)")
-	fs.StringVar(&cfg.EmbeddingAPIKey, "embedding-api-key", cfg.EmbeddingAPIKey, "Cloud embedding API key (inherits llm.api_key when same-origin)")
+	fs.StringVar(&cfg.EmbeddingProvider, "embedding-provider", cfg.EmbeddingProvider, "Cloud embedding provider (openai_compat or gemini; inherits llm.provider when omitted)")
+	fs.StringVar(&cfg.EmbeddingBaseURL, "embedding-base-url", cfg.EmbeddingBaseURL, "Cloud embedding base URL (inherits llm.base_url when omitted and same provider)")
+	fs.StringVar(&cfg.EmbeddingAPIKey, "embedding-api-key", cfg.EmbeddingAPIKey, "Cloud embedding API key (inherits llm.api_key when same provider and same origin)")
 	fs.StringVar(&cfg.EmbeddingModel, "embedding-model", cfg.EmbeddingModel, "Cloud embedding model")
-	fs.StringVar(&cfg.LLMBaseURL, "llm-base-url", cfg.LLMBaseURL, "Cloud LLM base URL")
+	fs.StringVar(&cfg.LLMProvider, "llm-provider", cfg.LLMProvider, "Cloud LLM provider (openai_compat or gemini; default openai_compat)")
+	fs.StringVar(&cfg.LLMBaseURL, "llm-base-url", cfg.LLMBaseURL, "Cloud LLM base URL (optional for gemini; defaults to AI Studio)")
 	fs.StringVar(&cfg.LLMAPIKey, "llm-api-key", cfg.LLMAPIKey, "Cloud LLM API key")
 	fs.StringVar(&cfg.LLMModel, "llm-model", cfg.LLMModel, "Cloud LLM model")
 	fs.StringVar(&cfg.LLMReasoningEffort, "llm-reasoning-effort", cfg.LLMReasoningEffort, "Optional LLM reasoning_effort (none, minimal, low, medium, high, xhigh, max, omit)")
@@ -2522,6 +2671,7 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, ov *flagOverrides) {
 	fs.StringVar(&ov.llmSeed, "llm-seed", "", "Optional LLM integer seed (or \"omit\" to suppress)")
 	fs.DurationVar(&cfg.LLMTimeout, "llm-timeout", cfg.LLMTimeout, "Optional LLM request timeout override (e.g. 5m; 0 uses default 3m)")
 	fs.BoolVar(&ov.correctionEnabled, "correction-enabled", false, "Enable or disable LLM sparse transcript typo correction (defaults to true when llm is configured)")
+	fs.StringVar(&cfg.CorrectionProvider, "correction-provider", cfg.CorrectionProvider, "Cloud LLM provider for transcript correction (openai_compat or gemini; inherits llm.provider when omitted)")
 	fs.StringVar(&cfg.CorrectionBaseURL, "llm-correct-base-url", cfg.CorrectionBaseURL, "Cloud LLM base URL for transcript correction")
 	fs.StringVar(&cfg.CorrectionAPIKey, "llm-correct-api-key", cfg.CorrectionAPIKey, "Cloud LLM API key for transcript correction")
 	fs.StringVar(&cfg.CorrectionModel, "llm-correct-model", cfg.CorrectionModel, "Cloud LLM model for transcript correction")

@@ -566,6 +566,7 @@ vm.runInNewContext(code, sandbox);
     "src-seed-base-url",
     "src-local-url",
     "src-local-api-key",
+    "src-llm-provider",
     "src-llm-base-url",
     "src-llm-api-key",
     "src-llm-model",
@@ -573,6 +574,7 @@ vm.runInNewContext(code, sandbox);
     "src-corr-enabled",
     "src-corr-audio-grounded",
     "src-corr-audio-mode",
+    "src-corr-provider",
     "src-corr-base-url",
     "src-corr-api-key",
     "src-corr-model",
@@ -615,6 +617,19 @@ vm.runInNewContext(code, sandbox);
   assert.equal(putPayloads.length, 4);
   assert.equal(putPayloads[3].asr_mode, "local_infer");
   assert.equal(putPayloads[3].local_infer.url, "http://127.0.0.1:8090");
+
+  // Switching LLM provider to Gemini updates Base URL label to optional and sends provider="gemini".
+  getEl("cfg-llm-provider").value = "gemini";
+  getEl("cfg-llm-provider").listeners.change[0]();
+  assert.match(getEl("llm-base-url-label").textContent, /可选/);
+  getEl("cfg-llm-api-key").value = "AIza-vm-test-key";
+  getEl("cfg-llm-model").value = "gemini-2.5-flash";
+  await getEl("pipeline-settings-form").listeners.submit[0]({ preventDefault() {} });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(putPayloads.length, 5);
+  assert.equal(putPayloads[4].llm.provider, "gemini");
+  assert.equal(putPayloads[4].llm.api_key, "AIza-vm-test-key");
+  assert.equal(putPayloads[4].correction, undefined, "untouched correction must not write default provider");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
