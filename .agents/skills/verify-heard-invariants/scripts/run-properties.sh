@@ -25,6 +25,8 @@ overlay = {
     "Replace": {
         os.path.join(server_dir, "internal/voiceprint/prop83_slicer_test.go"): os.path.join(prop_dir, "prop83_slicer_test.go"),
         os.path.join(server_dir, "internal/pipeline/prop83_85_pipeline_test.go"): os.path.join(prop_dir, "prop83_85_pipeline_test.go"),
+        os.path.join(server_dir, "internal/pipeline/prop119_split_test.go"): os.path.join(prop_dir, "prop119_split_test.go"),
+        os.path.join(server_dir, "internal/db/prop119_raw_transcript_test.go"): os.path.join(prop_dir, "prop119_raw_transcript_test.go"),
         os.path.join(server_dir, "internal/httpapi/prop87_secrets_test.go"): os.path.join(prop_dir, "prop87_secrets_test.go"),
     }
 }
@@ -34,6 +36,7 @@ PY
 
 cd "$SERVER_DIR"
 go test -overlay "$OVERLAY_FILE" -v -count=1 -run '^TestProp' \
+  ./internal/db \
   ./internal/voiceprint \
   ./internal/pipeline \
   ./internal/httpapi \
