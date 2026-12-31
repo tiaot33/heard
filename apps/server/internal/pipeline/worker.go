@@ -1486,7 +1486,8 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, rt *workerR
 				return context.Cause(ctx)
 			}
 			failedWindows++
-			provName, statusCode, errCategory := classifyCorrectionWindowError(corrErr)
+			corrProv, _ := providerIdentity(rt.corrector)
+			provName, statusCode, errCategory := classifyCorrectionWindowError(corrErr, corrProv)
 			w.logger.Warn("transcript correction window failed; degrading gracefully",
 				"job_id", job.ID,
 				"session_id", job.SessionID,
@@ -1968,20 +1969,21 @@ func collectDistinctSpeakers(segments []db.TranscriptSegment) []string {
 	return speakers
 }
 
-func classifyCorrectionWindowError(err error) (string, int, string) {
+func classifyCorrectionWindowError(err error, fallbackProvider string) (string, int, string) {
+	defaultProv := cmp.Or(strings.TrimSpace(fallbackProvider), "openai_compat_llm")
 	if apiErr, ok := errors.AsType[*provider.APIError](err); ok {
-		return cmp.Or(apiErr.Provider, "openai_compat_llm"), apiErr.StatusCode, "api_error"
+		return cmp.Or(apiErr.Provider, defaultProv), apiErr.StatusCode, "api_error"
 	}
 	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		if urlErr.Timeout() {
-			return "openai_compat_llm", 0, "network_timeout"
+			return defaultProv, 0, "network_timeout"
 		}
-		return "openai_compat_llm", 0, "network_error"
+		return defaultProv, 0, "network_error"
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return "openai_compat_llm", 0, "timeout"
+		return defaultProv, 0, "timeout"
 	}
-	return "openai_compat_llm", 0, "invalid_response"
+	return defaultProv, 0, "invalid_response"
 }
 
 func computeAssetOffsetMs(sessionStartedAt, assetStartedAt string) int64 {

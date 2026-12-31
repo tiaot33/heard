@@ -262,6 +262,12 @@ asr:
 
 ### 4.3 开启语义向量、AI 摘要与稀疏错字校对
 
+云端 LLM、校对与语义向量统一基于官方 Go SDK 实现，支持两种提供商（`provider`）：
+- **`openai_compat`（默认）**：基于官方 `github.com/openai/openai-go/v3`，兼容 OpenAI、OpenRouter、LiteLLM 及内网明文 HTTP 网关。
+- **`gemini`**：基于官方 `google.golang.org/genai`（AI Studio `BackendGeminiAPI`），`base_url` 可留空直连官方端点（也可填自定义反代地址），原生支持 `audio/ogg` inline bytes、`ResponseJsonSchema` 与分模态精准计费（音频 Token / 文本 Token / 思考 Token / 缓存 Token）。
+
+**OpenAI 兼容（默认）示例**：
+
 ```yaml
 embedding:
   base_url: "https://api.openai.com/v1"
@@ -269,21 +275,41 @@ embedding:
   model: "text-embedding-3-small"
 
 llm:
+  provider: "openai_compat"
   base_url: "https://api.openai.com/v1"
   api_key: "sk-..."
   model: "gpt-4o-mini"
 
 correction:
   enabled: true
-  # 留空默认复用 llm.*；若 base_url 与 llm.base_url 不同源，必须显式填写 api_key
+  # 留空默认复用 llm.*；跨提供商或跨源 base_url 必须显式填写 api_key
   base_url: ""
   api_key: ""
   model: ""
   max_window_tokens: 32000
 ```
 
-- 配置 `llm` 后自动启用错字校对并复用 `llm` 凭据（仅显式设 `correction.enabled: false` 时关闭）；错字校对只写入 `corrected_text` 字段，**原始 `text` 永不修改**；单个窗口调用失败会降级跳过，不阻断整条会话完成。
-- 配置 `embedding.model` 且留空 `embedding.base_url`/`api_key` 时，自动继承 `llm.base_url` 与同源 `llm.api_key`。
+**Gemini（AI Studio 原生）示例**（亦可在 Web 管理台「方案配置」页直接选择 `Gemini（AI Studio 原生）` 并热切换）：
+
+```yaml
+llm:
+  provider: "gemini"
+  # base_url 留空直连 https://generativelanguage.googleapis.com；也可填自建反代地址
+  api_key: "AIza..."
+  model: "gemini-2.5-flash"
+
+# 仅填 model 时同 provider 自动继承 llm.provider 与 llm.api_key
+embedding:
+  model: "gemini-embedding-001"
+
+correction:
+  enabled: true
+  audio_grounded: true
+  audio_mode: "auto" # 或 manual（按需在详情页点击音频精校）
+```
+
+- 配置 `llm` 后自动启用错字校对并复用同提供商 `llm` 凭据（仅显式设 `correction.enabled: false` 时关闭）；**跨提供商严格隔离**：若 `llm.provider` 与 `correction.provider`（或 `embedding.provider`）不同，绝不跨厂商继承旧的 `base_url`、`api_key` 或 `model`。错字校对只写入 `corrected_text` 字段，**原始 `text` 永不修改**；单个窗口调用失败会降级跳过，不阻断整条会话完成。
+- 配置 `embedding.model` 且同 provider 留空 `embedding.base_url`/`api_key` 时，自动继承 `llm.base_url` 与同源 `llm.api_key`。
 - 不超过 `pipeline.short_episode_max_duration`（默认 `60s`）的短片段走轻量化摘要路径，不调用 LLM（设为 `"0s"` 可关闭该优化）。
 - **OpenAI 推理模型（如 `gpt-6.1-terra`、`gpt-6.x`、`gpt-5.x`、`o1`/`o3`/`o4`）兼容配置示例**：默认识别推理模型或非 `none` `reasoning_effort` 时自动省略 `temperature`（避免 HTTP 400），并可按需设置 `reasoning_effort`、`max_completion_tokens` 与更长的 `timeout`；`correction` 可按需单独降档推理强度以降低延迟与成本：
 

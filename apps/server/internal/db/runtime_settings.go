@@ -91,6 +91,7 @@ type RuntimeLocalInferSettings struct {
 }
 
 type RuntimeLLMSettings struct {
+	Provider        string `json:"provider,omitempty"`
 	BaseURL         string `json:"base_url,omitempty"`
 	APIKey          string `json:"api_key,omitempty"`
 	Model           string `json:"model,omitempty"`
@@ -101,6 +102,7 @@ type RuntimeCorrectionSettings struct {
 	Enabled         *bool  `json:"enabled,omitempty"`
 	AudioGrounded   *bool  `json:"audio_grounded,omitempty"`
 	AudioMode       string `json:"audio_mode,omitempty"`
+	Provider        string `json:"provider,omitempty"`
 	BaseURL         string `json:"base_url,omitempty"`
 	APIKey          string `json:"api_key,omitempty"`
 	Model           string `json:"model,omitempty"`

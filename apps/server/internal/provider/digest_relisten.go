@@ -4,12 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
-	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/openai/openai-go/v3"
 )
 
 const (
@@ -54,37 +55,16 @@ func (c *OpenAICompatLLM) GenerateDigest(ctx context.Context, req DigestRequest)
 		}, nil
 	}
 
-	userMsg := openAIChatMessage{
-		Role:    "user",
-		Content: buildDigestUserPrompt(req),
-	}
+	userMsg := openai.UserMessage(buildDigestUserPrompt(req))
 	rawJSON, usage, err := c.chatCompletionJSON(ctx, digestSystemPrompt, userMsg, 0.2)
 	if err != nil {
 		return DigestResult{Usage: usage}, err
 	}
-
-	var parsed DigestResult
-	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
-		return DigestResult{Usage: usage}, fmt.Errorf("decode LLM digest JSON: %w", err)
+	out, err := parseDigestJSON(rawJSON, req)
+	if err != nil {
+		return DigestResult{Usage: usage}, err
 	}
-
-	validIDs := make(map[string]bool, len(req.Sessions))
-	for _, s := range req.Sessions {
-		if id := strings.TrimSpace(s.SessionID); id != "" {
-			validIDs[id] = true
-		}
-	}
-
-	out := DigestResult{
-		Overview:        strings.TrimSpace(parsed.Overview),
-		MainConclusions: sanitizeDigestItems(parsed.MainConclusions, validIDs),
-		FollowUps:       sanitizeDigestItems(parsed.FollowUps, validIDs),
-		VoiceNotes:      sanitizeDigestItems(parsed.VoiceNotes, validIDs),
-		Usage:           usage,
-	}
-	if out.Overview == "" && len(out.MainConclusions) == 0 && len(out.FollowUps) == 0 && len(out.VoiceNotes) == 0 {
-		return DigestResult{Usage: usage}, errors.New("LLM digest response contained no summary content")
-	}
+	out.Usage = usage
 	return out, nil
 }
 
@@ -96,44 +76,24 @@ func (c *OpenAICompatLLM) RelistenAudio(ctx context.Context, req RelistenRequest
 		return RelistenResult{}, errors.New("relisten question is required")
 	}
 
-	audioFormat := cmp.Or(strings.ToLower(strings.TrimSpace(req.AudioFormat)), DefaultAudioGroundedFormat)
-	userMsg := openAIChatMessage{
-		Role: "user",
-		Parts: []openAIChatContentPart{
-			{
-				Type: "text",
-				Text: buildRelistenUserPrompt(req),
-			},
-			{
-				Type: "input_audio",
-				InputAudio: &openAIChatInputAudio{
-					Data:   base64.StdEncoding.EncodeToString(req.AudioData),
-					Format: audioFormat,
-				},
-			},
-		},
-	}
+	audioFormat := formatRelistenAudioFormat(req.AudioFormat)
+	userMsg := openai.UserMessage([]openai.ChatCompletionContentPartUnionParam{
+		openai.TextContentPart(buildRelistenUserPrompt(req)),
+		openai.InputAudioContentPart(openai.ChatCompletionContentPartInputAudioInputAudioParam{
+			Data:   base64.StdEncoding.EncodeToString(req.AudioData),
+			Format: audioFormat,
+		}),
+	})
 
 	rawJSON, usage, err := c.chatCompletionJSON(ctx, relistenSystemPrompt, userMsg, 0)
 	if err != nil {
 		return RelistenResult{Usage: usage}, err
 	}
-
-	var parsed RelistenResult
-	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
-		return RelistenResult{Usage: usage}, fmt.Errorf("decode LLM relisten JSON: %w", err)
+	out, err := parseRelistenJSON(rawJSON)
+	if err != nil {
+		return RelistenResult{Usage: usage}, err
 	}
-
-	out := RelistenResult{
-		ExcerptTranscript: strings.TrimSpace(parsed.ExcerptTranscript),
-		Answer:            strings.TrimSpace(parsed.Answer),
-		Confidence:        normalizeRelistenConfidence(parsed.Confidence),
-		Notes:             strings.TrimSpace(parsed.Notes),
-		Usage:             usage,
-	}
-	if out.ExcerptTranscript == "" && out.Answer == "" {
-		return RelistenResult{Usage: usage}, errors.New("LLM relisten response missing excerpt_transcript and answer")
-	}
+	out.Usage = usage
 	return out, nil
 }
 

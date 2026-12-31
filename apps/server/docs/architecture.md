@@ -44,7 +44,7 @@ flowchart LR
     DropBox -->|"文件轮询 + 容器时间探测"| Server
     Server -->|"HTTPS / lark-cli 增量拉取"| Devices
 
-    Server -->|"HTTPS (OpenAI 兼容 / Deepgram)"| CloudAPI
+    Server -->|"HTTPS (OpenAI SDK / Gemini SDK / Seed-ASR / Deepgram)"| CloudAPI
     Server -.->|"可选 HTTP (OpenAI 兼容 diarized_json)"| LocalInfer
     Server -->|"单线程短命子进程 / 回环 HTTP"| Helper
 
@@ -88,7 +88,7 @@ flowchart TB
         Stats["internal/stats\n发言时长与本人归口聚合"]
         Dedup["internal/dedup\n文本锚点 + Δt 去重算法"]
         VP["internal/voiceprint\n切片 / Extractor / 多原型匹配 / 追认"]
-        Prov["internal/provider\nASR / Embedding / LLM 客户端"]
+        Prov["internal/provider\nASR / 官方 OpenAI v3 & Gemini SDK 客户端与统一工厂"]
         DB["internal/db\nSQLite 双池 / Schema / 事务 DAO"]
         Cfg["internal/config\n四层配置与严格校验"]
     end

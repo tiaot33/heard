@@ -242,7 +242,7 @@ func MatchModelsDevEntry(catalog map[string]db.ModelsDevPriceEntry, modelName st
 
 	toRule := func(matchedModel string, e db.ModelsDevPriceEntry) db.ModelPricingRule {
 		return db.ModelPricingRule{
-			Provider:            "openai_compat",
+			Provider:            "",
 			Model:               matchedModel,
 			InputPer1MUSD:       e.Input,
 			CachedInputPer1MUSD: e.CacheRead,

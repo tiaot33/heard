@@ -76,7 +76,7 @@ func DefaultUsagePricingSettings() db.UsagePricingSettings {
 // pricing replaces this fallback completely.
 var offlineFallbackPricingRules = []db.ModelPricingRule{
 	{
-		Provider:            "openai_compat",
+		Provider:            "",
 		Model:               "gemini-2.5-flash",
 		DisplayName:         "Gemini 2.5 Flash",
 		InputPer1MUSD:       0.30,
@@ -85,7 +85,7 @@ var offlineFallbackPricingRules = []db.ModelPricingRule{
 		OutputPer1MUSD:      2.50,
 	},
 	{
-		Provider:            "openai_compat",
+		Provider:            "",
 		Model:               "gemini-2.5-pro",
 		DisplayName:         "Gemini 2.5 Pro",
 		InputPer1MUSD:       1.25,
@@ -1120,6 +1120,7 @@ func (s *Service) GetOpsUsage(ctx context.Context, rangeName string) (OpsUsageRe
 			}
 			if sug, _, ok := MatchModelsDevEntry(catalog, m.Model); ok {
 				cp := sug
+				cp.Provider = m.Provider
 				item.SuggestedRule = &cp
 			}
 			unpricedModels = append(unpricedModels, item)

@@ -13,6 +13,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/option"
 )
 
 const defaultEmbeddingBatchSize = 32
@@ -26,44 +29,36 @@ type OpenAICompatEmbeddingConfig struct {
 }
 
 type OpenAICompatEmbedding struct {
-	endpoint  string
-	apiKey    string
+	sdk       openai.Client
 	model     string
 	batchSize int
-	client    *http.Client
 }
 
 func NewOpenAICompatEmbedding(cfg OpenAICompatEmbeddingConfig) (*OpenAICompatEmbedding, error) {
-	endpointURL, err := buildEndpointURL(cfg.BaseURL, "/embeddings")
-	if err != nil {
+	if _, err := validateBaseURL(cfg.BaseURL); err != nil {
 		return nil, fmt.Errorf("openai_compat embedding %w", err)
 	}
-	if strings.TrimSpace(cfg.APIKey) == "" {
+	apiKey := strings.TrimSpace(cfg.APIKey)
+	if apiKey == "" {
 		return nil, errors.New("openai_compat embedding API key is required")
 	}
-	if strings.TrimSpace(cfg.Model) == "" {
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
 		return nil, errors.New("openai_compat embedding model is required")
 	}
 	batchSize := cfg.BatchSize
 	if batchSize <= 0 {
 		batchSize = defaultEmbeddingBatchSize
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: defaultEmbeddingTimeout}
+	sdkClient, err := buildOpenAISDKClient(cfg.BaseURL, apiKey, defaultEmbeddingTimeout, cfg.HTTPClient)
+	if err != nil {
+		return nil, fmt.Errorf("openai_compat embedding %w", err)
 	}
 	return &OpenAICompatEmbedding{
-		endpoint:  endpointURL.String(),
-		apiKey:    strings.TrimSpace(cfg.APIKey),
-		model:     strings.TrimSpace(cfg.Model),
+		sdk:       sdkClient,
+		model:     model,
 		batchSize: batchSize,
-		client:    client,
 	}, nil
-}
-
-type openAIEmbeddingRequest struct {
-	Model string   `json:"model"`
-	Input []string `json:"input"`
 }
 
 type openAIEmbeddingItem struct {
@@ -79,7 +74,7 @@ type openAIEmbeddingResponse struct {
 }
 
 func (c *OpenAICompatEmbedding) ProviderName() string {
-	return "openai_compat"
+	return ProviderOpenAICompat
 }
 
 func (c *OpenAICompatEmbedding) ModelName() string {
@@ -101,7 +96,7 @@ func (c *OpenAICompatEmbedding) Embed(ctx context.Context, texts []string) (Embe
 
 	finalizeUsage := func() UsageMetadata {
 		u := totalUsage
-		u.Provider = "openai_compat"
+		u.Provider = ProviderOpenAICompat
 		u.Model = cmp.Or(actualName, c.model)
 		u.LatencyMs = time.Since(start).Milliseconds()
 		return u
@@ -159,40 +154,27 @@ func (c *OpenAICompatEmbedding) Embed(ctx context.Context, texts []string) (Embe
 }
 
 func (c *OpenAICompatEmbedding) embedBatch(ctx context.Context, batch []string) (string, [][]float32, UsageMetadata, error) {
-	payload, err := json.Marshal(openAIEmbeddingRequest{
-		Model: c.model,
-		Input: batch,
-	})
+	var httpResp *http.Response
+	resp, err := c.sdk.Embeddings.New(ctx, openai.EmbeddingNewParams{
+		Model: openai.EmbeddingModel(c.model),
+		Input: openai.EmbeddingNewParamsInputUnion{
+			OfArrayOfStrings: batch,
+		},
+	}, option.WithResponseInto(&httpResp))
 	if err != nil {
-		return "", nil, UsageMetadata{}, fmt.Errorf("marshal embedding request: %w", err)
-	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return "", nil, UsageMetadata{}, fmt.Errorf("build embedding request: %w", err)
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.client.Do(httpReq)
-	if err != nil {
+		if apiErr, ok := normalizeOpenAIAPIError(err, httpResp, "openai_compat_embedding"); ok {
+			return "", nil, UsageMetadata{}, apiErr
+		}
 		return "", nil, UsageMetadata{}, fmt.Errorf("openai_compat embedding request failed: %w", err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", nil, UsageMetadata{}, &APIError{
-			Provider:   "openai_compat_embedding",
-			StatusCode: resp.StatusCode,
-			Body:       readErrorBody(resp.Body),
-		}
+	if apiErr, ok := normalizeOpenAIAPIError(nil, httpResp, "openai_compat_embedding"); ok {
+		return "", nil, UsageMetadata{}, apiErr
+	}
+	if resp == nil {
+		return "", nil, UsageMetadata{}, errors.New("decode embedding response: expected JSON object")
 	}
 
-	body, err := readBoundedBody(resp.Body)
-	if err != nil {
-		return "", nil, UsageMetadata{}, fmt.Errorf("read embedding response: %w", err)
-	}
-
+	body := []byte(resp.RawJSON())
 	if !isJSONObject(body) {
 		return "", nil, UsageMetadata{}, errors.New("decode embedding response: expected JSON object")
 	}

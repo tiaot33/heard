@@ -169,6 +169,8 @@ type LocalInferSettingsView struct {
 }
 
 type LLMSettingsView struct {
+	Provider              string `json:"provider"`
+	ProviderSource        string `json:"provider_source"`
 	BaseURL               string `json:"base_url"`
 	BaseURLSource         string `json:"base_url_source"`
 	APIKeyConfigured      bool   `json:"api_key_configured"`
@@ -187,6 +189,9 @@ type CorrectionSettingsView struct {
 	AudioGroundedSource       string `json:"audio_grounded_source"`
 	AudioMode                 string `json:"audio_mode"`
 	AudioModeSource           string `json:"audio_mode_source"`
+	Provider                  string `json:"provider"`
+	ProviderEffective         string `json:"provider_effective"`
+	ProviderSource            string `json:"provider_source"`
 	BaseURL                   string `json:"base_url"`
 	BaseURLEffective          string `json:"base_url_effective"`
 	BaseURLSource             string `json:"base_url_source"`
@@ -235,6 +240,7 @@ type LocalInferSettingsUpdate struct {
 }
 
 type LLMSettingsUpdate struct {
+	Provider        *string `json:"provider,omitempty"`
 	BaseURL         *string `json:"base_url,omitempty"`
 	APIKey          *string `json:"api_key,omitempty"`
 	Model           *string `json:"model,omitempty"`
@@ -245,6 +251,7 @@ type CorrectionSettingsUpdate struct {
 	Enabled         *bool   `json:"enabled,omitempty"`
 	AudioGrounded   *bool   `json:"audio_grounded,omitempty"`
 	AudioMode       *string `json:"audio_mode,omitempty"`
+	Provider        *string `json:"provider,omitempty"`
 	BaseURL         *string `json:"base_url,omitempty"`
 	APIKey          *string `json:"api_key,omitempty"`
 	Model           *string `json:"model,omitempty"`
@@ -299,6 +306,8 @@ func isRedundantDBOverride(base config.Config, saved db.RuntimePipelineSettings,
 		return cmp.Or(strings.TrimRight(strings.TrimSpace(saved.SeedASR.BaseURL), "/"), config.DefaultSeedASRBaseURL) == strings.TrimRight(base.EffectiveSeedASRBaseURL(), "/")
 	case "local_infer.url":
 		return strings.TrimSpace(saved.LocalInfer.URL) == base.NormalizedLocalInferURL()
+	case "llm.provider":
+		return config.NormalizeCloudProvider(saved.LLM.Provider) == base.EffectiveLLMProvider()
 	case "llm.base_url":
 		return strings.TrimSpace(saved.LLM.BaseURL) == strings.TrimSpace(base.LLMBaseURL)
 	case "llm.model":
@@ -320,6 +329,8 @@ func isRedundantDBOverride(base config.Config, saved db.RuntimePipelineSettings,
 	case "correction.audio_mode":
 		mode := cmp.Or(strings.ToLower(strings.TrimSpace(saved.Correction.AudioMode)), config.DefaultCorrectionAudioMode)
 		return mode == base.EffectiveCorrectionAudioMode()
+	case "correction.provider":
+		return strings.ToLower(strings.TrimSpace(saved.Correction.Provider)) == strings.ToLower(strings.TrimSpace(base.RawCorrectionProvider))
 	case "correction.base_url":
 		return strings.TrimSpace(saved.Correction.BaseURL) == strings.TrimSpace(base.RawCorrectionBaseURL)
 	case "correction.model":
@@ -354,6 +365,9 @@ func mergePipelineConfig(base config.Config, saved db.RuntimePipelineSettings) c
 		eff.LocalInferAPIKey = strings.TrimSpace(saved.LocalInfer.APIKey)
 	}
 
+	if !base.IsFieldLocked("llm.provider") && saved.HasExplicit("llm.provider") {
+		eff.LLMProvider = strings.ToLower(strings.TrimSpace(saved.LLM.Provider))
+	}
 	if !base.IsFieldLocked("llm.base_url") && saved.HasExplicit("llm.base_url") {
 		eff.LLMBaseURL = strings.TrimSpace(saved.LLM.BaseURL)
 	}
@@ -381,9 +395,13 @@ func mergePipelineConfig(base config.Config, saved db.RuntimePipelineSettings) c
 		eff.CorrectionAudioMode = mode
 	}
 
+	rawCorrProvider := strings.ToLower(strings.TrimSpace(base.RawCorrectionProvider))
 	rawCorrBase := strings.TrimSpace(base.RawCorrectionBaseURL)
 	rawCorrKey := strings.TrimSpace(base.RawCorrectionAPIKey)
 	rawCorrModel := strings.TrimSpace(base.RawCorrectionModel)
+	if !base.IsFieldLocked("correction.provider") && saved.HasExplicit("correction.provider") {
+		rawCorrProvider = strings.ToLower(strings.TrimSpace(saved.Correction.Provider))
+	}
 	if !base.IsFieldLocked("correction.base_url") && saved.HasExplicit("correction.base_url") {
 		rawCorrBase = strings.TrimSpace(saved.Correction.BaseURL)
 	}
@@ -397,9 +415,11 @@ func mergePipelineConfig(base config.Config, saved db.RuntimePipelineSettings) c
 		eff.CorrectionReasoningEffort = strings.ToLower(strings.TrimSpace(saved.Correction.ReasoningEffort))
 	}
 
+	eff.RawCorrectionProvider = rawCorrProvider
 	eff.RawCorrectionBaseURL = rawCorrBase
 	eff.RawCorrectionAPIKey = rawCorrKey
 	eff.RawCorrectionModel = rawCorrModel
+	eff.CorrectionProvider = rawCorrProvider
 	eff.CorrectionBaseURL = rawCorrBase
 	eff.CorrectionAPIKey = rawCorrKey
 	eff.CorrectionModel = rawCorrModel
@@ -411,11 +431,14 @@ func mergePipelineConfig(base config.Config, saved db.RuntimePipelineSettings) c
 	eff.CorrectionModel = eff.EffectiveCorrectionModel()
 
 	// Recompute inherited embedding fields from raw overrides so rotating LLM
-	// URL/Key in SQLite runtime_settings propagates to Embedding.
+	// provider/URL/Key in SQLite runtime_settings propagates safely.
+	rawEmbProvider := strings.ToLower(strings.TrimSpace(base.RawEmbeddingProvider))
 	rawEmbBase := strings.TrimSpace(base.RawEmbeddingBaseURL)
 	rawEmbKey := strings.TrimSpace(base.RawEmbeddingAPIKey)
+	eff.RawEmbeddingProvider = rawEmbProvider
 	eff.RawEmbeddingBaseURL = rawEmbBase
 	eff.RawEmbeddingAPIKey = rawEmbKey
+	eff.EmbeddingProvider = rawEmbProvider
 	eff.EmbeddingBaseURL = rawEmbBase
 	eff.EmbeddingAPIKey = rawEmbKey
 	if eff.EmbeddingEnabled() {
@@ -516,14 +539,16 @@ func (m *PipelineSettingsManager) Snapshot() PipelineSettingsResponse {
 	seedKey := eff.EffectiveSeedASRAPIKey()
 	liURL := cmp.Or(eff.NormalizedLocalInferURL(), config.DefaultLocalInferLoopbackURL)
 	liKey := strings.TrimSpace(eff.LocalInferAPIKey)
+	llmProv := eff.EffectiveLLMProvider()
 	llmKey := strings.TrimSpace(eff.LLMAPIKey)
+	corrProv := eff.EffectiveCorrectionProvider()
 	corrRawKey := strings.TrimSpace(eff.RawCorrectionAPIKey)
 	corrEffKey := strings.TrimSpace(eff.CorrectionAPIKey)
 	corrEffBase := strings.TrimSpace(eff.CorrectionBaseURL)
 	corrEffModel := strings.TrimSpace(eff.CorrectionModel)
 
-	llmReady := strings.TrimSpace(eff.LLMBaseURL) != "" && llmKey != "" && strings.TrimSpace(eff.LLMModel) != ""
-	corrReady := eff.CorrectionActive() && corrEffBase != "" && corrEffKey != "" && corrEffModel != ""
+	llmReady := (!providerNeedsBaseURL(llmProv) || strings.TrimSpace(eff.LLMBaseURL) != "") && llmKey != "" && strings.TrimSpace(eff.LLMModel) != ""
+	corrReady := eff.CorrectionActive() && (!providerNeedsBaseURL(corrProv) || corrEffBase != "") && corrEffKey != "" && corrEffModel != ""
 
 	return PipelineSettingsResponse{
 		ASRMode:       asrMode,
@@ -546,6 +571,8 @@ func (m *PipelineSettingsManager) Snapshot() PipelineSettingsResponse {
 			Node:             nodeStatus,
 		},
 		LLM: LLMSettingsView{
+			Provider:              llmProv,
+			ProviderSource:        resolveFieldSource(base, saved, eff, "llm.provider"),
 			BaseURL:               strings.TrimSpace(eff.LLMBaseURL),
 			BaseURLSource:         resolveFieldSource(base, saved, eff, "llm.base_url"),
 			APIKeyConfigured:      llmKey != "",
@@ -563,6 +590,9 @@ func (m *PipelineSettingsManager) Snapshot() PipelineSettingsResponse {
 			AudioGroundedSource:       resolveFieldSource(base, saved, eff, "correction.audio_grounded"),
 			AudioMode:                 eff.EffectiveCorrectionAudioMode(),
 			AudioModeSource:           resolveFieldSource(base, saved, eff, "correction.audio_mode"),
+			Provider:                  strings.TrimSpace(eff.RawCorrectionProvider),
+			ProviderEffective:         corrProv,
+			ProviderSource:            resolveFieldSource(base, saved, eff, "correction.provider"),
 			BaseURL:                   strings.TrimSpace(eff.RawCorrectionBaseURL),
 			BaseURLEffective:          corrEffBase,
 			BaseURLSource:             resolveFieldSource(base, saved, eff, "correction.base_url"),
@@ -599,6 +629,39 @@ func normalizeSubmittedLocalInferURL(raw string) string {
 		trimmed = "http://" + trimmed
 	}
 	return config.NormalizeLocalInferRootURL(trimmed)
+}
+
+func providerNeedsBaseURL(providerName string) bool {
+	return config.NormalizeCloudProvider(providerName) != config.CloudProviderGemini
+}
+
+func effectiveProviderOriginURL(providerName, baseURL string) string {
+	return config.EffectiveProviderOriginURL(providerName, baseURL)
+}
+
+func sameProviderAndOrigin(provA, urlA, provB, urlB string) bool {
+	normA := config.NormalizeCloudProvider(provA)
+	normB := config.NormalizeCloudProvider(provB)
+	if normA != normB {
+		return false
+	}
+	return sameOriginURL(effectiveProviderOriginURL(normA, urlA), effectiveProviderOriginURL(normB, urlB))
+}
+
+func validateSettingsCloudProvider(label, raw string, allowEmpty bool) error {
+	p := strings.ToLower(strings.TrimSpace(raw))
+	if p == "" {
+		if allowEmpty {
+			return nil
+		}
+		return fmt.Errorf("%s 不能为空（可选 openai_compat 或 gemini）", label)
+	}
+	switch p {
+	case config.CloudProviderOpenAICompat, config.CloudProviderGemini:
+		return nil
+	default:
+		return fmt.Errorf("%s 不支持的值 %q（可选 openai_compat 或 gemini）", label, raw)
+	}
 }
 
 func sameOriginURL(aRaw, bRaw string) bool {
@@ -834,6 +897,25 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 	}
 
 	if req.LLM != nil {
+		if req.LLM.Provider != nil {
+			p := strings.ToLower(strings.TrimSpace(*req.LLM.Provider))
+			if err := validateSettingsCloudProvider("llm.provider", p, true); err != nil {
+				return PipelineSettingsResponse{}, validationErr("%v", err)
+			}
+			effSubmitted := config.NormalizeCloudProvider(p)
+			if err := checkLockedString("llm.provider", effSubmitted, curEff.EffectiveLLMProvider()); err != nil {
+				return PipelineSettingsResponse{}, err
+			}
+			if !base.IsFieldLocked("llm.provider") {
+				if effSubmitted == base.EffectiveLLMProvider() {
+					nextSaved.LLM.Provider = ""
+					delete(nextSaved.ExplicitSet, "llm.provider")
+				} else {
+					nextSaved.LLM.Provider = effSubmitted
+					nextSaved.ExplicitSet["llm.provider"] = true
+				}
+			}
+		}
 		if req.LLM.BaseURL != nil {
 			u := strings.TrimSpace(*req.LLM.BaseURL)
 			if err := validateSettingsHTTPURL("llm.base_url", u); err != nil {
@@ -941,6 +1023,24 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 				} else {
 					nextSaved.Correction.AudioMode = mode
 					nextSaved.ExplicitSet["correction.audio_mode"] = true
+				}
+			}
+		}
+		if req.Correction.Provider != nil {
+			p := strings.ToLower(strings.TrimSpace(*req.Correction.Provider))
+			if err := validateSettingsCloudProvider("correction.provider", p, true); err != nil {
+				return PipelineSettingsResponse{}, validationErr("%v", err)
+			}
+			if err := checkLockedString("correction.provider", p, strings.ToLower(strings.TrimSpace(curEff.RawCorrectionProvider))); err != nil {
+				return PipelineSettingsResponse{}, err
+			}
+			if !base.IsFieldLocked("correction.provider") {
+				if p == strings.ToLower(strings.TrimSpace(base.RawCorrectionProvider)) {
+					nextSaved.Correction.Provider = ""
+					delete(nextSaved.ExplicitSet, "correction.provider")
+				} else {
+					nextSaved.Correction.Provider = p
+					nextSaved.ExplicitSet["correction.provider"] = true
 				}
 			}
 		}
@@ -1056,26 +1156,29 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 	}
 
 	llmKeyProvided := req.LLM != nil && req.LLM.APIKey != nil && strings.TrimSpace(*req.LLM.APIKey) != ""
-	if strings.TrimSpace(curEff.LLMAPIKey) != "" && strings.TrimSpace(curEff.LLMBaseURL) != "" &&
-		strings.TrimSpace(nextEffective.LLMBaseURL) != "" && !llmKeyProvided {
-		if !sameOriginURL(curEff.LLMBaseURL, nextEffective.LLMBaseURL) {
-			return PipelineSettingsResponse{}, validationErr("修改 llm.base_url 的源站时必须同时重新填写 llm.api_key，禁止跨源复用已保存密钥")
+	curLLMOrig := effectiveProviderOriginURL(curEff.EffectiveLLMProvider(), curEff.LLMBaseURL)
+	nextLLMOrig := effectiveProviderOriginURL(nextEffective.EffectiveLLMProvider(), nextEffective.LLMBaseURL)
+	if strings.TrimSpace(curEff.LLMAPIKey) != "" && curLLMOrig != "" && nextLLMOrig != "" && !llmKeyProvided {
+		if !sameProviderAndOrigin(curEff.EffectiveLLMProvider(), curEff.LLMBaseURL, nextEffective.EffectiveLLMProvider(), nextEffective.LLMBaseURL) {
+			return PipelineSettingsResponse{}, validationErr("修改 llm.provider 或 llm.base_url 的源站时必须同时重新填写 llm.api_key，禁止跨提供商或跨源复用已保存密钥")
 		}
 	}
 
 	corrKeyProvided := req.Correction != nil && req.Correction.APIKey != nil && strings.TrimSpace(*req.Correction.APIKey) != ""
-	if strings.TrimSpace(curEff.RawCorrectionAPIKey) != "" && strings.TrimSpace(curEff.EffectiveCorrectionBaseURL()) != "" &&
-		strings.TrimSpace(nextEffective.EffectiveCorrectionBaseURL()) != "" && !corrKeyProvided {
-		if !sameOriginURL(curEff.EffectiveCorrectionBaseURL(), nextEffective.EffectiveCorrectionBaseURL()) {
-			return PipelineSettingsResponse{}, validationErr("修改精校模型源站时必须同时重新填写 correction.api_key，禁止跨源复用已保存密钥")
+	curCorrOrig := effectiveProviderOriginURL(curEff.EffectiveCorrectionProvider(), curEff.EffectiveCorrectionBaseURL())
+	nextCorrOrig := effectiveProviderOriginURL(nextEffective.EffectiveCorrectionProvider(), nextEffective.EffectiveCorrectionBaseURL())
+	if strings.TrimSpace(curEff.RawCorrectionAPIKey) != "" && curCorrOrig != "" && nextCorrOrig != "" && !corrKeyProvided {
+		if !sameProviderAndOrigin(curEff.EffectiveCorrectionProvider(), curEff.EffectiveCorrectionBaseURL(), nextEffective.EffectiveCorrectionProvider(), nextEffective.EffectiveCorrectionBaseURL()) {
+			return PipelineSettingsResponse{}, validationErr("修改精校模型提供商或源站时必须同时重新填写 correction.api_key，禁止跨提供商或跨源复用已保存密钥")
 		}
 	}
 
+	curEmbOrig := effectiveProviderOriginURL(curEff.EffectiveEmbeddingProvider(), curEff.EffectiveEmbeddingBaseURL())
+	nextEmbOrig := effectiveProviderOriginURL(nextEffective.EffectiveEmbeddingProvider(), nextEffective.EffectiveEmbeddingBaseURL())
 	if (curEff.EmbeddingEnabled() || nextEffective.EmbeddingEnabled()) && strings.TrimSpace(curEff.RawEmbeddingAPIKey) != "" &&
-		strings.TrimSpace(curEff.EffectiveEmbeddingBaseURL()) != "" &&
-		strings.TrimSpace(nextEffective.EffectiveEmbeddingBaseURL()) != "" {
-		if !sameOriginURL(curEff.EffectiveEmbeddingBaseURL(), nextEffective.EffectiveEmbeddingBaseURL()) {
-			return PipelineSettingsResponse{}, validationErr("当前 Embedding 继承基础 LLM 地址且使用独立配置的 embedding.api_key，修改 llm.base_url 的源站前请先在配置文件中显式固定 embedding.base_url，禁止跨源复用已保存密钥")
+		curEmbOrig != "" && nextEmbOrig != "" {
+		if !sameProviderAndOrigin(curEff.EffectiveEmbeddingProvider(), curEff.EffectiveEmbeddingBaseURL(), nextEffective.EffectiveEmbeddingProvider(), nextEffective.EffectiveEmbeddingBaseURL()) {
+			return PipelineSettingsResponse{}, validationErr("当前 Embedding 继承基础 LLM 配置且使用独立配置的 embedding.api_key，修改 llm.provider 或 llm.base_url 源站前请先在配置文件中显式固定 embedding.provider 与 embedding.base_url，禁止跨提供商或跨源复用已保存密钥")
 		}
 	}
 
@@ -1094,28 +1197,34 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 	}
 
 	if nextEffective.LLMEnabled() {
-		if strings.TrimSpace(nextEffective.LLMBaseURL) == "" ||
+		needLLMBase := providerNeedsBaseURL(nextEffective.EffectiveLLMProvider())
+		if (needLLMBase && strings.TrimSpace(nextEffective.LLMBaseURL) == "") ||
 			strings.TrimSpace(nextEffective.LLMAPIKey) == "" ||
 			strings.TrimSpace(nextEffective.LLMModel) == "" {
+			if !needLLMBase {
+				return PipelineSettingsResponse{}, validationErr("配置 Gemini LLM 时需填写 API Key 与 Model（Base URL 可留空直连 AI Studio）")
+			}
 			return PipelineSettingsResponse{}, validationErr("配置 LLM 时需同时填写 Base URL、API Key 与 Model")
 		}
 	}
 
 	if nextEffective.EmbeddingEnabled() {
-		if strings.TrimSpace(nextEffective.EmbeddingBaseURL) == "" ||
+		needEmbBase := providerNeedsBaseURL(nextEffective.EffectiveEmbeddingProvider())
+		if (needEmbBase && strings.TrimSpace(nextEffective.EmbeddingBaseURL) == "") ||
 			strings.TrimSpace(nextEffective.EmbeddingAPIKey) == "" {
 			return PipelineSettingsResponse{}, validationErr("当前已启用 Embedding（%s），修改 LLM 配置后需保证 Embedding 仍有有效的 Base URL 与 API Key", nextEffective.EmbeddingModel)
 		}
 	}
 
 	if nextEffective.CorrectionActive() {
-		if strings.TrimSpace(nextEffective.CorrectionBaseURL) == "" ||
+		needCorrBase := providerNeedsBaseURL(nextEffective.EffectiveCorrectionProvider())
+		if (needCorrBase && strings.TrimSpace(nextEffective.CorrectionBaseURL) == "") ||
 			strings.TrimSpace(nextEffective.CorrectionAPIKey) == "" ||
 			strings.TrimSpace(nextEffective.CorrectionModel) == "" {
 			if nextEffective.CorrectionAudioGrounded {
-				return PipelineSettingsResponse{}, validationErr("开启音频精校（档位 3）前请先填写基础 LLM 配置或单独指定精校 Base URL / API Key / Model")
+				return PipelineSettingsResponse{}, validationErr("开启音频精校（档位 3）前请先填写基础 LLM 配置或单独指定精校模型参数（跨提供商需单独填写 API Key 与 Model）")
 			}
-			return PipelineSettingsResponse{}, validationErr("启用错字校对时需配置有效的 LLM 或单独填写精校 Base URL / API Key / Model（跨源 Base URL 需单独填写 API Key）")
+			return PipelineSettingsResponse{}, validationErr("启用错字校对时需配置有效的 LLM 或单独填写精校参数（跨提供商或跨源 Base URL 需单独填写 API Key）")
 		}
 	} else if nextEffective.CorrectionAudioGrounded {
 		return PipelineSettingsResponse{}, validationErr("开启音频精校（档位 3）时必须同时保持错字校对为开启状态")
@@ -1371,8 +1480,10 @@ func (m *PipelineSettingsManager) testLLM(
 	client *http.Client,
 	start time.Time,
 ) PipelineTestResponse {
+	savedProvider := eff.EffectiveLLMProvider()
 	savedURL := strings.TrimSpace(eff.LLMBaseURL)
 	savedKey := strings.TrimSpace(eff.LLMAPIKey)
+	llmProvider := savedProvider
 	baseURL := savedURL
 	apiKey := savedKey
 	model := strings.TrimSpace(eff.LLMModel)
@@ -1380,6 +1491,18 @@ func (m *PipelineSettingsManager) testLLM(
 	reusingSavedKey := savedKey != ""
 
 	if ov != nil {
+		if ov.Provider != nil {
+			rawProv := strings.ToLower(strings.TrimSpace(*ov.Provider))
+			if err := validateSettingsCloudProvider("llm.provider", rawProv, true); err != nil {
+				return PipelineTestResponse{
+					OK:        false,
+					Target:    "llm",
+					LatencyMs: time.Since(start).Milliseconds(),
+					Message:   err.Error(),
+				}
+			}
+			llmProvider = config.NormalizeCloudProvider(rawProv)
+		}
 		if ov.BaseURL != nil {
 			baseURL = strings.TrimSpace(*ov.BaseURL)
 		}
@@ -1394,12 +1517,17 @@ func (m *PipelineSettingsManager) testLLM(
 			reasoningEffort = strings.ToLower(strings.TrimSpace(*ov.ReasoningEffort))
 		}
 	}
-	if baseURL == "" || apiKey == "" || model == "" {
+	needBase := providerNeedsBaseURL(llmProvider)
+	if (needBase && baseURL == "") || apiKey == "" || model == "" {
+		msg := "测试 LLM 连接前请先补全 Base URL、API Key 与 Model。"
+		if !needBase {
+			msg = "测试 Gemini LLM 连接前请先补全 API Key 与 Model（Base URL 可留空直连 AI Studio）。"
+		}
 		return PipelineTestResponse{
 			OK:        false,
 			Target:    "llm",
 			LatencyMs: time.Since(start).Milliseconds(),
-			Message:   "测试 LLM 连接前请先补全 Base URL、API Key 与 Model。",
+			Message:   msg,
 		}
 	}
 	if err := validateSettingsHTTPURL("llm.base_url", baseURL); err != nil {
@@ -1411,6 +1539,14 @@ func (m *PipelineSettingsManager) testLLM(
 		}
 	}
 	if reusingSavedKey {
+		if base.IsFieldLocked("llm.provider") && llmProvider != savedProvider {
+			return PipelineTestResponse{
+				OK:        false,
+				Target:    "llm",
+				LatencyMs: time.Since(start).Milliseconds(),
+				Message:   "llm.provider 已被环境变量锁定，复用已保存密钥时不允许切换提供商测试。",
+			}
+		}
 		if base.IsFieldLocked("llm.base_url") && baseURL != savedURL {
 			return PipelineTestResponse{
 				OK:        false,
@@ -1419,12 +1555,13 @@ func (m *PipelineSettingsManager) testLLM(
 				Message:   "llm.base_url 已被环境变量锁定，复用已保存密钥时不允许覆盖测试地址。",
 			}
 		}
-		if savedURL != "" && !sameOriginURL(savedURL, baseURL) {
+		savedOrig := effectiveProviderOriginURL(savedProvider, savedURL)
+		if savedOrig != "" && !sameProviderAndOrigin(savedProvider, savedURL, llmProvider, baseURL) {
 			return PipelineTestResponse{
 				OK:        false,
 				Target:    "llm",
 				LatencyMs: time.Since(start).Milliseconds(),
-				Message:   "跨源测试 llm.base_url 时必须显式填写 API Key，禁止将已保存密钥发送到其他源站。",
+				Message:   "切换提供商或跨源测试 llm.base_url 时必须显式填写 API Key，禁止将已保存密钥发送到其他提供商或源站。",
 			}
 		}
 	}
@@ -1438,12 +1575,14 @@ func (m *PipelineSettingsManager) testLLM(
 	}
 
 	probeCfg := eff
+	probeCfg.LLMProvider = llmProvider
 	probeCfg.LLMBaseURL = baseURL
 	probeCfg.LLMAPIKey = apiKey
 	probeCfg.LLMModel = model
 	probeCfg.LLMReasoningEffort = reasoningEffort
 
-	llmClient, err := provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
+	llmClient, err := provider.NewLLMClient(provider.LLMClientConfig{
+		Provider:        llmProvider,
 		BaseURL:         baseURL,
 		APIKey:          apiKey,
 		Model:           model,
@@ -1475,9 +1614,10 @@ func (m *PipelineSettingsManager) testLLM(
 		OK:        true,
 		Target:    "llm",
 		LatencyMs: latency,
-		Message:   fmt.Sprintf("LLM 连接测试通过（模型：%s）。", model),
+		Message:   fmt.Sprintf("LLM 连接测试通过（提供商：%s · 模型：%s）。", llmProvider, model),
 		Details: map[string]any{
-			"model": model,
+			"provider": llmProvider,
+			"model":    model,
 		},
 	}
 }
@@ -1491,8 +1631,11 @@ func (m *PipelineSettingsManager) testCorrection(
 	client *http.Client,
 	start time.Time,
 ) PipelineTestResponse {
+	savedLLMProvider := eff.EffectiveLLMProvider()
 	savedLLMURL := strings.TrimSpace(eff.LLMBaseURL)
 	savedLLMKey := strings.TrimSpace(eff.LLMAPIKey)
+	savedCorrRawProvider := strings.ToLower(strings.TrimSpace(eff.RawCorrectionProvider))
+	savedCorrEffProvider := eff.EffectiveCorrectionProvider()
 	savedCorrRawURL := strings.TrimSpace(eff.RawCorrectionBaseURL)
 	savedCorrEffURL := strings.TrimSpace(eff.EffectiveCorrectionBaseURL())
 	savedCorrRawKey := strings.TrimSpace(eff.RawCorrectionAPIKey)
@@ -1502,6 +1645,18 @@ func (m *PipelineSettingsManager) testCorrection(
 
 	probeCfg := eff
 	if llmOv != nil {
+		if llmOv.Provider != nil {
+			rawProv := strings.ToLower(strings.TrimSpace(*llmOv.Provider))
+			if err := validateSettingsCloudProvider("llm.provider", rawProv, true); err != nil {
+				return PipelineTestResponse{
+					OK:        false,
+					Target:    "correction",
+					LatencyMs: time.Since(start).Milliseconds(),
+					Message:   err.Error(),
+				}
+			}
+			probeCfg.LLMProvider = config.NormalizeCloudProvider(rawProv)
+		}
 		if llmOv.BaseURL != nil {
 			probeCfg.LLMBaseURL = strings.TrimSpace(*llmOv.BaseURL)
 		}
@@ -1516,11 +1671,24 @@ func (m *PipelineSettingsManager) testCorrection(
 		}
 	}
 
+	probeCfg.CorrectionProvider = savedCorrRawProvider
 	probeCfg.CorrectionBaseURL = savedCorrRawURL
 	probeCfg.CorrectionAPIKey = savedCorrRawKey
 	probeCfg.CorrectionModel = strings.TrimSpace(eff.RawCorrectionModel)
 
 	if corrOv != nil {
+		if corrOv.Provider != nil {
+			rawProv := strings.ToLower(strings.TrimSpace(*corrOv.Provider))
+			if err := validateSettingsCloudProvider("correction.provider", rawProv, true); err != nil {
+				return PipelineTestResponse{
+					OK:        false,
+					Target:    "correction",
+					LatencyMs: time.Since(start).Milliseconds(),
+					Message:   err.Error(),
+				}
+			}
+			probeCfg.CorrectionProvider = rawProv
+		}
 		if corrOv.AudioGrounded != nil {
 			probeCfg.CorrectionAudioGrounded = *corrOv.AudioGrounded
 		}
@@ -1538,18 +1706,24 @@ func (m *PipelineSettingsManager) testCorrection(
 		}
 	}
 
+	corrProvider := probeCfg.EffectiveCorrectionProvider()
 	baseURL := probeCfg.EffectiveCorrectionBaseURL()
 	apiKey := probeCfg.EffectiveCorrectionAPIKey()
 	model := probeCfg.EffectiveCorrectionModel()
 	reasoningEffort := probeCfg.EffectiveCorrectionReasoningEffort()
 	audioGrounded := probeCfg.CorrectionAudioGrounded
 
-	if baseURL == "" || apiKey == "" || model == "" {
+	needBase := providerNeedsBaseURL(corrProvider)
+	if (needBase && baseURL == "") || apiKey == "" || model == "" {
+		msg := "测试精校模型前请先配置基础 LLM 或在精校覆盖项中补全 Base URL、API Key 与 Model。"
+		if !needBase {
+			msg = "测试 Gemini 精校模型前请先补全 API Key 与 Model（跨提供商覆盖不继承基础 LLM 密钥，Base URL 可留空直连 AI Studio）。"
+		}
 		return PipelineTestResponse{
 			OK:        false,
 			Target:    "correction",
 			LatencyMs: time.Since(start).Milliseconds(),
-			Message:   "测试精校模型前请先配置基础 LLM 或在精校覆盖项中补全 Base URL、API Key 与 Model。",
+			Message:   msg,
 		}
 	}
 	if err := validateSettingsHTTPURL("correction.base_url", baseURL); err != nil {
@@ -1561,12 +1735,21 @@ func (m *PipelineSettingsManager) testCorrection(
 		}
 	}
 
-	// Enforce origin binding & env_locked URL checks whenever a saved key (explicit
+	// Enforce provider + origin binding & env_locked checks whenever a saved key (explicit
 	// correction key or inherited LLM key) is being reused for the probe.
 	if !corrKeyProvided {
 		reusingSavedExplicitCorrKey := savedCorrRawKey != ""
 		reusingSavedInheritedLLMKey := savedCorrRawKey == "" && !llmKeyProvided && savedLLMKey != ""
 		if reusingSavedExplicitCorrKey {
+			if base.IsFieldLocked("correction.provider") && corrOv != nil && corrOv.Provider != nil &&
+				strings.ToLower(strings.TrimSpace(*corrOv.Provider)) != savedCorrRawProvider {
+				return PipelineTestResponse{
+					OK:        false,
+					Target:    "correction",
+					LatencyMs: time.Since(start).Milliseconds(),
+					Message:   "correction.provider 已被环境变量锁定，复用已保存密钥时不允许切换提供商测试。",
+				}
+			}
 			if base.IsFieldLocked("correction.base_url") && corrOv != nil && corrOv.BaseURL != nil && strings.TrimSpace(*corrOv.BaseURL) != savedCorrRawURL {
 				return PipelineTestResponse{
 					OK:        false,
@@ -1575,15 +1758,25 @@ func (m *PipelineSettingsManager) testCorrection(
 					Message:   "correction.base_url 已被环境变量锁定，复用已保存密钥时不允许覆盖测试地址。",
 				}
 			}
-			if savedCorrEffURL != "" && !sameOriginURL(savedCorrEffURL, baseURL) {
+			savedCorrOrig := effectiveProviderOriginURL(savedCorrEffProvider, savedCorrEffURL)
+			if savedCorrOrig != "" && !sameProviderAndOrigin(savedCorrEffProvider, savedCorrEffURL, corrProvider, baseURL) {
 				return PipelineTestResponse{
 					OK:        false,
 					Target:    "correction",
 					LatencyMs: time.Since(start).Milliseconds(),
-					Message:   "跨源测试精校模型时必须显式填写 correction.api_key，禁止将已保存密钥发送到其他源站。",
+					Message:   "切换提供商或跨源测试精校模型时必须显式填写 correction.api_key，禁止将已保存密钥发送到其他提供商或源站。",
 				}
 			}
 		} else if reusingSavedInheritedLLMKey {
+			if base.IsFieldLocked("llm.provider") && llmOv != nil && llmOv.Provider != nil &&
+				config.NormalizeCloudProvider(*llmOv.Provider) != savedLLMProvider {
+				return PipelineTestResponse{
+					OK:        false,
+					Target:    "correction",
+					LatencyMs: time.Since(start).Milliseconds(),
+					Message:   "llm.provider 已被环境变量锁定，复用已保存密钥时不允许切换提供商测试。",
+				}
+			}
 			if base.IsFieldLocked("llm.base_url") && llmOv != nil && llmOv.BaseURL != nil && strings.TrimSpace(*llmOv.BaseURL) != savedLLMURL {
 				return PipelineTestResponse{
 					OK:        false,
@@ -1592,6 +1785,15 @@ func (m *PipelineSettingsManager) testCorrection(
 					Message:   "llm.base_url 已被环境变量锁定，复用已保存密钥时不允许覆盖测试地址。",
 				}
 			}
+			if base.IsFieldLocked("correction.provider") && corrOv != nil && corrOv.Provider != nil &&
+				strings.ToLower(strings.TrimSpace(*corrOv.Provider)) != savedCorrRawProvider {
+				return PipelineTestResponse{
+					OK:        false,
+					Target:    "correction",
+					LatencyMs: time.Since(start).Milliseconds(),
+					Message:   "correction.provider 已被环境变量锁定，复用已保存密钥时不允许切换提供商测试。",
+				}
+			}
 			if base.IsFieldLocked("correction.base_url") && corrOv != nil && corrOv.BaseURL != nil && strings.TrimSpace(*corrOv.BaseURL) != savedCorrRawURL {
 				return PipelineTestResponse{
 					OK:        false,
@@ -1600,12 +1802,13 @@ func (m *PipelineSettingsManager) testCorrection(
 					Message:   "correction.base_url 已被环境变量锁定，复用已保存密钥时不允许覆盖测试地址。",
 				}
 			}
-			if savedLLMURL != "" && !sameOriginURL(savedLLMURL, baseURL) {
+			savedLLMOrig := effectiveProviderOriginURL(savedLLMProvider, savedLLMURL)
+			if savedLLMOrig != "" && !sameProviderAndOrigin(savedLLMProvider, savedLLMURL, corrProvider, baseURL) {
 				return PipelineTestResponse{
 					OK:        false,
 					Target:    "correction",
 					LatencyMs: time.Since(start).Milliseconds(),
-					Message:   "跨源测试精校模型时必须显式填写 API Key，禁止将已保存密钥发送到其他源站。",
+					Message:   "切换提供商或跨源测试精校模型时必须显式填写 API Key，禁止将已保存密钥发送到其他提供商或源站。",
 				}
 			}
 		}
@@ -1620,7 +1823,8 @@ func (m *PipelineSettingsManager) testCorrection(
 		}
 	}
 
-	corrClient, err := provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
+	corrClient, err := provider.NewLLMClient(provider.LLMClientConfig{
+		Provider:        corrProvider,
 		BaseURL:         baseURL,
 		APIKey:          apiKey,
 		Model:           model,
@@ -1654,9 +1858,13 @@ func (m *PipelineSettingsManager) testCorrection(
 		}
 	}
 
-	msg := fmt.Sprintf("纯文本校对模型连接测试通过（模型：%s）。", model)
+	msg := fmt.Sprintf("纯文本校对模型连接测试通过（提供商：%s · 模型：%s）。", corrProvider, model)
 	if audioGrounded {
-		msg = fmt.Sprintf("多模态音频精校测试通过（模型：%s，支持 input_audio 音频输入）。", model)
+		if corrProvider == config.CloudProviderGemini {
+			msg = fmt.Sprintf("多模态音频精校测试通过（Gemini 原生，模型：%s，支持 audio/ogg 原生音频输入）。", model)
+		} else {
+			msg = fmt.Sprintf("多模态音频精校测试通过（模型：%s，支持 input_audio 音频输入）。", model)
+		}
 	}
 	return PipelineTestResponse{
 		OK:        true,
@@ -1664,6 +1872,7 @@ func (m *PipelineSettingsManager) testCorrection(
 		LatencyMs: latency,
 		Message:   msg,
 		Details: map[string]any{
+			"provider":       corrProvider,
 			"model":          model,
 			"audio_grounded": audioGrounded,
 		},

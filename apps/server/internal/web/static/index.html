@@ -625,11 +625,22 @@
             <div id="cfg-corr-inherit-note" class="muted tier-hint"></div>
 
             <details id="tier-corr-advanced" class="tier-advanced">
-              <summary>单独覆盖精校模型 / 接口 / Key（默认继承下方基础 LLM）</summary>
+              <summary>单独覆盖精校模型 / 提供商 / 接口 / Key（默认继承下方基础 LLM）</summary>
               <div class="tier-advanced-body form-grid">
                 <label class="field">
                   <span class="field-label-row">
-                    <span>精校 Base URL</span>
+                    <span>精校提供商</span>
+                    <span id="src-corr-provider" class="badge badge-muted source-badge hidden"></span>
+                  </span>
+                  <select id="cfg-corr-provider" class="input">
+                    <option value="">继承基础 LLM</option>
+                    <option value="openai_compat">OpenAI 兼容</option>
+                    <option value="gemini">Gemini（AI Studio 原生）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label-row">
+                    <span id="corr-base-url-label">精校 Base URL</span>
                     <span id="src-corr-base-url" class="badge badge-muted source-badge hidden"></span>
                   </span>
                   <input id="cfg-corr-base-url" class="input" type="text" placeholder="留空自动继承基础 LLM Base URL" spellcheck="false">
@@ -683,7 +694,17 @@
             <div class="form-grid">
               <label class="field">
                 <span class="field-label-row">
-                  <span>Base URL</span>
+                  <span>提供商</span>
+                  <span id="src-llm-provider" class="badge badge-muted source-badge hidden"></span>
+                </span>
+                <select id="cfg-llm-provider" class="input">
+                  <option value="openai_compat">OpenAI 兼容</option>
+                  <option value="gemini">Gemini（AI Studio 原生）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label-row">
+                  <span id="llm-base-url-label">Base URL</span>
                   <span id="src-llm-base-url" class="badge badge-muted source-badge hidden"></span>
                 </span>
                 <input id="cfg-llm-base-url" class="input" type="text" placeholder="例如 api.openai.com/v1 或兼容 OpenAI 网关" spellcheck="false">
