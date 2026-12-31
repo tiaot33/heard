@@ -19,7 +19,7 @@
 **免 clone 直接从 Git 安装（推荐，适合在独立推理机部署）**：
 
 ```bash
-# 安装主分支最新代码（如需锁定发布版本，改为 ...heard.git@v0.1.5#subdirectory=apps/local-infer）
+# 安装主分支最新代码（如需锁定发布版本，改为 ...heard.git@v0.1.7#subdirectory=apps/local-infer）
 uv tool install --force "git+https://github.com/tiaot33/heard.git#subdirectory=apps/local-infer"
 heard-local-infer --version
 ```

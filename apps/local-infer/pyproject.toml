@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "heard-local-infer"
-version = "0.1.5"
+version = "0.1.7"
 description = "Minimal Apple Silicon MLX local ASR + speaker diarization + forced alignment service for heard"
 license = "MIT"
 requires-python = ">=3.11"

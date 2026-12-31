@@ -29,7 +29,7 @@
 **免 clone 直接安装为全局命令（推荐，也供 LaunchAgent 常驻使用）**：
 
 ```bash
-# 从 Git 仓库子目录直接安装到 ~/.local/bin/heard-local-infer（可加 @v0.1.5 锁定版本）
+# 从 Git 仓库子目录直接安装到 ~/.local/bin/heard-local-infer（可加 @v0.1.7 锁定版本）
 uv tool install --force "git+https://github.com/tiaot33/heard.git#subdirectory=apps/local-infer"
 heard-local-infer --version
 
