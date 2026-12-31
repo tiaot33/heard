@@ -3667,6 +3667,38 @@ func (s *Store) ReplaceSessionAssetsRefinedSegments(
 				return err
 			}
 
+			// Also capture active-row ID -> source_raw_id mappings already present in DB
+			// so callers that fetched legacy active rows before calling EnsureAssetRawSnapshot
+			// still resolve provenance deterministically instead of writing source_raw_id = 0.
+			activeRawBySegID := make(map[int64]int64, len(backfillBySegID))
+			maps.Copy(activeRawBySegID, backfillBySegID)
+			aRows, err := tx.QueryContext(ctx, `
+				SELECT id, source_raw_id
+				FROM transcript_segments
+				WHERE session_id = ? AND asset_id = ? AND source_raw_id > 0
+			`, activeSessionID, assetReq.AssetID)
+			if err != nil {
+				return fmt.Errorf("load active source_raw_id mapping for asset %s: %w", assetReq.AssetID, err)
+			}
+			for aRows.Next() {
+				var (
+					aid int64
+					rid int64
+				)
+				if err := aRows.Scan(&aid, &rid); err != nil {
+					_ = aRows.Close()
+					return fmt.Errorf("scan active source_raw_id mapping: %w", err)
+				}
+				activeRawBySegID[aid] = rid
+			}
+			if err := aRows.Err(); err != nil {
+				_ = aRows.Close()
+				return fmt.Errorf("iterate active source_raw_id mapping: %w", err)
+			}
+			if err := aRows.Close(); err != nil {
+				return fmt.Errorf("close active source_raw_id mapping: %w", err)
+			}
+
 			rawByID := make(map[int64]string)
 			rRows, err := tx.QueryContext(ctx, `
 				SELECT id, text
@@ -3703,20 +3735,28 @@ func (s *Store) ReplaceSessionAssetsRefinedSegments(
 				if seg.StartMs < 0 || seg.EndMs < seg.StartMs {
 					return &ValidationError{Msg: fmt.Sprintf("invalid segment timestamps [%d, %d]", seg.StartMs, seg.EndMs)}
 				}
+				if seg.SourceRawID < 0 {
+					return &ValidationError{Msg: fmt.Sprintf("invalid negative source_raw_id %d", seg.SourceRawID)}
+				}
 
-				if seg.SourceRawID == 0 && len(backfillBySegID) > 0 {
+				if seg.SourceRawID == 0 {
 					if seg.ID > 0 {
-						if rid, ok := backfillBySegID[seg.ID]; ok {
+						if rid, ok := activeRawBySegID[seg.ID]; ok {
 							seg.SourceRawID = rid
 						}
-					} else if rid, ok := backfillBySeq[seg.Seq]; ok {
-						seg.SourceRawID = rid
+					} else if len(backfillBySeq) > 0 {
+						if rid, ok := backfillBySeq[seg.Seq]; ok {
+							seg.SourceRawID = rid
+						}
 					}
 				}
 				var (
 					rawText string
 					hasRaw  bool
 				)
+				if len(rawByID) > 0 && seg.SourceRawID <= 0 {
+					return &ValidationError{Msg: fmt.Sprintf("missing or unresolved source_raw_id for replacement segment %d in session %s asset %s", idx, activeSessionID, assetReq.AssetID)}
+				}
 				if seg.SourceRawID > 0 {
 					rawText, hasRaw = rawByID[seg.SourceRawID]
 					if !hasRaw {
@@ -3802,6 +3842,28 @@ func (s *Store) ReplaceSessionAssetsRefinedSegments(
 			return err
 		}
 		if _, _, err := RecomputeSessionRefinementSummaryTx(ctx, tx, activeSessionID, nowStr); err != nil {
+			return err
+		}
+		// Zero stale talk metrics on any session_speakers label that no longer has active
+		// transcript segments (e.g. after dropping the sole [我] left-track noise segment)
+		// before refreshing self_participated, without importing internal/stats.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE session_speakers
+			SET talk_duration_ms = 0,
+			    turn_count = 0,
+			    talk_ratio = 0,
+			    updated_at = ?
+			WHERE session_id = ?
+			  AND (turn_count > 0 OR talk_duration_ms > 0 OR talk_ratio > 0)
+			  AND NOT EXISTS (
+				SELECT 1 FROM transcript_segments ts
+				WHERE ts.session_id = session_speakers.session_id
+				  AND ts.speaker_label = session_speakers.speaker_label
+			  )
+		`, nowStr, activeSessionID); err != nil {
+			return fmt.Errorf("zero vanished speaker stats after replacement (%s): %w", activeSessionID, err)
+		}
+		if _, err := RecomputeSessionSelfParticipatedTx(ctx, tx, activeSessionID, "", nowStr); err != nil {
 			return err
 		}
 		if _, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, txNow(nowUTC, enteredAt)); err != nil {

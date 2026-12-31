@@ -852,3 +852,182 @@ func TestReplaceAssetRefinedSegmentsLeaseFencingAndValidation(t *testing.T) {
 		t.Fatalf("rewrite mutating raw text err = %v, want *ValidationError", err)
 	}
 }
+
+func TestReplaceAssetRefinedSegmentsRetainsProvenanceAfterExplicitEnsureAndRejectsUnresolved(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "provenance-ensure.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	nowStr := FormatTimestamp(now)
+	sessID, assetID, jobID := seedTestJob(t, store, 3)
+
+	// Seed a legacy active row with source_raw_id = 0 and no raw_transcript_segments yet.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+		VALUES (?, ?, 0, 'spk_0', 'right', 0, 3000, '原始听写句', 0.9, ?)
+	`, sessID, assetID, nowStr); err != nil {
+		t.Fatalf("seed legacy active segment: %v", err)
+	}
+
+	// Caller reads active segments BEFORE EnsureAssetRawSnapshot (so beforeSegs[0].SourceRawID == 0).
+	beforeSegs, err := store.ListAssetTranscriptSegments(ctx, sessID, assetID)
+	if err != nil || len(beforeSegs) != 1 || beforeSegs[0].SourceRawID != 0 {
+		t.Fatalf("unexpected pre-ensure segment: %+v err=%v", beforeSegs, err)
+	}
+
+	// Caller explicitly calls EnsureAssetRawSnapshot, which creates raw row and backfills DB.
+	if err := store.EnsureAssetRawSnapshot(ctx, sessID, assetID); err != nil {
+		t.Fatalf("EnsureAssetRawSnapshot: %v", err)
+	}
+	raws, err := store.ListRawAssetTranscriptSegments(ctx, sessID, assetID)
+	if err != nil || len(raws) != 1 {
+		t.Fatalf("ListRawAssetTranscriptSegments = (%+v, %v), want 1", raws, err)
+	}
+
+	job, ok, err := store.ClaimNextJob(ctx, now, time.Minute)
+	if err != nil || !ok || job.ID != jobID {
+		t.Fatalf("ClaimNextJob = (%+v, %v, %v)", job, ok, err)
+	}
+
+	// Unresolved replacement (ID=0, SourceRawID=0) or negative SourceRawID MUST fail validation and roll back.
+	var valErr *ValidationError
+	if _, err := store.ReplaceAssetRefinedSegments(ctx, job.ID, job.LeaseToken, sessID, assetID, []TranscriptSegment{
+		{Seq: 0, SpeakerLabel: "spk_0", Channel: "right", StartMs: 0, EndMs: 3000, Text: "原始听写句", CorrectedText: "改写", RefinementKind: RefinementKindRewrite, CreatedAt: nowStr},
+	}, true, now.Add(time.Second)); !errors.As(err, &valErr) {
+		t.Fatalf("unresolved source_raw_id=0 err = %v, want *ValidationError", err)
+	}
+	if _, err := store.ReplaceAssetRefinedSegments(ctx, job.ID, job.LeaseToken, sessID, assetID, []TranscriptSegment{
+		{ID: beforeSegs[0].ID, SourceRawID: -1, Seq: 0, SpeakerLabel: "spk_0", Channel: "right", StartMs: 0, EndMs: 3000, Text: "原始听写句", CorrectedText: "改写", RefinementKind: RefinementKindRewrite, CreatedAt: nowStr},
+	}, true, now.Add(time.Second)); !errors.As(err, &valErr) {
+		t.Fatalf("negative source_raw_id err = %v, want *ValidationError", err)
+	}
+
+	// Passing the previously-read active row (ID = beforeSegs[0].ID, SourceRawID = 0)
+	// MUST resolve its already-backfilled source_raw_id from DB instead of storing 0.
+	snap, err := store.ReplaceAssetRefinedSegments(ctx, job.ID, job.LeaseToken, sessID, assetID, []TranscriptSegment{
+		{
+			ID:             beforeSegs[0].ID,
+			Seq:            0,
+			SpeakerLabel:   "spk_0",
+			Channel:        "right",
+			StartMs:        0,
+			EndMs:          3000,
+			Text:           "原始听写句",
+			CorrectedText:  "精校改写句",
+			RefinementKind: RefinementKindRewrite,
+			CreatedAt:      nowStr,
+		},
+	}, true, now.Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("ReplaceAssetRefinedSegments with pre-ensure row ID: %v", err)
+	}
+	if len(snap.Segments) != 1 || snap.Segments[0].SourceRawID != raws[0].ID {
+		t.Fatalf("expected source_raw_id=%d, got %+v", raws[0].ID, snap.Segments)
+	}
+	var sum RefinementSummary
+	if err := json.Unmarshal([]byte(snap.Session.RefinementSummaryJSON), &sum); err != nil {
+		t.Fatalf("unmarshal refinement summary %q: %v", snap.Session.RefinementSummaryJSON, err)
+	}
+	wantSum := RefinementSummary{Rewritten: 1, Dropped: 0}
+	if sum != wantSum {
+		t.Fatalf("refinement summary = %+v, want %+v", sum, wantSum)
+	}
+}
+
+func TestReplaceAssetRefinedSegmentsRefreshesSelfParticipatedOnLeftDrop(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "self-part-drop.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+	nowStr := FormatTimestamp(now)
+
+	// Sub-case A: Initial transcribe flow (session_speakers empty) dropping sole left [我] segment.
+	sessID, assetID, jobID := seedTestJob(t, store, 3)
+	job, ok, err := store.ClaimNextJob(ctx, now, time.Minute)
+	if err != nil || !ok || job.ID != jobID {
+		t.Fatalf("ClaimNextJob = (%+v, %v, %v)", job, ok, err)
+	}
+	snap0, err := store.SaveAssetTranscript(ctx, job.ID, job.LeaseToken, sessID, assetID, []TranscriptSegment{
+		{Seq: 0, SpeakerLabel: SelfSpeakerLabel, Channel: "left", StartMs: 0, EndMs: 1000, Text: "咳了一声", CreatedAt: nowStr},
+		{Seq: 1, SpeakerLabel: "spk_0", Channel: "right", StartMs: 1200, EndMs: 5000, Text: "远端正式发言", CreatedAt: nowStr},
+	}, now)
+	if err != nil {
+		t.Fatalf("SaveAssetTranscript: %v", err)
+	}
+	if !snap0.Session.SelfParticipated {
+		t.Fatal("expected initial session self_participated=true")
+	}
+
+	// Drop the sole left-track [我] segment, keeping only right-track spk_0.
+	snap1, err := store.ReplaceAssetRefinedSegments(ctx, job.ID, job.LeaseToken, sessID, assetID, []TranscriptSegment{
+		{
+			Seq:          0,
+			SpeakerLabel: "spk_0",
+			Channel:      "right",
+			StartMs:      1200,
+			EndMs:        5000,
+			Text:         "远端正式发言",
+			SourceRawID:  snap0.Segments[1].SourceRawID,
+			CreatedAt:    nowStr,
+		},
+	}, true, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("ReplaceAssetRefinedSegments: %v", err)
+	}
+	if snap1.Session.SelfParticipated {
+		t.Fatal("expected self_participated=false immediately after dropping sole [我] left-track segment")
+	}
+
+	// Sub-case B: Completed session with stale session_speakers row for [我] during rerun_correct.
+	if err := store.CompletePipelineJob(ctx, PipelineCompletion{
+		JobID:      job.ID,
+		LeaseToken: job.LeaseToken,
+		SessionID:  sessID,
+		StatsJSON:  "{}",
+		Speakers: []SessionSpeaker{
+			{SessionID: sessID, SpeakerLabel: SelfSpeakerLabel, TalkDurationMs: 1000, TurnCount: 1, TalkRatio: 0.2},
+			{SessionID: sessID, SpeakerLabel: "spk_0", TalkDurationMs: 3800, TurnCount: 1, TalkRatio: 0.8},
+		},
+		Now: now.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatalf("CompletePipelineJob: %v", err)
+	}
+	sessDone, err := store.GetSession(ctx, sessID)
+	if err != nil || !sessDone.SelfParticipated {
+		t.Fatalf("expected self_participated=true with [我] session_speaker row, got %v err=%v", sessDone.SelfParticipated, err)
+	}
+	rerunJob, err := store.EnqueueSessionStageRerun(ctx, sessID, "correct", now.Add(3*time.Second))
+	if err != nil {
+		t.Fatalf("EnqueueSessionStageRerun: %v", err)
+	}
+	rc, ok, err := store.ClaimNextJob(ctx, now.Add(3*time.Second), time.Minute)
+	if err != nil || !ok || rc.ID != rerunJob.ID {
+		t.Fatalf("ClaimNextJob rerun = (%+v, %v, %v)", rc, ok, err)
+	}
+	snap2, err := store.ReplaceAssetRefinedSegments(ctx, rc.ID, rc.LeaseToken, sessID, assetID, []TranscriptSegment{
+		{
+			Seq:          0,
+			SpeakerLabel: "spk_0",
+			Channel:      "right",
+			StartMs:      1200,
+			EndMs:        5000,
+			Text:         "远端正式发言",
+			SourceRawID:  snap0.Segments[1].SourceRawID,
+			CreatedAt:    nowStr,
+		},
+	}, true, now.Add(4*time.Second))
+	if err != nil {
+		t.Fatalf("ReplaceAssetRefinedSegments rerun: %v", err)
+	}
+	if snap2.Session.SelfParticipated {
+		t.Fatal("expected self_participated=false after rerun_correct drops sole [我] even when stale session_speakers existed")
+	}
+}

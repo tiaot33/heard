@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	json "encoding/json/v2"
 	"path/filepath"
 	"testing"
 	"time"
@@ -527,5 +528,106 @@ func TestIssue90ManualEditRepeatedUtteranceAndMultiChunkLongSegment(t *testing.T
 	}
 	if len(chunkTexts) < 2 || !sawTauriChunk {
 		t.Fatalf("expected >= 2 rebuilt chunks with updated Tauri chunk, got %d chunks (sawTauri=%v)", len(chunkTexts), sawTauriChunk)
+	}
+}
+
+func TestEditTranscriptSegmentSetsManualEditedSnapshotsRawAndUpdatesSummary(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "service-manual-edit.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+	svc, err := New(store, nil)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+	nowStr := db.FormatTimestamp(time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC))
+
+	// Case 1: Legacy session without raw snapshot yet -> EditTranscriptSegment must lazily
+	// snapshot pure raw text, set manual_edited=1, and recompute refinement_summary_json.
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES ('s-man-1', '人工改字会话', 'meeting', 'desktop_macos', ?, ?, 5000, 'done', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at)
+			VALUES ('s-man-1', 'a-man-1', 0, 'spk_0', 'right', 0, 5000, '今天讨论飞数妙计', '', 0.9, ?)
+		`, nowStr); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed s-man-1: %v", err)
+	}
+
+	if _, err := svc.EditTranscriptSegment(ctx, "s-man-1", 0, "今天讨论飞书妙记"); err != nil {
+		t.Fatalf("EditTranscriptSegment s-man-1: %v", err)
+	}
+
+	raws, err := store.ListRawAssetTranscriptSegments(ctx, "s-man-1", "a-man-1")
+	if err != nil || len(raws) != 1 || raws[0].Text != "今天讨论飞数妙计" {
+		t.Fatalf("expected lazy pure raw snapshot, got %+v err=%v", raws, err)
+	}
+	segs, err := store.ListTranscriptSegments(ctx, "s-man-1")
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("ListTranscriptSegments s-man-1 = (%+v, %v)", segs, err)
+	}
+	if !segs[0].ManualEdited || segs[0].SourceRawID != raws[0].ID || segs[0].CorrectedText != "今天讨论飞书妙记" {
+		t.Fatalf("unexpected segment metadata after manual edit: %+v", segs[0])
+	}
+	sess, err := store.GetSession(ctx, "s-man-1")
+	if err != nil {
+		t.Fatalf("GetSession s-man-1: %v", err)
+	}
+	var sum db.RefinementSummary
+	if err := json.Unmarshal([]byte(sess.RefinementSummaryJSON), &sum); err != nil {
+		t.Fatalf("unmarshal refinement_summary_json %q: %v", sess.RefinementSummaryJSON, err)
+	}
+	if sum.Rewritten != 1 || sum.Dropped != 0 {
+		t.Fatalf("refinement_summary after manual edit = %+v, want rewritten=1 dropped=0", sum)
+	}
+
+	// Case 2: Editing a split child segment MUST preserve refinement_kind='split' while setting manual_edited=1.
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES ('s-man-split', '拆分后手改', 'meeting', 'desktop_macos', ?, ?, 5000, 'done', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO raw_transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, words_json, created_at)
+			VALUES ('s-man-split', 'a-sp', 0, 'spk_0', 'right', 0, 5000, '前半句后半句', 0.9, '', ?)
+		`, nowStr)
+		if err != nil {
+			return err
+		}
+		rawID, _ := res.LastInsertId()
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, source_raw_id, refinement_kind, manual_edited, created_at)
+			VALUES
+				('s-man-split', 'a-sp', 0, 'spk_0', 'right', 0, 2500, '前半句', '', 0.9, ?, 'split', 0, ?),
+				('s-man-split', 'a-sp', 1, 'spk_1', 'right', 2500, 5000, '后半句', '', 0.9, ?, 'split', 0, ?)
+		`, rawID, nowStr, rawID, nowStr); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed s-man-split: %v", err)
+	}
+
+	if _, err := svc.EditTranscriptSegment(ctx, "s-man-split", 0, "前半句修正"); err != nil {
+		t.Fatalf("EditTranscriptSegment s-man-split: %v", err)
+	}
+	spSegs, err := store.ListTranscriptSegments(ctx, "s-man-split")
+	if err != nil || len(spSegs) != 2 {
+		t.Fatalf("ListTranscriptSegments s-man-split = (%+v, %v)", spSegs, err)
+	}
+	if spSegs[0].RefinementKind != db.RefinementKindSplit || !spSegs[0].ManualEdited || spSegs[0].CorrectedText != "前半句修正" {
+		t.Fatalf("split badge must be preserved alongside manual_edited=true: %+v", spSegs[0])
 	}
 }

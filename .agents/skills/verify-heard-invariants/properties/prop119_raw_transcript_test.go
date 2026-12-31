@@ -292,10 +292,13 @@ func TestProp119RawImmutabilityAtomicReplaceAndRestore(t *testing.T) {
 					t.Fatalf("trial %d round %d: correction_done=%v want %v (err=%v)", trial, round, aAfter.CorrectionDone, markDone, err)
 				}
 
-				// Invariant C: contiguous seq 0..N-1 & field semantics.
+				// Invariant C: contiguous seq 0..N-1, non-zero source_raw_id provenance, & field semantics.
 				for si, s := range snap.Segments {
 					if s.Seq != si {
 						t.Fatalf("trial %d round %d: non-contiguous seq at %d: %+v", trial, round, si, s)
+					}
+					if s.SourceRawID <= 0 {
+						t.Fatalf("trial %d round %d: missing source_raw_id at %d: %+v", trial, round, si, s)
 					}
 					if (s.RefinementKind == RefinementKindSplit || s.RefinementKind == RefinementKindManualSplit) && s.CorrectedText != "" {
 						t.Fatalf("trial %d round %d: split segment has non-empty CorrectedText: %+v", trial, round, s)

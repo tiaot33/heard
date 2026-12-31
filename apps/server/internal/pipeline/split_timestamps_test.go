@@ -308,3 +308,70 @@ func TestSplitSegmentTimestampsValidationAndEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitSegmentTimestampsMidTokenCutFallsBackProportionally(t *testing.T) {
+	// Phrase token "第一句。第二句" spans across the intended split point (1000..8000ms).
+	// Snapping to the token edge would push part 1 to 9000..9500ms, missing its speech!
+	// Both anchored and unanchored splits MUST fall back to proportional splitting.
+	words := []provider.ASRWord{
+		{Text: "开场", StartMs: 100, EndMs: 500},
+		{Text: "第一句。第二句", StartMs: 1000, EndMs: 8000},
+		{Text: "结束", StartMs: 9000, EndMs: 9500},
+	}
+	raw := db.TranscriptSegment{
+		StartMs:   0,
+		EndMs:     10000,
+		Text:      "开场第一句。第二句结束",
+		WordsJSON: mustWordsJSON(t, words),
+	}
+
+	for _, tc := range []struct {
+		name   string
+		anchor string
+	}{
+		{name: "with_mid_token_anchor", anchor: "第一句。"},
+		{name: "without_anchor", anchor: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := SplitSegmentTimestamps(raw, []SplitPartInput{
+				{Text: "开场第一句。", SplitAnchor: tc.anchor},
+				{Text: "第二句结束"},
+			})
+			if err != nil {
+				t.Fatalf("SplitSegmentTimestamps: %v", err)
+			}
+			assertTimingInvariant(t, raw, out, 2)
+			if out[0].WordAligned || out[1].WordAligned || out[0].WordsJSON != "" || out[1].WordsJSON != "" {
+				t.Fatalf("mid-token cut must fall back to proportional split, got %+v", out)
+			}
+			// Equal effective rune counts (5 vs 5) -> [0, 5000] and [5000, 10000].
+			if out[0].StartMs != 0 || out[0].EndMs != 5000 || out[1].StartMs != 5000 || out[1].EndMs != 10000 {
+				t.Fatalf("expected proportional [0,5000]/[5000,10000], got %+v", out)
+			}
+		})
+	}
+
+	// Contrast: trailing punctuation inside a token ("第一句。") when the split IS at the
+	// normalized token boundary MUST still align cleanly via Tier 2 normalized match.
+	punctTokenWords := []provider.ASRWord{
+		{Text: "第一句。", StartMs: 100, EndMs: 4000},
+		{Text: "第二句", StartMs: 5000, EndMs: 9000},
+	}
+	rawPunctToken := db.TranscriptSegment{
+		StartMs:   0,
+		EndMs:     10000,
+		Text:      "第一句。第二句",
+		WordsJSON: mustWordsJSON(t, punctTokenWords),
+	}
+	outPunct, err := SplitSegmentTimestamps(rawPunctToken, []SplitPartInput{
+		{Text: "第一句。", SplitAnchor: "第一句"},
+		{Text: "第二句"},
+	})
+	if err != nil {
+		t.Fatalf("SplitSegmentTimestamps punct-token boundary: %v", err)
+	}
+	assertTimingInvariant(t, rawPunctToken, outPunct, 2)
+	if !outPunct[0].WordAligned || !outPunct[1].WordAligned || outPunct[0].EndMs != 4000 || outPunct[1].StartMs != 5000 {
+		t.Fatalf("expected exact normalized word boundary [100,4000]/[5000,9000], got %+v", outPunct)
+	}
+}

@@ -260,7 +260,7 @@ func findSplitWordBoundary(
 	if anchor != "" {
 		// Tier 1: exact substring match (case & punctuation preserved, whitespace ignored).
 		if exactNeedle := stripWhitespaceRunes(anchor); len(exactNeedle) > 0 {
-			if b, ok := matchRunesEndingBoundary(idx, idx.exactRunes, idx.exactWordStart, idx.exactWordEnd, exactNeedle, minExactStart, minB, maxB, expectedExactPos, expectedWordB); ok {
+			if b, ok, _ := matchRunesEndingBoundary(idx, idx.exactRunes, idx.exactWordEnd, exactNeedle, minExactStart, minB, maxB, expectedExactPos, expectedWordB); ok {
 				return b, true
 			}
 		}
@@ -269,8 +269,15 @@ func findSplitWordBoundary(
 		if len(normNeedle) == 0 {
 			return 0, false
 		}
-		if b, ok := matchRunesEndingBoundary(idx, idx.normRunes, idx.normWordStart, idx.normWordEnd, normNeedle, minNormStart, minB, maxB, expectedNormPos, expectedWordB); ok {
+		b, ok, hadNormHit := matchRunesEndingBoundary(idx, idx.normRunes, idx.normWordEnd, normNeedle, minNormStart, minB, maxB, expectedNormPos, expectedWordB)
+		if ok {
 			return b, true
+		}
+		// If the normalized anchor already exists in the word stream but every hit lands
+		// strictly inside a multi-character token (or outside [minB, maxB]), do not fuzzy-snap
+		// to another token's edge; fail word alignment so the whole segment falls back cleanly.
+		if hadNormHit {
+			return 0, false
 		}
 		// Tier 3: local fuzzy sliding-window match for minor ASR typos.
 		return matchFuzzyAnchorBoundary(idx, normNeedle, normalizeForAlignmentRunes(rightPart.Text), minNormStart, minB, maxB, expectedNormPos, expectedWordB)
@@ -287,146 +294,93 @@ func consumeTrailingPunctBoundary(idx wordSeqIndex, b, maxB int) int {
 	return b
 }
 
-func mapRuneEndToWordBoundary(idx wordSeqIndex, wordStart, wordEnd []int, matchEnd, minB, maxB int) (int, bool, bool) {
-	// Prefer exact word boundary first.
+func mapRuneEndToWordBoundary(idx wordSeqIndex, wordEnd []int, matchEnd, minB, maxB int) (int, bool) {
+	// Require an exact word boundary; never snap a mid-token split to an arbitrary
+	// phrase-token edge (which would shift a sub-segment out of its actual speech span).
 	for b := minB; b <= maxB; b++ {
 		if wordEnd[b-1] == matchEnd {
-			return consumeTrailingPunctBoundary(idx, b, maxB), true, true
+			return consumeTrailingPunctBoundary(idx, b, maxB), true
 		}
 	}
-	// Fallback: matchEnd fell strictly inside a multi-character word token;
-	// snap to the closer edge of that word if it lies within [minB, maxB].
-	for w := 0; w < len(wordStart); w++ {
-		if wordStart[w] < matchEnd && matchEnd < wordEnd[w] {
-			leftDist := matchEnd - wordStart[w]
-			rightDist := wordEnd[w] - matchEnd
-			var cand int
-			if rightDist <= leftDist {
-				cand = w + 1
-			} else {
-				cand = w
-			}
-			if cand < minB || cand > maxB {
-				alt := w + 1
-				if cand == w+1 {
-					alt = w
-				}
-				if alt >= minB && alt <= maxB {
-					cand = alt
-				} else {
-					return 0, false, false
-				}
-			}
-			return consumeTrailingPunctBoundary(idx, cand, maxB), false, true
-		}
-	}
-	return 0, false, false
+	return 0, false
 }
 
-func mapRuneStartToWordBoundary(idx wordSeqIndex, wordStart, wordEnd []int, matchStart, minB, maxB int) (int, bool, bool) {
+func mapRuneStartToWordBoundary(idx wordSeqIndex, wordStart []int, matchStart, minB, maxB int) (int, bool) {
 	for b := minB; b <= maxB; b++ {
 		if wordStart[b] == matchStart {
-			return consumeTrailingPunctBoundary(idx, b, maxB), true, true
+			return consumeTrailingPunctBoundary(idx, b, maxB), true
 		}
 	}
-	for w := 0; w < len(wordStart); w++ {
-		if wordStart[w] < matchStart && matchStart < wordEnd[w] {
-			leftDist := matchStart - wordStart[w]
-			rightDist := wordEnd[w] - matchStart
-			var cand int
-			if leftDist <= rightDist {
-				cand = w
-			} else {
-				cand = w + 1
-			}
-			if cand < minB || cand > maxB {
-				alt := w
-				if cand == w {
-					alt = w + 1
-				}
-				if alt >= minB && alt <= maxB {
-					cand = alt
-				} else {
-					return 0, false, false
-				}
-			}
-			return consumeTrailingPunctBoundary(idx, cand, maxB), false, true
-		}
-	}
-	return 0, false, false
+	return 0, false
 }
 
 func matchRunesEndingBoundary(
 	idx wordSeqIndex,
 	haystack []rune,
-	wordStart, wordEnd []int,
+	wordEnd []int,
 	needle []rune,
 	minStart, minB, maxB int,
 	expectedPos, expectedWordB float64,
-) (int, bool) {
+) (int, bool, bool) {
 	hits := findAllRuneSubslices(haystack, needle, minStart)
 	if len(hits) == 0 {
-		return 0, false
+		return 0, false, false
 	}
 
 	bestB := -1
-	bestExact := false
 	bestPosDist := math.Inf(1)
 	bestWordDist := math.Inf(1)
 	for _, startPos := range hits {
 		endPos := startPos + len(needle)
-		b, exactEdge, ok := mapRuneEndToWordBoundary(idx, wordStart, wordEnd, endPos, minB, maxB)
+		b, ok := mapRuneEndToWordBoundary(idx, wordEnd, endPos, minB, maxB)
 		if !ok {
 			continue
 		}
 		posDist := math.Abs(float64(wordEnd[b-1]) - expectedPos)
 		wordDist := math.Abs(float64(b) - expectedWordB)
 		if bestB < 0 ||
-			(exactEdge && !bestExact) ||
-			(exactEdge == bestExact && (posDist < bestPosDist-1e-9 || (math.Abs(posDist-bestPosDist) <= 1e-9 && (wordDist < bestWordDist-1e-9 || (math.Abs(wordDist-bestWordDist) <= 1e-9 && b < bestB))))) {
+			posDist < bestPosDist-1e-9 ||
+			(math.Abs(posDist-bestPosDist) <= 1e-9 && (wordDist < bestWordDist-1e-9 || (math.Abs(wordDist-bestWordDist) <= 1e-9 && b < bestB))) {
 			bestB = b
-			bestExact = exactEdge
 			bestPosDist = posDist
 			bestWordDist = wordDist
 		}
 	}
-	return bestB, bestB >= minB
+	return bestB, bestB >= minB, true
 }
 
 func matchRunesStartingBoundary(
 	idx wordSeqIndex,
 	haystack []rune,
-	wordStart, wordEnd []int,
+	wordStart []int,
 	needle []rune,
 	minStart, minB, maxB int,
 	expectedPos, expectedWordB float64,
-) (int, bool) {
+) (int, bool, bool) {
 	hits := findAllRuneSubslices(haystack, needle, minStart)
 	if len(hits) == 0 {
-		return 0, false
+		return 0, false, false
 	}
 
 	bestB := -1
-	bestExact := false
 	bestPosDist := math.Inf(1)
 	bestWordDist := math.Inf(1)
 	for _, startPos := range hits {
-		b, exactEdge, ok := mapRuneStartToWordBoundary(idx, wordStart, wordEnd, startPos, minB, maxB)
+		b, ok := mapRuneStartToWordBoundary(idx, wordStart, startPos, minB, maxB)
 		if !ok {
 			continue
 		}
 		posDist := math.Abs(float64(wordStart[b]) - expectedPos)
 		wordDist := math.Abs(float64(b) - expectedWordB)
 		if bestB < 0 ||
-			(exactEdge && !bestExact) ||
-			(exactEdge == bestExact && (posDist < bestPosDist-1e-9 || (math.Abs(posDist-bestPosDist) <= 1e-9 && (wordDist < bestWordDist-1e-9 || (math.Abs(wordDist-bestWordDist) <= 1e-9 && b < bestB))))) {
+			posDist < bestPosDist-1e-9 ||
+			(math.Abs(posDist-bestPosDist) <= 1e-9 && (wordDist < bestWordDist-1e-9 || (math.Abs(wordDist-bestWordDist) <= 1e-9 && b < bestB))) {
 			bestB = b
-			bestExact = exactEdge
 			bestPosDist = posDist
 			bestWordDist = wordDist
 		}
 	}
-	return bestB, bestB >= minB
+	return bestB, bestB >= minB, true
 }
 
 func matchFuzzyAnchorBoundary(
@@ -525,25 +479,37 @@ func matchAdjacentBoundary(
 	}
 
 	// Step 2: Single-side exact/normalized match (prefer side with >= 2 runes).
+	hadMidTokenNormHit := false
 	if len(leftTail) >= 2 {
 		if exactTail := tailRunes(stripWhitespaceRunes(leftText), maxBoundaryAnchorRunes); len(exactTail) >= 2 {
-			if b, ok := matchRunesEndingBoundary(idx, idx.exactRunes, idx.exactWordStart, idx.exactWordEnd, exactTail, minExactStart, minB, maxB, expectedExactPos, expectedWordB); ok {
+			if b, ok, _ := matchRunesEndingBoundary(idx, idx.exactRunes, idx.exactWordEnd, exactTail, minExactStart, minB, maxB, expectedExactPos, expectedWordB); ok {
 				return b, true
 			}
 		}
-		if b, ok := matchRunesEndingBoundary(idx, idx.normRunes, idx.normWordStart, idx.normWordEnd, leftTail, minNormStart, minB, maxB, expectedNormPos, expectedWordB); ok {
+		b, ok, hadHit := matchRunesEndingBoundary(idx, idx.normRunes, idx.normWordEnd, leftTail, minNormStart, minB, maxB, expectedNormPos, expectedWordB)
+		if ok {
 			return b, true
+		}
+		if hadHit {
+			hadMidTokenNormHit = true
 		}
 	}
 	if len(rightHead) >= 2 {
 		if exactHead := headRunes(stripWhitespaceRunes(rightText), maxBoundaryAnchorRunes); len(exactHead) >= 2 {
-			if b, ok := matchRunesStartingBoundary(idx, idx.exactRunes, idx.exactWordStart, idx.exactWordEnd, exactHead, minExactStart, minB, maxB, expectedExactPos, expectedWordB); ok {
+			if b, ok, _ := matchRunesStartingBoundary(idx, idx.exactRunes, idx.exactWordStart, exactHead, minExactStart, minB, maxB, expectedExactPos, expectedWordB); ok {
 				return b, true
 			}
 		}
-		if b, ok := matchRunesStartingBoundary(idx, idx.normRunes, idx.normWordStart, idx.normWordEnd, rightHead, minNormStart, minB, maxB, expectedNormPos, expectedWordB); ok {
+		b, ok, hadHit := matchRunesStartingBoundary(idx, idx.normRunes, idx.normWordStart, rightHead, minNormStart, minB, maxB, expectedNormPos, expectedWordB)
+		if ok {
 			return b, true
 		}
+		if hadHit {
+			hadMidTokenNormHit = true
+		}
+	}
+	if hadMidTokenNormHit {
+		return 0, false
 	}
 
 	// Step 3: Local fuzzy seam match across candidate word boundaries.
