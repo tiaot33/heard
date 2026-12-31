@@ -1313,8 +1313,8 @@ body {
 }
 
 .transcript-speaker-select {
-  min-width: 170px;
-  max-width: 280px;
+  min-width: 225px;
+  max-width: 340px;
 }
 
 .transcript-edit-lock-hint,

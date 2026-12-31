@@ -35,8 +35,9 @@ type SplitTranscriptPartInput struct {
 }
 
 type SplitTranscriptSegmentInput struct {
-	Parts       []SplitTranscriptPartInput `json:"parts"`
-	SplitAnchor string                     `json:"split_anchor,omitempty"`
+	Parts                     []SplitTranscriptPartInput `json:"parts"`
+	SplitAnchor               string                     `json:"split_anchor,omitempty"`
+	ExpectedTranscriptVersion string                     `json:"expected_transcript_version,omitempty"`
 }
 
 type SplitTranscriptSegmentPart struct {
@@ -293,6 +294,10 @@ func (s *Service) RestoreSessionRawTranscript(ctx context.Context, sessionID str
 		if err != nil {
 			return err
 		}
+		beforeVPHash, err := db.ComputeVoiceprintTranscriptHashTx(ctx, tx, sessionID)
+		if err != nil {
+			return err
+		}
 
 		dbRes, err := db.RestoreSessionRawTranscriptTx(ctx, tx, sessionID, aggregateSessionStatsCallback, nowStr)
 		if err != nil {
@@ -318,12 +323,24 @@ func (s *Service) RestoreSessionRawTranscript(ctx context.Context, sessionID str
 		if err != nil {
 			return err
 		}
+		afterVPHash, err := db.ComputeVoiceprintTranscriptHashTx(ctx, tx, sessionID)
+		if err != nil {
+			return err
+		}
 
 		var vpRes db.ResetSessionVoiceprintResult
 		if beforeSig != afterSig {
 			vpRes, err = db.ResetSessionVoiceprintAfterStructuralChangeTx(ctx, tx, sessionID, nowStr, db.ResetSessionVoiceprintOptions{
 				EnqueueNew: s.voiceprintEnabled(),
 			})
+			if err != nil {
+				return err
+			}
+		} else if beforeVPHash != afterVPHash {
+			// Text-only restore re-inserted rows with new autoincrement IDs, invalidating
+			// any in-flight voiceprint job's snapshot hash. Supersede and re-enqueue only
+			// when a voiceprint job is currently active so idle sessions avoid extra work.
+			vpRes, err = db.ReenqueueActiveVoiceprintAfterIDChurnTx(ctx, tx, sessionID, nowStr, s.voiceprintEnabled())
 			if err != nil {
 				return err
 			}
@@ -401,6 +418,15 @@ func (s *Service) EditTranscriptSegmentWithInput(ctx context.Context, sessionID 
 	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		if err := checkNoActiveNonVoiceprintJobTx(ctx, tx, sessionID, "editing transcript"); err != nil {
 			return err
+		}
+		if expectedVer := strings.TrimSpace(in.ExpectedTranscriptVersion); expectedVer != "" {
+			curVer, err := db.ComputeTranscriptVersionTx(ctx, tx, sessionID)
+			if err != nil {
+				return err
+			}
+			if curVer != expectedVer {
+				return fmt.Errorf("transcript structure changed since page load (expected version %q, got %q); refresh and retry: %w", expectedVer, curVer, ErrConflict)
+			}
 		}
 
 		var (
@@ -601,6 +627,15 @@ func (s *Service) SplitTranscriptSegment(ctx context.Context, sessionID string, 
 	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		if err := checkNoActiveNonVoiceprintJobTx(ctx, tx, sessionID, "splitting transcript segment"); err != nil {
 			return err
+		}
+		if expectedVer := strings.TrimSpace(in.ExpectedTranscriptVersion); expectedVer != "" {
+			curVer, err := db.ComputeTranscriptVersionTx(ctx, tx, sessionID)
+			if err != nil {
+				return err
+			}
+			if curVer != expectedVer {
+				return fmt.Errorf("transcript structure changed since page load (expected version %q, got %q); refresh and retry: %w", expectedVer, curVer, ErrConflict)
+			}
 		}
 
 		var (

@@ -1108,15 +1108,16 @@ type TranscriptEntry struct {
 }
 
 type TranscriptPageOutput struct {
-	SessionID  string                         `json:"session_id"`
-	StartedAt  string                         `json:"started_at,omitempty"`
-	Entries    []TranscriptEntry              `json:"entries"`
-	RawSources map[string]RawTranscriptSource `json:"raw_sources,omitempty"`
-	Page       int                            `json:"page"`
-	TotalPages int                            `json:"total_pages"`
-	HasMore    bool                           `json:"has_more"`
-	NextPage   *int                           `json:"next_page,omitempty"`
-	NextFromMs *int64                         `json:"next_from_ms,omitempty"`
+	SessionID         string                         `json:"session_id"`
+	StartedAt         string                         `json:"started_at,omitempty"`
+	Entries           []TranscriptEntry              `json:"entries"`
+	RawSources        map[string]RawTranscriptSource `json:"raw_sources,omitempty"`
+	TranscriptVersion string                         `json:"transcript_version,omitempty"`
+	Page              int                            `json:"page"`
+	TotalPages        int                            `json:"total_pages"`
+	HasMore           bool                           `json:"has_more"`
+	NextPage          *int                           `json:"next_page,omitempty"`
+	NextFromMs        *int64                         `json:"next_from_ms,omitempty"`
 }
 
 type transcriptSlice struct {
@@ -1624,15 +1625,21 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 		}
 	}
 
+	var transcriptVersion string
+	if in.IncludeRawSources {
+		transcriptVersion = db.ComputeTranscriptVersionFromSegments(segs)
+	}
+
 	pageNum := targetPageIdx + 1
 	out := TranscriptPageOutput{
-		SessionID:  sessionID,
-		StartedAt:  sess.StartedAt,
-		Entries:    entries,
-		RawSources: rawSources,
-		Page:       pageNum,
-		TotalPages: totalPages,
-		HasMore:    pageNum < totalPages,
+		SessionID:         sessionID,
+		StartedAt:         sess.StartedAt,
+		Entries:           entries,
+		RawSources:        rawSources,
+		TranscriptVersion: transcriptVersion,
+		Page:              pageNum,
+		TotalPages:        totalPages,
+		HasMore:           pageNum < totalPages,
 	}
 	if out.HasMore {
 		nextPage := pageNum + 1

@@ -3514,6 +3514,48 @@ func ComputeSessionStructureSignatureTx(ctx context.Context, tx *sql.Tx, session
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// ComputeTranscriptVersionFromSegments produces a compact deterministic version
+// token over active (id, seq) pairs so Web manual edits and splits can detect
+// stale seq addresses after a concurrent split or restore.
+func ComputeTranscriptVersionFromSegments(segs []TranscriptSegment) string {
+	h := sha256.New()
+	for _, seg := range segs {
+		fmt.Fprintf(h, "%d:%d\n", seg.ID, seg.Seq)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// ComputeTranscriptVersionTx computes the active (id, seq) version token inside
+// an existing SQLite transaction.
+func ComputeTranscriptVersionTx(ctx context.Context, tx *sql.Tx, sessionID string) (string, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, seq
+		FROM transcript_segments
+		WHERE session_id = ?
+		ORDER BY seq ASC, id ASC
+	`, sessionID)
+	if err != nil {
+		return "", fmt.Errorf("query transcript segments for version (%s): %w", sessionID, err)
+	}
+	defer rows.Close()
+
+	h := sha256.New()
+	for rows.Next() {
+		var (
+			id  int64
+			seq int
+		)
+		if err := rows.Scan(&id, &seq); err != nil {
+			return "", fmt.Errorf("scan transcript segment for version: %w", err)
+		}
+		fmt.Fprintf(h, "%d:%d\n", id, seq)
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("iterate transcript segments for version: %w", err)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16], nil
+}
+
 // GetRawSegmentsByIDs fetches raw_transcript_segments by IDs (optionally scoped
 // to sessionID when non-empty) and returns them keyed by raw segment ID.
 func (s *Store) GetRawSegmentsByIDs(ctx context.Context, sessionID string, ids []int64) (map[int64]TranscriptSegment, error) {

@@ -71,8 +71,9 @@ func (h *Handler) handleEditTranscriptSegment(w http.ResponseWriter, r *http.Req
 		return
 	}
 	var payload struct {
-		CorrectedText jsontext.Value `json:"corrected_text"`
-		SpeakerLabel  jsontext.Value `json:"speaker_label"`
+		CorrectedText             jsontext.Value `json:"corrected_text"`
+		SpeakerLabel              jsontext.Value `json:"speaker_label"`
+		ExpectedTranscriptVersion jsontext.Value `json:"expected_transcript_version"`
 	}
 	if err := json.Unmarshal(raw, &payload, json.RejectUnknownMembers(true)); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid transcript edit body")
@@ -108,6 +109,16 @@ func (h *Handler) handleEditTranscriptSegment(w http.ResponseWriter, r *http.Req
 		}
 		in.SpeakerLabel = &speakerLabel
 	}
+	if len(payload.ExpectedTranscriptVersion) > 0 {
+		if payload.ExpectedTranscriptVersion.Kind() != '"' {
+			writeError(w, http.StatusBadRequest, "expected_transcript_version must be a string")
+			return
+		}
+		if err := json.Unmarshal(payload.ExpectedTranscriptVersion, &in.ExpectedTranscriptVersion); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid expected_transcript_version")
+			return
+		}
+	}
 
 	out, err := h.appSvc.EditTranscriptSegmentWithInput(r.Context(), sessionID, seq, in)
 	if err != nil {
@@ -136,8 +147,9 @@ func (h *Handler) handleSplitTranscriptSegment(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var payload struct {
-		Parts       jsontext.Value `json:"parts"`
-		SplitAnchor jsontext.Value `json:"split_anchor"`
+		Parts                     jsontext.Value `json:"parts"`
+		SplitAnchor               jsontext.Value `json:"split_anchor"`
+		ExpectedTranscriptVersion jsontext.Value `json:"expected_transcript_version"`
 	}
 	if err := json.Unmarshal(raw, &payload, json.RejectUnknownMembers(true)); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid transcript split body")
@@ -201,9 +213,22 @@ func (h *Handler) handleSplitTranscriptSegment(w http.ResponseWriter, r *http.Re
 		}
 	}
 
+	var expectedVersion string
+	if len(payload.ExpectedTranscriptVersion) > 0 {
+		if payload.ExpectedTranscriptVersion.Kind() != '"' {
+			writeError(w, http.StatusBadRequest, "expected_transcript_version must be a string")
+			return
+		}
+		if err := json.Unmarshal(payload.ExpectedTranscriptVersion, &expectedVersion); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid expected_transcript_version")
+			return
+		}
+	}
+
 	out, err := h.appSvc.SplitTranscriptSegment(r.Context(), sessionID, seq, service.SplitTranscriptSegmentInput{
-		Parts:       parts,
-		SplitAnchor: splitAnchor,
+		Parts:                     parts,
+		SplitAnchor:               splitAnchor,
+		ExpectedTranscriptVersion: expectedVersion,
 	})
 	if err != nil {
 		h.writeServiceError(w, "split transcript segment", err)

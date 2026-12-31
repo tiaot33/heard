@@ -190,6 +190,9 @@
     transcriptStartedAt: "",
     transcriptEntries: [],
     transcriptRawSources: {},
+    transcriptVersion: "",
+    transcriptMutating: false,
+    transcriptMutSeq: 0,
     highlightTranscriptMs: null,
     highlightTranscriptSeq: null,
     showAllCorrectionDiffs: false,
@@ -1074,6 +1077,9 @@
     if (restoreRawConfirm) restoreRawConfirm.classList.add("hidden");
     const restoreRawBtn = $("detail-restore-raw-btn");
     if (restoreRawBtn) restoreRawBtn.classList.add("hidden");
+    state.transcriptVersion = "";
+    state.transcriptMutating = false;
+    state.transcriptMutSeq += 1;
     const echoBanner = $("detail-echo-banner");
     if (echoBanner) echoBanner.classList.add("hidden");
     const dupSec = $("detail-duplicate-sessions-section");
@@ -1734,6 +1740,9 @@
     state.transcriptStartedAt = "";
     state.transcriptEntries = [];
     state.transcriptRawSources = {};
+    state.transcriptVersion = "";
+    state.transcriptMutating = false;
+    state.transcriptMutSeq += 1;
     state.highlightTranscriptMs = hasFromMs ? Math.max(0, Number(options.fromMs) || 0) : null;
     state.highlightTranscriptSeq = hasFromSeq ? options.fromSeq : null;
     state.showAllCorrectionDiffs = false;
@@ -2202,7 +2211,36 @@
     );
     const show = Boolean(detail && detail.status === "done" && detail.has_raw_transcript && hasMods);
     btn.classList.toggle("hidden", !show);
-    btn.disabled = !show;
+    btn.disabled = !show || state.transcriptMutating;
+  }
+
+  function setTranscriptMutating(busy) {
+    state.transcriptMutating = Boolean(busy);
+    const listEl = $("detail-transcript");
+    if (listEl && typeof listEl.querySelectorAll === "function") {
+      listEl.querySelectorAll(".transcript-edit-btn").forEach((btn) => {
+        if (btn.dataset && btn.dataset.truncated === "1") {
+          btn.disabled = true;
+          return;
+        }
+        btn.disabled = state.transcriptMutating;
+      });
+    }
+    const rerunBar = $("detail-rerun-bar");
+    const detail = state.selectedSessionDetail;
+    const canRerun = Boolean(detail && detail.status === "done");
+    if (rerunBar && typeof rerunBar.querySelectorAll === "function") {
+      rerunBar.querySelectorAll("[data-rerun-stage]").forEach((btn) => {
+        btn.disabled = !canRerun || state.transcriptMutating;
+      });
+    }
+    const restoreConfirmBtn = $("detail-restore-raw-confirm-btn");
+    if (restoreConfirmBtn) restoreConfirmBtn.disabled = state.transcriptMutating;
+    const prevBtn = $("transcript-prev");
+    if (prevBtn) prevBtn.disabled = state.transcriptMutating || state.transcriptPage <= 1;
+    const nextBtn = $("transcript-next");
+    if (nextBtn) nextBtn.disabled = state.transcriptMutating || state.transcriptPage >= state.transcriptTotalPages;
+    updateRestoreRawButton(detail);
   }
 
   function renderDetailRerunBar(detail) {
@@ -2220,7 +2258,7 @@
     }
     if (typeof bar.querySelectorAll === "function") {
       bar.querySelectorAll("[data-rerun-stage]").forEach((btn) => {
-        btn.disabled = !canRerun;
+        btn.disabled = !canRerun || state.transcriptMutating;
       });
     }
     updateRestoreRawButton(detail);
@@ -2228,7 +2266,7 @@
 
   function handleRerunStageButtonClick(stage, triggerBtn) {
     const detail = state.selectedSessionDetail;
-    if (!state.token || !detail || detail.session_id !== state.selectedSessionId || detail.status !== "done") {
+    if (state.transcriptMutating || !state.token || !detail || detail.session_id !== state.selectedSessionId || detail.status !== "done") {
       return;
     }
     if (stage === "correct" && detail.has_manual_edits) {
@@ -2272,16 +2310,15 @@
 
   async function handleConfirmRestoreRaw() {
     const detail = state.selectedSessionDetail;
-    if (!state.token || !detail || detail.session_id !== state.selectedSessionId) {
+    if (state.transcriptMutating || !state.token || !detail || detail.session_id !== state.selectedSessionId) {
       return;
     }
     const targetSessionId = detail.session_id;
+    const mutSeq = ++state.transcriptMutSeq;
     const confirmBtn = $("detail-restore-raw-confirm-btn");
     const cancelBtn = $("detail-restore-raw-cancel-btn");
-    const triggerBtn = $("detail-restore-raw-btn");
-    if (confirmBtn) confirmBtn.disabled = true;
+    setTranscriptMutating(true);
     if (cancelBtn) cancelBtn.disabled = true;
-    if (triggerBtn) triggerBtn.disabled = true;
     showAlert("");
     try {
       await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSessionId)}/transcript/restore-raw`, {
@@ -2301,11 +2338,11 @@
       if (!state.token) return;
       showAlert(`还原原始转写失败：${err.message}`);
     } finally {
-      if (confirmBtn) confirmBtn.disabled = false;
-      if (cancelBtn) cancelBtn.disabled = false;
-      if (triggerBtn && state.selectedSessionDetail && state.selectedSessionDetail.session_id === targetSessionId) {
-        updateRestoreRawButton(state.selectedSessionDetail);
+      if (state.transcriptMutSeq === mutSeq) {
+        setTranscriptMutating(false);
       }
+      if (confirmBtn && !state.transcriptMutating) confirmBtn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
     }
   }
 
@@ -3327,14 +3364,19 @@
         const disabledBtn = el("button", "transcript-edit-btn", "纠错");
         disabledBtn.type = "button";
         disabledBtn.disabled = true;
+        disabledBtn.dataset.truncated = "1";
         disabledBtn.title = "超长句在本页被分页截断，已禁用内联改字与拆句以防止丢失另一半台词";
         spLine.appendChild(disabledBtn);
         spLine.appendChild(el("span", "transcript-truncated-hint", "分页截断片段不可内联编辑/拆句"));
       } else if (canEditSeg && !isEditingSeg && !isSplittingSeg) {
         const editSegBtn = el("button", "transcript-edit-btn", "纠错");
         editSegBtn.type = "button";
-        editSegBtn.title = "修改校对文本、调整说话人或在光标处拆分句子（不篡改不可变原始底稿）";
+        editSegBtn.disabled = state.transcriptMutating;
+        editSegBtn.title = state.transcriptMutating
+          ? "当前逐字稿变更正在保存并刷新，请稍候"
+          : "修改校对文本、调整说话人或在光标处拆分句子（不篡改不可变原始底稿）";
         editSegBtn.addEventListener("click", () => {
+          if (state.transcriptMutating) return;
           state.editingTranscriptSeq = entry.seq;
           state.splittingTranscriptState = null;
           renderTranscriptEntries();
@@ -3394,6 +3436,7 @@
 
         splitBox.addEventListener("submit", async (e) => {
           e.preventDefault();
+          if (state.transcriptMutating) return;
           const p0Text = partControls[0].ta.value.trim();
           const p1Text = partControls[1].ta.value.trim();
           const p0Spk = partControls[0].spSel.value;
@@ -3402,6 +3445,9 @@
             showAlert("拆分后的两段文本均不能为空。");
             return;
           }
+          const targetSessionId = state.selectedSessionId;
+          const mutSeq = ++state.transcriptMutSeq;
+          setTranscriptMutating(true);
           confirmSplitBtn.disabled = true;
           backBtn.disabled = true;
           cancelSplitBtn.disabled = true;
@@ -3416,14 +3462,18 @@
             if (splitState.splitAnchor) {
               payload.split_anchor = splitState.splitAnchor;
             }
+            if (state.transcriptVersion) {
+              payload.expected_transcript_version = state.transcriptVersion;
+            }
             await apiFetch(
-              `/api/v1/sessions/${encodeURIComponent(state.selectedSessionId)}/transcript/${encodeURIComponent(String(entry.seq))}/split`,
+              `/api/v1/sessions/${encodeURIComponent(targetSessionId)}/transcript/${encodeURIComponent(String(entry.seq))}/split`,
               {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(payload),
               }
             );
+            if (!state.token || state.selectedSessionId !== targetSessionId) return;
             state.splittingTranscriptState = null;
             state.editingTranscriptSeq = null;
             await refreshSelectedSessionAndTranscript({ page: state.transcriptPage });
@@ -3433,6 +3483,10 @@
             backBtn.disabled = false;
             cancelSplitBtn.disabled = false;
             showAlert(`拆句失败：${err.message}`);
+          } finally {
+            if (state.transcriptMutSeq === mutSeq) {
+              setTranscriptMutating(false);
+            }
           }
         });
 
@@ -3513,6 +3567,7 @@
 
         editForm.addEventListener("submit", async (e) => {
           e.preventDefault();
+          if (state.transcriptMutating) return;
           const nextText = input.value.trim();
           if (!nextText) {
             showAlert("校对文本不能为空。");
@@ -3530,19 +3585,24 @@
           const bodyPayload = {};
           if (textChanged) bodyPayload.corrected_text = nextText;
           if (speakerChanged) bodyPayload.speaker_label = selectedSpeaker;
+          if (state.transcriptVersion) bodyPayload.expected_transcript_version = state.transcriptVersion;
+          const targetSessionId = state.selectedSessionId;
+          const mutSeq = ++state.transcriptMutSeq;
+          setTranscriptMutating(true);
           saveSegBtn.disabled = true;
           splitTriggerBtn.disabled = true;
           cancelSegBtn.disabled = true;
           showAlert("");
           try {
             await apiFetch(
-              `/api/v1/sessions/${encodeURIComponent(state.selectedSessionId)}/transcript/${encodeURIComponent(String(entry.seq))}`,
+              `/api/v1/sessions/${encodeURIComponent(targetSessionId)}/transcript/${encodeURIComponent(String(entry.seq))}`,
               {
                 method: "PATCH",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(bodyPayload),
               }
             );
+            if (!state.token || state.selectedSessionId !== targetSessionId) return;
             state.editingTranscriptSeq = null;
             await refreshSelectedSessionAndTranscript({ page: state.transcriptPage });
             showAlert(
@@ -3556,6 +3616,10 @@
             splitTriggerBtn.disabled = isLeftLocked || segDurMs < 2;
             cancelSegBtn.disabled = false;
             showAlert(`保存逐字稿校对失败：${err.message}`);
+          } finally {
+            if (state.transcriptMutSeq === mutSeq) {
+              setTranscriptMutating(false);
+            }
           }
         });
         actions.appendChild(saveSegBtn);
@@ -3606,12 +3670,13 @@
       state.transcriptStartedAt = (data && data.started_at) || "";
       state.transcriptEntries = Array.isArray(data.entries) ? data.entries : [];
       state.transcriptRawSources = (data && data.raw_sources && typeof data.raw_sources === "object") ? data.raw_sources : {};
+      state.transcriptVersion = (data && typeof data.transcript_version === "string") ? data.transcript_version : "";
 
       $("transcript-page-info").textContent = state.transcriptTotalPages > 0
         ? `第 ${state.transcriptPage} / ${state.transcriptTotalPages} 页`
         : "共 0 页";
-      $("transcript-prev").disabled = state.transcriptPage <= 1;
-      $("transcript-next").disabled = !data.has_more;
+      $("transcript-prev").disabled = state.transcriptMutating || state.transcriptPage <= 1;
+      $("transcript-next").disabled = state.transcriptMutating || !data.has_more;
 
       const shouldScroll = state.highlightTranscriptSeq !== null || state.highlightTranscriptMs !== null;
       renderTranscriptEntries({ scrollToHighlight: shouldScroll });
@@ -7913,12 +7978,12 @@
       renderTranscriptEntries();
     });
     $("transcript-prev").addEventListener("click", () => {
-      if (state.selectedSessionId && state.transcriptPage > 1) {
+      if (!state.transcriptMutating && state.selectedSessionId && state.transcriptPage > 1) {
         loadTranscriptPage(state.selectedSessionId, state.transcriptPage - 1);
       }
     });
     $("transcript-next").addEventListener("click", () => {
-      if (state.selectedSessionId && state.transcriptPage < state.transcriptTotalPages) {
+      if (!state.transcriptMutating && state.selectedSessionId && state.transcriptPage < state.transcriptTotalPages) {
         loadTranscriptPage(state.selectedSessionId, state.transcriptPage + 1);
       }
     });

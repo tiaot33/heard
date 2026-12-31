@@ -825,8 +825,8 @@ func TestMCPGetTranscriptPageDoesNotLeakRawSources(t *testing.T) {
 		t.Fatalf("get_transcript_page InputSchema leaked include_raw_sources: %s", string(inSchemaBytes))
 	}
 	outSchemaBytes, _ := json.Marshal(transcriptTool.OutputSchema)
-	if strings.Contains(string(outSchemaBytes), "raw_sources") {
-		t.Fatalf("get_transcript_page OutputSchema leaked raw_sources: %s", string(outSchemaBytes))
+	if strings.Contains(string(outSchemaBytes), "raw_sources") || strings.Contains(string(outSchemaBytes), "transcript_version") {
+		t.Fatalf("get_transcript_page OutputSchema leaked HTTP-only field: %s", string(outSchemaBytes))
 	}
 
 	pageRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
@@ -838,8 +838,8 @@ func TestMCPGetTranscriptPageDoesNotLeakRawSources(t *testing.T) {
 	}
 	for _, c := range pageRes.Content {
 		if tc, ok := c.(*sdkmcp.TextContent); ok {
-			if strings.Contains(tc.Text, "raw_sources") || strings.Contains(tc.Text, "原始整句不应泄漏进MCP响应体") {
-				t.Fatalf("MCP get_transcript_page response leaked raw_sources: %s", tc.Text)
+			if strings.Contains(tc.Text, "raw_sources") || strings.Contains(tc.Text, "transcript_version") || strings.Contains(tc.Text, "原始整句不应泄漏进MCP响应体") {
+				t.Fatalf("MCP get_transcript_page response leaked HTTP-only field: %s", tc.Text)
 			}
 		}
 	}

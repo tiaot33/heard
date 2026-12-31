@@ -581,6 +581,182 @@ func TestSplitBothPartsNewSpeakerAndMultiChunkNamespace(t *testing.T) {
 	}
 }
 
+func TestStaleTranscriptVersionRejectedAfterSplit(t *testing.T) {
+	ctx := t.Context()
+	ts, store, _, _, _, _ := setupRefinementHTTPTest(t)
+	nowStr := db.FormatTimestamp(time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC))
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+			VALUES ('s-ver', '版本冲突测试', 'meeting', 'offline_bean', ?, ?, 10000, 'a-ver', 'done', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, asr_done, correction_done, created_at)
+			VALUES ('a-ver', 's-ver', 'primary', 'offline_bean', 'mono_mixed', 'wav', 'sha-ver', 1024, 'archive/ver.wav', '{}', ?, ?, 10000, 1, 1, ?)
+		`, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at)
+			VALUES
+				('s-ver', 'a-ver', 0, 'spk_0', 'mixed', 0, 4000, '甲方预算乙方排期', '', 0.9, ?),
+				('s-ver', 'a-ver', 1, 'spk_0', 'mixed', 4000, 8000, '第二句需要改字', '', 0.9, ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed s-ver: %v", err)
+	}
+
+	// Load initial page with include_raw_sources=true to capture transcript_version.
+	pageResp := doAuthJSONRequest(t, http.MethodGet, ts.URL+"/api/v1/sessions/s-ver/transcript?page=1&include_raw_sources=true", nil)
+	var page service.TranscriptPageOutput
+	_ = json.UnmarshalRead(pageResp.Body, &page)
+	_ = pageResp.Body.Close()
+	if page.TranscriptVersion == "" {
+		t.Fatal("expected non-empty transcript_version when include_raw_sources=true")
+	}
+
+	// Split seq=0 using current transcript_version -> succeeds and reindexes seq=1 to seq=2.
+	splitResp := doAuthJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/sessions/s-ver/transcript/0/split", map[string]any{
+		"parts": []map[string]any{
+			{"text": "甲方预算", "speaker_label": "spk_0"},
+			{"text": "乙方排期", "speaker_label": "__new__"},
+		},
+		"expected_transcript_version": page.TranscriptVersion,
+	})
+	if splitResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(splitResp.Body)
+		_ = splitResp.Body.Close()
+		t.Fatalf("split with valid version status = %d (%s)", splitResp.StatusCode, string(b))
+	}
+	_ = splitResp.Body.Close()
+
+	// Stale PATCH targeting old seq=1 with pre-split transcript_version MUST return 409 Conflict
+	// and MUST NOT corrupt the newly created split child at seq=1!
+	stalePatch := doAuthJSONRequest(t, http.MethodPatch, ts.URL+"/api/v1/sessions/s-ver/transcript/1", map[string]any{
+		"corrected_text":              "第二句已修正",
+		"expected_transcript_version": page.TranscriptVersion,
+	})
+	_ = stalePatch.Body.Close()
+	if stalePatch.StatusCode != http.StatusConflict {
+		t.Fatalf("stale PATCH status = %d, want 409 Conflict", stalePatch.StatusCode)
+	}
+
+	// Stale split with pre-split transcript_version MUST also return 409 Conflict.
+	staleSplit := doAuthJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/sessions/s-ver/transcript/1/split", map[string]any{
+		"parts": []map[string]any{
+			{"text": "乙", "speaker_label": "spk_0"},
+			{"text": "方排期", "speaker_label": "spk_0"},
+		},
+		"expected_transcript_version": page.TranscriptVersion,
+	})
+	_ = staleSplit.Body.Close()
+	if staleSplit.StatusCode != http.StatusConflict {
+		t.Fatalf("stale split status = %d, want 409 Conflict", staleSplit.StatusCode)
+	}
+
+	segs, err := store.ListTranscriptSegments(ctx, "s-ver")
+	if err != nil || len(segs) != 3 {
+		t.Fatalf("ListTranscriptSegments = (%+v, %v)", segs, err)
+	}
+	if segs[1].Text != "乙方排期" || segs[1].CorrectedText != "" || segs[2].Text != "第二句需要改字" {
+		t.Fatalf("stale PATCH corrupted split child: %+v", segs)
+	}
+}
+
+func TestTextOnlyRestoreWithInFlightVoiceprintReenqueuesAndIdleRestoreDoesNot(t *testing.T) {
+	ctx := t.Context()
+	ts, store, _, _, cancelledLeases, wakeCount := setupRefinementHTTPTest(t)
+	now := time.Date(2026, 12, 31, 12, 10, 0, 0, time.UTC)
+	nowStr := db.FormatTimestamp(now)
+
+	// Seed 2 sessions with raw baseline and text-only edits:
+	// - s-vp-active: has an in-flight processing voiceprint job
+	// - s-vp-idle: has NO active voiceprint job
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		for _, sid := range []string{"s-vp-active", "s-vp-idle"} {
+			aid := "a-" + sid
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+				VALUES (?, ?, 'meeting', 'offline_bean', ?, ?, 8000, ?, 'done', ?, ?)
+			`, sid, sid, nowStr, nowStr, aid, nowStr, nowStr); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, asr_done, correction_done, created_at)
+				VALUES (?, ?, 'primary', 'offline_bean', 'mono_mixed', 'wav', ?, 1024, 'archive/vp.wav', '{}', ?, ?, 8000, 1, 1, ?)
+			`, aid, sid, "sha-"+sid, nowStr, nowStr, nowStr); err != nil {
+				return err
+			}
+			rawRes, err := tx.ExecContext(ctx, `
+				INSERT INTO raw_transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, words_json, created_at)
+				VALUES (?, ?, 0, 'spk_0', 'mixed', 0, 8000, '原始文字内容', 0.95, '', ?)
+			`, sid, aid, nowStr)
+			if err != nil {
+				return err
+			}
+			rawID, _ := rawRes.LastInsertId()
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, words_json, source_raw_id, refinement_kind, manual_edited, created_at)
+				VALUES (?, ?, 0, 'spk_0', 'mixed', 0, 8000, '原始文字内容', '手工改字内容', 0.95, '', ?, '', 1, ?)
+			`, sid, aid, rawID, nowStr); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, lease_token, lease_until, attempts, max_attempts, created_at, updated_at)
+			VALUES ('job-vp-inflight', 's-vp-active', 'a-s-vp-active', 'voiceprint', 'processing', 'extracting', 'lease-vp-inflight', '2099-01-01T00:00:00Z', 1, 3, ?, ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed vp restore sessions: %v", err)
+	}
+
+	// Case 1: Idle session text-only restore must NOT trigger needless voiceprint churn.
+	rIdle := doAuthJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/sessions/s-vp-idle/transcript/restore-raw", map[string]any{})
+	if rIdle.StatusCode != http.StatusOK {
+		t.Fatalf("idle restore status = %d", rIdle.StatusCode)
+	}
+	var idleOut service.RestoreSessionRawOutput
+	_ = json.UnmarshalRead(rIdle.Body, &idleOut)
+	_ = rIdle.Body.Close()
+	if idleOut.VoiceprintEnqueued || *wakeCount != 0 || len(*cancelledLeases) != 0 {
+		t.Fatalf("idle text-only restore should not enqueue voiceprint: out=%+v wake=%d cancelled=%+v", idleOut, *wakeCount, *cancelledLeases)
+	}
+
+	// Case 2: In-flight voiceprint session text-only restore MUST supersede the stale job,
+	// cancel its lease, enqueue a replacement voiceprint job, and wake the worker!
+	rAct := doAuthJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/sessions/s-vp-active/transcript/restore-raw", map[string]any{})
+	if rAct.StatusCode != http.StatusOK {
+		t.Fatalf("active restore status = %d", rAct.StatusCode)
+	}
+	var actOut service.RestoreSessionRawOutput
+	_ = json.UnmarshalRead(rAct.Body, &actOut)
+	_ = rAct.Body.Close()
+	if !actOut.VoiceprintEnqueued || *wakeCount != 1 || len(*cancelledLeases) != 1 || (*cancelledLeases)[0].JobID != "job-vp-inflight" {
+		t.Fatalf("in-flight voiceprint must be superseded and replaced on text-only restore: out=%+v wake=%d cancelled=%+v", actOut, *wakeCount, *cancelledLeases)
+	}
+
+	var oldStatus, oldStage string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT status, stage FROM jobs WHERE id = 'job-vp-inflight'`).Scan(&oldStatus, &oldStage); err != nil {
+		t.Fatalf("query old voiceprint job: %v", err)
+	}
+	if oldStatus != "done" || oldStage != "superseded" {
+		t.Fatalf("old voiceprint job = (%s/%s), want done/superseded", oldStatus, oldStage)
+	}
+	var queuedCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE session_id = 's-vp-active' AND job_type = 'voiceprint' AND status = 'queued'`).Scan(&queuedCount); err != nil || queuedCount != 1 {
+		t.Fatalf("expected 1 replacement queued voiceprint job, got count=%d err=%v", queuedCount, err)
+	}
+}
+
 func TestMonoTrackForbidsLiteralSelfAndLegacyRestoreIsIdempotent(t *testing.T) {
 	ctx := t.Context()
 	ts, store, _, _, _, _ := setupRefinementHTTPTest(t)

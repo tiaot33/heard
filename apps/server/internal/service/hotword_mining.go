@@ -53,8 +53,9 @@ func (s *Service) IgnoreHotwordSuggestion(ctx context.Context, term string) erro
 }
 
 type EditTranscriptSegmentInput struct {
-	CorrectedText *string
-	SpeakerLabel  *string
+	CorrectedText             *string
+	SpeakerLabel              *string
+	ExpectedTranscriptVersion string
 }
 
 type EditTranscriptSegmentOutput struct {
