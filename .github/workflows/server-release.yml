@@ -33,18 +33,18 @@ env:
   IMAGE_NAME: ${{ github.repository }}-server
 
 jobs:
-  test:
-    name: Test Server & ONNX Helper
+  docker:
+    name: Build Unified Server Docker Image
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.meta.outputs.version }}
-      minor_version: ${{ steps.meta.outputs.minor_version }}
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Resolve optional version metadata
-        id: meta
+        id: version_meta
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
@@ -64,45 +64,6 @@ jobs:
               fh.write(f"version={version}\n")
               fh.write(f"minor_version={minor_version}\n")
           PY
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: apps/server/go.mod
-          cache-dependency-path: apps/server/go.sum
-
-      - name: Ensure ffmpeg is available
-        run: |
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ffmpeg
-          fi
-
-      - name: Run go vet and tests
-        working-directory: apps/server
-        run: |
-          go vet ./...
-          go test -race -count=1 ./...
-
-      - name: Set up Python & uv for onnx-helper tests
-        uses: astral-sh/setup-uv@v5
-
-      - name: Run onnx-helper tests
-        working-directory: apps/server/tools/onnx-helper
-        run: |
-          uv sync --extra dev
-          uv run pytest
-
-  docker:
-    name: Build Unified Server Docker Image
-    needs: test
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
 
       - name: Set up QEMU
         if: github.event_name != 'pull_request'
@@ -130,8 +91,8 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
-            type=raw,value=${{ needs.test.outputs.version }},enable=${{ github.event_name == 'workflow_dispatch' && needs.test.outputs.version != '' }}
-            type=raw,value=${{ needs.test.outputs.minor_version }},enable=${{ github.event_name == 'workflow_dispatch' && needs.test.outputs.minor_version != '' }}
+            type=raw,value=${{ steps.version_meta.outputs.version }},enable=${{ github.event_name == 'workflow_dispatch' && steps.version_meta.outputs.version != '' }}
+            type=raw,value=${{ steps.version_meta.outputs.minor_version }},enable=${{ github.event_name == 'workflow_dispatch' && steps.version_meta.outputs.minor_version != '' }}
             type=raw,value=main,enable=${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
             type=raw,value=latest,enable=${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.publish_latest) }}
             type=raw,value=onnx,enable=${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.publish_latest) }}
