@@ -27,6 +27,7 @@ export class ApiClientError extends Error {
 }
 
 let inMemoryToken = "";
+let authGeneration = 0;
 let unauthorizedListener: ((err: ApiClientError) => void) | null = null;
 
 function safeStorage(kind: "local" | "session"): Storage | null {
@@ -59,13 +60,14 @@ export function getStoredToken(): string {
 
 export function saveStoredToken(token: string, remember: boolean): void {
   const trimmed = token.trim();
-  inMemoryToken = trimmed;
-  const local = safeStorage("local");
-  const session = safeStorage("session");
   if (!trimmed) {
     clearStoredToken();
     return;
   }
+  authGeneration += 1;
+  inMemoryToken = trimmed;
+  const local = safeStorage("local");
+  const session = safeStorage("session");
   if (remember) {
     local?.setItem(TOKEN_STORAGE_KEY, trimmed);
     local?.setItem(REMEMBER_STORAGE_KEY, "1");
@@ -78,6 +80,7 @@ export function saveStoredToken(token: string, remember: boolean): void {
 }
 
 export function clearStoredToken(): void {
+  authGeneration += 1;
   inMemoryToken = "";
   const local = safeStorage("local");
   const session = safeStorage("session");
@@ -134,6 +137,7 @@ export async function apiRequest<T>(
   options: ApiRequestOptions = {},
 ): Promise<T> {
   const token = (options.token ?? getStoredToken()).trim();
+  const requestGeneration = authGeneration;
   const headers = new Headers(options.headers);
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
@@ -187,7 +191,14 @@ export async function apiRequest<T>(
       resp.status,
       rawMsg,
     );
-    if (resp.status === 401 && !options.suppressUnauthorizedEvent && unauthorizedListener) {
+    if (
+      resp.status === 401 &&
+      !options.suppressUnauthorizedEvent &&
+      unauthorizedListener &&
+      requestGeneration === authGeneration &&
+      token !== "" &&
+      token === getStoredToken()
+    ) {
       unauthorizedListener(apiErr);
     }
     throw apiErr;

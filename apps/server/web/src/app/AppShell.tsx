@@ -729,30 +729,49 @@ export function AppShell({ children }: AppShellProps) {
 
         {/* Settings & Ops 4-item Secondary Horizontal Navigation Bar */}
         {inSettingsWorkspace ? (
-          <nav
-            aria-label="系统设置与运维二级导航"
-            className="heard-scroll flex h-11 shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--color-separator)] bg-[var(--color-surface-wash)] px-3.5 md:px-6"
-          >
-            {SETTINGS_WORKSPACE_TABS.map((tab) => {
-              const active = state.route === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  data-active={active ? "true" : "false"}
-                  aria-current={active ? "page" : undefined}
-                  onClick={() => void navigate({ route: tab.id })}
-                  className={cn(
-                    "heard-subtab inline-flex h-11 shrink-0 items-center gap-1.5 border-0 bg-transparent px-3 text-[13px] font-medium text-[var(--color-text-secondary)] transition-colors duration-150 hover:text-[var(--color-text)] cursor-pointer",
-                    active && "font-semibold text-[var(--color-text)]",
-                  )}
-                >
-                  {settingsTabIcon(tab.id)}
-                  <span>{tab.label}</span>
-                </button>
-              );
-            })}
-          </nav>
+          <>
+            <nav
+              aria-label="系统设置与运维二级导航"
+              className="heard-scroll flex h-11 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-[var(--color-separator)] bg-[var(--color-surface-wash)] px-2.5 md:gap-1 md:px-6"
+            >
+              {SETTINGS_WORKSPACE_TABS.map((tab) => {
+                const active = state.route === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-active={active ? "true" : "false"}
+                    aria-current={active ? "page" : undefined}
+                    onClick={() => void navigate({ route: tab.id })}
+                    className={cn(
+                      "heard-subtab inline-flex h-11 shrink-0 items-center gap-1 border-0 bg-transparent px-2 text-[12.5px] font-medium text-[var(--color-text-secondary)] transition-colors duration-150 hover:text-[var(--color-text)] cursor-pointer md:gap-1.5 md:px-3 md:text-[13px]",
+                      active && "font-semibold text-[var(--color-text)]",
+                    )}
+                  >
+                    {settingsTabIcon(tab.id)}
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+
+            {/* Mobile-only connection status & disconnect action inside Settings workspace */}
+            <div className="flex md:hidden shrink-0 items-center justify-between gap-2 border-b border-[var(--color-separator)] bg-[var(--color-rail)] px-3.5 py-2 text-xs text-[var(--color-text-secondary)]">
+              <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                <span className="h-[7px] w-[7px] shrink-0 rounded-full bg-[var(--color-ok)]" />
+                <span className="truncate">已连接个人语音记忆库</span>
+              </span>
+              <button
+                type="button"
+                data-testid="mobile-disconnect-btn"
+                onClick={() => void handleDisconnect()}
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-canvas)] px-2.5 text-xs font-medium text-[var(--color-text)] transition-colors duration-150 hover:bg-[var(--color-surface-hover)] cursor-pointer"
+              >
+                <LogOut size={12} aria-hidden="true" />
+                <span>断开连接</span>
+              </button>
+            </div>
+          </>
         ) : null}
 
         {/* Scrollable Reading Canvas */}

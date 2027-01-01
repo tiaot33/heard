@@ -52,19 +52,21 @@ export function useShell(): ShellContextValue {
 /* -------------------------------------------------------------------------- */
 /* RailSlot Context — allows Phase 1 feature modules to inject rail content   */
 /* without editing AppShell.tsx.                                              */
+/* Split into separate state/setter contexts so callers using inline JSX      */
+/* (`useRegisterRailSlot("memories", <MyRail />)`) only subscribe to the      */
+/* stable setter and never trigger an infinite re-render loop.                */
 /* -------------------------------------------------------------------------- */
 
-interface RailSlotContextValue {
-  slots: Partial<Record<RailTab, ReactNode>>;
-  setSlot: (tab: RailTab, node: ReactNode | null) => void;
-}
+type RailSlotsMap = Partial<Record<RailTab, ReactNode>>;
+type RailSlotSetter = (tab: RailTab, node: ReactNode | null) => void;
 
-const RailSlotContext = createContext<RailSlotContextValue | null>(null);
+const RailSlotStateContext = createContext<RailSlotsMap>({});
+const RailSlotSetterContext = createContext<RailSlotSetter | null>(null);
 
 export function RailSlotProvider({ children }: { children: ReactNode }) {
-  const [slots, setSlots] = useState<Partial<Record<RailTab, ReactNode>>>({});
+  const [slots, setSlots] = useState<RailSlotsMap>({});
 
-  const setSlot = useCallback((tab: RailTab, node: ReactNode | null) => {
+  const setSlot = useCallback<RailSlotSetter>((tab, node) => {
     setSlots((prev) => {
       if (node === null) {
         if (!(tab in prev)) return prev;
@@ -72,27 +74,35 @@ export function RailSlotProvider({ children }: { children: ReactNode }) {
         delete copy[tab];
         return copy;
       }
+      if (prev[tab] === node) return prev;
       return { ...prev, [tab]: node };
     });
   }, []);
 
-  const value = useMemo(() => ({ slots, setSlot }), [slots, setSlot]);
-  return <RailSlotContext.Provider value={value}>{children}</RailSlotContext.Provider>;
+  return (
+    <RailSlotSetterContext.Provider value={setSlot}>
+      <RailSlotStateContext.Provider value={slots}>
+        {children}
+      </RailSlotStateContext.Provider>
+    </RailSlotSetterContext.Provider>
+  );
 }
 
-export function useRailSlots(): Partial<Record<RailTab, ReactNode>> {
-  const ctx = useContext(RailSlotContext);
-  return ctx?.slots ?? {};
+export function useRailSlots(): RailSlotsMap {
+  return useContext(RailSlotStateContext);
 }
 
 export function useRegisterRailSlot(tab: RailTab, content: ReactNode | null): void {
-  const ctx = useContext(RailSlotContext);
-  const setSlot = ctx?.setSlot;
+  const setSlot = useContext(RailSlotSetterContext);
   useEffect(() => {
     if (!setSlot) return;
     setSlot(tab, content);
-    return () => setSlot(tab, null);
   }, [setSlot, tab, content]);
+
+  useEffect(() => {
+    if (!setSlot) return;
+    return () => setSlot(tab, null);
+  }, [setSlot, tab]);
 }
 
 /* -------------------------------------------------------------------------- */

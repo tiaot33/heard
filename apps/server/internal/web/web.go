@@ -23,6 +23,8 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/service"
 )
 
+// Build frontend assets first with `make web-build` (or `cd apps/server/web && npm run build`).
+// Keeping `dist/` untracked prevents clean checkouts from silently building a binary without the Web UI.
 //go:embed dist/*
 var distEmbedFS embed.FS
 
@@ -66,6 +68,9 @@ func New(cfg Config) (*Handler, error) {
 	}
 	staticRoot, err := fs.Sub(distEmbedFS, "dist")
 	if err != nil {
+		return nil, err
+	}
+	if err := validateStaticRoot(staticRoot); err != nil {
 		return nil, err
 	}
 	logger := cfg.Logger
@@ -114,6 +119,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) ArchiveDir() string {
 	return h.archiveDir
+}
+
+func validateStaticRoot(root fs.FS) error {
+	if _, err := fs.Stat(root, "index.html"); err != nil {
+		return errors.New("embedded web UI assets missing (dist/index.html not found): run 'make web-build' or 'cd apps/server/web && npm run build' before building")
+	}
+	return nil
 }
 
 func (h *Handler) hasValidBearer(r *http.Request) bool {

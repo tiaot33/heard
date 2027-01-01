@@ -98,7 +98,8 @@ export function VirtualList<T>({
               className="heard-virtual-row"
               style={{ transform: `translateY(${vItem.start}px)` }}
               ref={(el) => {
-                if (el) virtualizer.measure(vItem.index, el);
+                if (!el) return;
+                return virtualizer.measure(vItem.index, el);
               }}
             >
               {renderItem(item, vItem.index, vItem)}

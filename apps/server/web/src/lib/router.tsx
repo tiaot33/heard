@@ -273,6 +273,7 @@ export function RouterProvider({ children }: { children: ReactNode }) {
 
   const guardsRef = useRef<Set<NavigationGuard>>(new Set());
   const internalHashChangeRef = useRef(false);
+  const navSeqRef = useRef(0);
 
   const registerGuard = useCallback((guard: NavigationGuard) => {
     guardsRef.current.add(guard);
@@ -311,7 +312,9 @@ export function RouterProvider({ children }: { children: ReactNode }) {
     async (target: NavigateTarget | string, options?: { replace?: boolean }) => {
       const nextHash = buildHash(target);
       const next = parseHash(nextHash);
+      const seq = ++navSeqRef.current;
       const allowed = await runGuards(next, stateRef.current);
+      if (seq !== navSeqRef.current) return false;
       if (!allowed) return false;
       commitHash(next.hash, options?.replace);
       return true;
@@ -348,11 +351,14 @@ export function RouterProvider({ children }: { children: ReactNode }) {
       const next = parseHash(window.location.hash);
       const prev = stateRef.current;
       if (next.hash === prev.hash) return;
+      const seq = ++navSeqRef.current;
       void (async () => {
         const allowed = await runGuards(next, prev);
+        // Ignore superseded navigation attempts so an older cancelled guard
+        // can never roll back or clobber a newer hashchange / navigate.
+        if (seq !== navSeqRef.current) return;
         if (allowed) {
-          stateRef.current = next;
-          setState(next);
+          commitHash(next.hash, true);
         } else {
           // Restore previous URL hash when user cancels leaving a dirty form.
           internalHashChangeRef.current = true;
@@ -365,7 +371,7 @@ export function RouterProvider({ children }: { children: ReactNode }) {
     };
     window.addEventListener("hashchange", handleHashChange);
     return () => window.removeEventListener("hashchange", handleHashChange);
-  }, [runGuards]);
+  }, [commitHash, runGuards]);
 
   const value = useMemo<RouterContextValue>(
     () => ({ state, navigate, setQueryParams, registerGuard }),

@@ -112,4 +112,34 @@ describe("api client, token persistence & error localization", () => {
     expect(spy).toHaveBeenCalledTimes(1);
     expect(spy.mock.calls[0][0].message).toContain("访问令牌无效或已过期");
   });
+
+  it("ignores stale 401 from an old token after a newer login succeeded", async () => {
+    saveStoredToken("old-token", true);
+    const spy = vi.fn();
+    onUnauthorized(spy);
+
+    let resolveOldReq!: (resp: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveOldReq = resolve;
+          }),
+      ),
+    );
+
+    const oldPromise = apiRequest("/api/v1/sessions");
+
+    // User authenticates with a fresh token before the old request finishes.
+    saveStoredToken("new-valid-token", true);
+
+    // Late 401 from the old token arrives.
+    resolveOldReq(new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }));
+    await expect(oldPromise).rejects.toBeInstanceOf(ApiClientError);
+
+    expect(spy).not.toHaveBeenCalled();
+    expect(getStoredToken()).toBe("new-valid-token");
+    expect(localStorage.getItem(TOKEN_STORAGE_KEY)).toBe("new-valid-token");
+  });
 });

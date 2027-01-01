@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
@@ -238,6 +239,17 @@ func TestStaticUIAndSecurityHeaders(t *testing.T) {
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("GET %s status = %d, want 404", missing, resp.StatusCode)
 		}
+	}
+}
+
+func TestValidateStaticRootRejectsMissingIndexHTML(t *testing.T) {
+	if err := validateStaticRoot(fstest.MapFS{}); err == nil {
+		t.Fatal("expected error when dist/index.html is missing")
+	}
+	if err := validateStaticRoot(fstest.MapFS{
+		"index.html": &fstest.MapFile{Data: []byte("<!doctype html>")},
+	}); err != nil {
+		t.Fatalf("expected valid static root with index.html, got: %v", err)
 	}
 }
 

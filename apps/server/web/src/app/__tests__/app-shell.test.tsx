@@ -348,4 +348,104 @@ describe("Phase 0 AuthScreen, AppShell, routing, banners, shortcuts & guards", (
     await user.click(screen.getByRole("button", { name: "toggle-dock" }));
     expect(screen.getByTestId("dock-hidden")).toHaveTextContent("false");
   });
+
+  it("allows inline JSX in useRegisterRailSlot without infinite re-renders", async () => {
+    const { RailSlotProvider, useRailSlots, useRegisterRailSlot } = await import(
+      "@/app/shell-context"
+    );
+    let registrarRenders = 0;
+
+    function InlineRegistrar() {
+      registrarRenders += 1;
+      useRegisterRailSlot("memories", <div data-testid="inline-rail-slot">自定义记忆侧栏</div>);
+      return <div>main-body</div>;
+    }
+
+    function RailReader() {
+      const slots = useRailSlots();
+      return <aside>{slots.memories ?? "default"}</aside>;
+    }
+
+    render(
+      <RailSlotProvider>
+        <RailReader />
+        <InlineRegistrar />
+      </RailSlotProvider>,
+    );
+
+    expect(await screen.findByTestId("inline-rail-slot")).toHaveTextContent("自定义记忆侧栏");
+    expect(registrarRenders).toBeLessThanOrEqual(2);
+  });
+
+  it("keeps URL hash and router state synchronized across overlapping back navigations with unsaved guard", async () => {
+    const user = userEvent.setup();
+    window.location.hash = "#/settings";
+
+    function DirtyOverlapProbe() {
+      const { state } = useRouter();
+      const { pendingPrompt, confirmLeave, cancelLeave } = useUnsavedChangesContext();
+      useUnsavedChangesGuard(true, {
+        title: "配置尚未保存",
+        description: "确定放弃修改吗？",
+      });
+      return (
+        <div>
+          <span data-testid="overlap-state-hash">{state.hash}</span>
+          <ConfirmDialog
+            open={Boolean(pendingPrompt)}
+            title={pendingPrompt?.title ?? ""}
+            description={pendingPrompt?.description}
+            confirmLabel={pendingPrompt?.confirmLabel}
+            cancelLabel={pendingPrompt?.cancelLabel}
+            onConfirm={confirmLeave}
+            onCancel={cancelLeave}
+          />
+        </div>
+      );
+    }
+
+    render(
+      <RouterProvider>
+        <UnsavedChangesProvider>
+          <DirtyOverlapProbe />
+        </UnsavedChangesProvider>
+      </RouterProvider>,
+    );
+
+    // First browser back to #/digests triggers guard prompt #1.
+    act(() => {
+      window.history.replaceState(null, "", "#/digests");
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    expect(await screen.findByText("配置尚未保存")).toBeInTheDocument();
+
+    // Second browser back to #/sessions before answering prompt #1 supersedes guard #1.
+    act(() => {
+      window.history.replaceState(null, "", "#/sessions");
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+
+    // Confirming the active prompt must leave BOTH router state and URL hash at #/sessions.
+    await user.click(await screen.findByText("放弃更改并离开"));
+    await waitFor(() => {
+      expect(screen.getByTestId("overlap-state-hash")).toHaveTextContent("#/sessions");
+    });
+    expect(window.location.hash).toBe("#/sessions");
+  });
+
+  it("provides mobile disconnect control inside Settings workspace", async () => {
+    installFetchMock({ asrConfigured: true });
+    saveStoredToken("heard-phase0-test-token", true);
+    window.location.hash = "#/settings";
+    const user = userEvent.setup();
+    render(<App />);
+
+    const mobDisconnect = await screen.findByTestId("mobile-disconnect-btn");
+    await user.click(mobDisconnect);
+
+    await waitFor(() => {
+      expect(screen.getByText("连接个人语音记忆库")).toBeInTheDocument();
+    });
+    expect(localStorage.getItem(TOKEN_STORAGE_KEY)).toBeNull();
+  });
 });
