@@ -23,8 +23,10 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/service"
 )
 
-//go:embed static/*
-var staticEmbedFS embed.FS
+// Build frontend assets first with `make web-build` (or `cd apps/server/web && npm run build`).
+// Keeping `dist/` untracked prevents clean checkouts from silently building a binary without the Web UI.
+//go:embed dist/*
+var distEmbedFS embed.FS
 
 const (
 	uiContentSecurityPolicy = "default-src 'self'; media-src 'self' blob:; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
@@ -64,8 +66,11 @@ func New(cfg Config) (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	staticRoot, err := fs.Sub(staticEmbedFS, "static")
+	staticRoot, err := fs.Sub(distEmbedFS, "dist")
 	if err != nil {
+		return nil, err
+	}
+	if err := validateStaticRoot(staticRoot); err != nil {
 		return nil, err
 	}
 	logger := cfg.Logger
@@ -93,6 +98,7 @@ func New(cfg Config) (*Handler, error) {
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", h.handleIndex)
+	mux.HandleFunc("GET /favicon.svg", h.handleFavicon)
 	mux.HandleFunc("GET /assets/{file...}", h.handleAsset)
 
 	mux.HandleFunc("POST /api/v1/web/audio-session", h.requireBearer(h.handleCreateAudioSession))
@@ -113,6 +119,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) ArchiveDir() string {
 	return h.archiveDir
+}
+
+func validateStaticRoot(root fs.FS) error {
+	if _, err := fs.Stat(root, "index.html"); err != nil {
+		return errors.New("embedded web UI assets missing (dist/index.html not found): run 'make web-build' or 'cd apps/server/web && npm run build' before building")
+	}
+	return nil
 }
 
 func (h *Handler) hasValidBearer(r *http.Request) bool {
@@ -161,7 +174,11 @@ func setUISecurityHeaders(w http.ResponseWriter) {
 }
 
 func (h *Handler) handleIndex(w http.ResponseWriter, r *http.Request) {
-	h.serveEmbeddedFile(w, r, "index.html", "text/html; charset=utf-8")
+	h.serveEmbeddedFile(w, r, "index.html", "text/html; charset=utf-8", "no-cache")
+}
+
+func (h *Handler) handleFavicon(w http.ResponseWriter, r *http.Request) {
+	h.serveEmbeddedFile(w, r, "favicon.svg", "image/svg+xml", "no-cache")
 }
 
 func (h *Handler) handleAsset(w http.ResponseWriter, r *http.Request) {
@@ -176,11 +193,15 @@ func (h *Handler) handleAsset(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if name == "favicon.svg" {
+		h.serveEmbeddedFile(w, r, "favicon.svg", "image/svg+xml", "no-cache")
+		return
+	}
 	ct := assetContentType(name)
-	h.serveEmbeddedFile(w, r, name, ct)
+	h.serveEmbeddedFile(w, r, path.Join("assets", name), ct, "public, max-age=31536000, immutable")
 }
 
-func (h *Handler) serveEmbeddedFile(w http.ResponseWriter, r *http.Request, name, contentType string) {
+func (h *Handler) serveEmbeddedFile(w http.ResponseWriter, r *http.Request, name, contentType, cacheControl string) {
 	data, err := fs.ReadFile(h.staticRoot, name)
 	if err != nil {
 		http.NotFound(w, r)
@@ -190,7 +211,7 @@ func (h *Handler) serveEmbeddedFile(w http.ResponseWriter, r *http.Request, name
 	_ = rc.SetWriteDeadline(time.Now().Add(responseWriteDeadline))
 	setUISecurityHeaders(w)
 	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", cacheControl)
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 }
 

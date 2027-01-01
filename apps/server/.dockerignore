@@ -6,6 +6,8 @@ lark-home/
 .lark-cli/
 dist/
 bin/
+web/node_modules/
+internal/web/dist/
 heard
 heard-*
 *.db

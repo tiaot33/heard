@@ -17,6 +17,10 @@ Thumbs.db
 *.out
 coverage.txt
 
+# Web Console (Vite output embedded into Go server)
+/apps/server/web/node_modules/
+/apps/server/internal/web/dist/
+
 # Rust
 /apps/recorder/target/
 /apps/desktop/target/
