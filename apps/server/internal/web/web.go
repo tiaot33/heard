@@ -288,6 +288,7 @@ func (h *Handler) handleGetStats(w http.ResponseWriter, r *http.Request) {
 	granularity := cmp.Or(strings.TrimSpace(q.Get("granularity")), strings.TrimSpace(q.Get("period")), "week")
 	out, err := h.appSvc.GetVoiceStats(r.Context(), service.GetVoiceStatsInput{
 		Period:            granularity,
+		Timezone:          q.Get("timezone"),
 		From:              q.Get("from"),
 		To:                q.Get("to"),
 		IncludeNoise:      includeNoise,

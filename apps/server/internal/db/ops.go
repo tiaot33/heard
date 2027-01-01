@@ -1044,7 +1044,7 @@ func (s *Store) ListRawRecordings(ctx context.Context, status string, limit int)
 		sqlBuf.WriteString(` AND r.status = ?`)
 		args = append(args, status)
 	}
-	sqlBuf.WriteString(` ORDER BY r.updated_at DESC, r.created_at DESC, r.id DESC LIMIT ?`)
+	sqlBuf.WriteString(` ORDER BY unixepoch(COALESCE(NULLIF(r.started_at, ''), r.created_at), 'subsec') DESC, COALESCE(NULLIF(r.started_at, ''), r.created_at) DESC, r.created_at DESC, r.id DESC LIMIT ?`)
 	args = append(args, limit)
 
 	rows, err := s.reader.QueryContext(ctx, sqlBuf.String(), args...)

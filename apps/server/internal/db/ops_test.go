@@ -721,3 +721,123 @@ func TestReslicePreservesSoleVerifiedEmbeddingAndMigratesLegacySchema(t *testing
 		t.Fatalf("canonical detached embedding after restart InitSchema = (%+v, %v), want [emb-carol-legacy-detached]", canonList, err)
 	}
 }
+
+func TestListRawRecordingsOrderedByStartedAtDesc(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "raw_order.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Seed raw_recordings where an older recording (raw-dec18) has a much newer updated_at
+	// (e.g. after reslicing on 2027-01-01), plus a row with empty started_at that must fall back to created_at,
+	// plus a row with a non-UTC offset to verify chronological (not lexical) ordering.
+	rows := []struct {
+		id, sha, path, filename, startedAt, endedAt, createdAt, updatedAt string
+	}{
+		{
+			id:        "raw-dec28",
+			sha:       "sha-dec28",
+			path:      "archive/2026/12/dec28.ogg",
+			filename:  "dec28.ogg",
+			startedAt: "2026-12-28T10:00:00Z",
+			endedAt:   "2026-12-28T11:00:00Z",
+			createdAt: "2026-12-28T11:05:00Z",
+			updatedAt: "2026-12-28T11:10:00Z",
+		},
+		{
+			id:        "raw-dec26-empty-start",
+			sha:       "sha-dec26",
+			path:      "archive/2026/12/dec26.ogg",
+			filename:  "dec26.ogg",
+			startedAt: "",
+			endedAt:   "",
+			createdAt: "2026-12-26T08:00:00Z",
+			updatedAt: "2026-12-26T08:05:00Z",
+		},
+		{
+			id:        "raw-dec24-tz",
+			sha:       "sha-dec24",
+			path:      "archive/2026/12/dec24.ogg",
+			filename:  "dec24.ogg",
+			startedAt: "2026-12-24T19:00:00+08:00", // 2026-12-24T11:00:00Z
+			endedAt:   "2026-12-24T20:00:00+08:00",
+			createdAt: "2026-12-24T12:05:00Z",
+			updatedAt: "2026-12-24T12:10:00Z",
+		},
+		{
+			id:        "raw-dec24-earlier-utc",
+			sha:       "sha-dec24-early",
+			path:      "archive/2026/12/dec24-early.ogg",
+			filename:  "dec24-early.ogg",
+			startedAt: "2026-12-24T10:30:00Z",
+			endedAt:   "2026-12-24T11:30:00Z",
+			createdAt: "2026-12-24T11:35:00Z",
+			updatedAt: "2026-12-24T11:40:00Z",
+		},
+		{
+			id:        "raw-dec18-resliced",
+			sha:       "sha-dec18",
+			path:      "archive/2026/12/dec18.ogg",
+			filename:  "dec18.ogg",
+			startedAt: "2026-12-18T09:00:00Z",
+			endedAt:   "2026-12-18T10:00:00Z",
+			createdAt: "2026-12-18T10:05:00Z",
+			updatedAt: "2027-01-01T12:00:00Z", // newest updated_at!
+		},
+	}
+	for _, r := range rows {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO raw_recordings (
+				id, sha256, storage_path, byte_size, original_filename, source_type, channel_layout, codec,
+				started_at, ended_at, duration_ms, meta_json, status, episode_count, audio_pruned, created_at, updated_at
+			) VALUES (
+				?, ?, ?, 1024, ?, 'offline_bean', 'mono_mixed', 'ogg_opus',
+				?, ?, 3600000, '{}', 'done', 1, 0, ?, ?
+			)
+		`, r.id, r.sha, r.path, r.filename, r.startedAt, r.endedAt, r.createdAt, r.updatedAt); err != nil {
+			t.Fatalf("seed %s: %v", r.id, err)
+		}
+	}
+
+	got, err := store.ListRawRecordings(ctx, "", 20)
+	if err != nil {
+		t.Fatalf("ListRawRecordings: %v", err)
+	}
+	gotIDs := make([]string, len(got))
+	for i, item := range got {
+		gotIDs[i] = item.ID
+	}
+	wantIDs := []string{
+		"raw-dec28",
+		"raw-dec26-empty-start",
+		"raw-dec24-tz",
+		"raw-dec24-earlier-utc",
+		"raw-dec18-resliced",
+	}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("ListRawRecordings order = %v, want %v", gotIDs, wantIDs)
+	}
+
+	// Simulate an actual ResliceRawRecording on raw-dec18-resliced advancing its updated_at even further;
+	// its position must remain last (oldest started_at).
+	if _, err := store.ResliceRawRecording(ctx, "raw-dec18-resliced", ResliceRawRecordingOptions{
+		CheckArchive: func(RawRecording) error { return nil },
+		Now:          time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("ResliceRawRecording raw-dec18-resliced: %v", err)
+	}
+
+	gotAfter, err := store.ListRawRecordings(ctx, "", 20)
+	if err != nil {
+		t.Fatalf("ListRawRecordings after reslice: %v", err)
+	}
+	gotAfterIDs := make([]string, len(gotAfter))
+	for i, item := range gotAfter {
+		gotAfterIDs[i] = item.ID
+	}
+	if !slices.Equal(gotAfterIDs, wantIDs) {
+		t.Fatalf("ListRawRecordings after reslice order = %v, want %v", gotAfterIDs, wantIDs)
+	}
+}

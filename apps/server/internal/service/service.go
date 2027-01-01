@@ -216,6 +216,14 @@ func WithRuntimeStatus(fn func() PipelineRuntimeStatus) Option {
 	}
 }
 
+func WithNow(fn func() time.Time) Option {
+	return func(s *Service) {
+		if fn != nil {
+			s.now = fn
+		}
+	}
+}
+
 func New(store *db.Store, embedder provider.EmbeddingProvider, opts ...Option) (*Service, error) {
 	if store == nil {
 		return nil, errors.New("store is required")
@@ -1650,7 +1658,7 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 }
 
 type GetVoiceStatsInput struct {
-	Period            string `json:"period" jsonschema:"Aggregation period: day, week, month, or custom (day/week/month use calendar boundaries in the resolved timezone)"`
+	Period            string `json:"period" jsonschema:"Aggregation period: day, week, month (calendar boundaries in the resolved timezone), 24h, 7d, 30d (rolling windows ending at current time), or custom"`
 	Timezone          string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset (defaults to server timezone)"`
 	From              string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp (required for custom period)"`
 	To                string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp (defaults to current time)"`
@@ -1744,10 +1752,28 @@ func addCalendarPeriod(fromLocal time.Time, period string, loc *time.Location) t
 	return time.Date(ty, tm, td, hh, mm, ss, ns, loc)
 }
 
+func rollingLocalDaysStart(refLocal time.Time, days int, loc *time.Location) time.Time {
+	y, m, d := refLocal.Date()
+	startDate := time.Date(y, m, d, 0, 0, 0, 0, time.UTC).AddDate(0, 0, -(days - 1))
+	return startOfLocalDay(startDate.Year(), startDate.Month(), startDate.Day(), loc)
+}
+
+func addLocalDays(fromLocal time.Time, days int, loc *time.Location) time.Time {
+	y, m, d := fromLocal.Date()
+	hh, mm, ss := fromLocal.Clock()
+	ns := fromLocal.Nanosecond()
+	t := time.Date(y, m, d, 0, 0, 0, 0, time.UTC).AddDate(0, 0, days)
+	ty, tm, td := t.Date()
+	if hh == 0 && mm == 0 && ss == 0 && ns == 0 {
+		return startOfLocalDay(ty, tm, td, loc)
+	}
+	return time.Date(ty, tm, td, hh, mm, ss, ns, loc)
+}
+
 func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (VoiceStatsOutput, error) {
 	period := strings.ToLower(strings.TrimSpace(in.Period))
 	if period == "" {
-		return VoiceStatsOutput{}, validationErrorf("period is required (day, week, month, or custom)")
+		return VoiceStatsOutput{}, validationErrorf("period is required (day, week, month, 24h, 7d, 30d, or custom)")
 	}
 
 	loc := s.defaultLocation()
@@ -1761,10 +1787,11 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 
 	now := s.now().UTC()
 	var (
-		fromTime time.Time
-		toTime   time.Time
-		halfOpen bool
-		err      error
+		fromTime       time.Time
+		toTime         time.Time
+		leftExclusive  bool
+		rightExclusive bool
+		err            error
 	)
 
 	hasFrom := strings.TrimSpace(in.From) != ""
@@ -1777,7 +1804,8 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 			fromLocal, toLocal := calendarPeriodBounds(now.In(loc), period, loc)
 			fromTime = fromLocal.UTC()
 			toTime = toLocal.UTC()
-			halfOpen = true
+			leftExclusive = true
+			rightExclusive = true
 		case hasFrom && hasTo:
 			fromTime, err = parseTimestampArg("from", in.From)
 			if err != nil {
@@ -1793,7 +1821,8 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 				return VoiceStatsOutput{}, err
 			}
 			toTime = addCalendarPeriod(fromTime.In(loc), period, loc).UTC()
-			halfOpen = true
+			leftExclusive = true
+			rightExclusive = true
 		default:
 			toTime, err = parseTimestampArg("to", in.To)
 			if err != nil {
@@ -1803,9 +1832,84 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 			fromLocal, _ := calendarPeriodBounds(toLocal, period, loc)
 			if toLocal.Equal(fromLocal) {
 				fromLocal, _ = calendarPeriodBounds(toLocal.Add(-time.Nanosecond).In(loc), period, loc)
-				halfOpen = true
+				leftExclusive = true
+				rightExclusive = true
 			}
 			fromTime = fromLocal.UTC()
+		}
+	case "24h":
+		switch {
+		case !hasFrom && !hasTo:
+			fromTime = now.Add(-24 * time.Hour)
+			toTime = now
+			leftExclusive = true
+		case hasFrom && hasTo:
+			fromTime, err = parseTimestampArg("from", in.From)
+			if err != nil {
+				return VoiceStatsOutput{}, err
+			}
+			toTime, err = parseTimestampArg("to", in.To)
+			if err != nil {
+				return VoiceStatsOutput{}, err
+			}
+		case hasFrom && !hasTo:
+			fromTime, err = parseTimestampArg("from", in.From)
+			if err != nil {
+				return VoiceStatsOutput{}, err
+			}
+			toTime = fromTime.Add(24 * time.Hour)
+			leftExclusive = true
+			rightExclusive = true
+		default:
+			toTime, err = parseTimestampArg("to", in.To)
+			if err != nil {
+				return VoiceStatsOutput{}, err
+			}
+			fromTime = toTime.Add(-24 * time.Hour)
+			leftExclusive = true
+		}
+	case "7d", "30d":
+		days := 7
+		if period == "30d" {
+			days = 30
+		}
+		switch {
+		case !hasFrom && !hasTo:
+			fromTime = rollingLocalDaysStart(now.In(loc), days, loc).UTC()
+			toTime = now
+			leftExclusive = true
+		case hasFrom && hasTo:
+			fromTime, err = parseTimestampArg("from", in.From)
+			if err != nil {
+				return VoiceStatsOutput{}, err
+			}
+			toTime, err = parseTimestampArg("to", in.To)
+			if err != nil {
+				return VoiceStatsOutput{}, err
+			}
+		case hasFrom && !hasTo:
+			fromTime, err = parseTimestampArg("from", in.From)
+			if err != nil {
+				return VoiceStatsOutput{}, err
+			}
+			toTime = addLocalDays(fromTime.In(loc), days, loc).UTC()
+			leftExclusive = true
+			rightExclusive = true
+		default:
+			toTime, err = parseTimestampArg("to", in.To)
+			if err != nil {
+				return VoiceStatsOutput{}, err
+			}
+			toLocal := toTime.In(loc)
+			dayStart, _ := calendarPeriodBounds(toLocal, "day", loc)
+			if toLocal.Equal(dayStart) {
+				fromTime = rollingLocalDaysStart(toLocal.Add(-time.Nanosecond).In(loc), days, loc).UTC()
+				leftExclusive = true
+				rightExclusive = true
+			} else {
+				fromTime = rollingLocalDaysStart(toLocal, days, loc).UTC()
+				leftExclusive = true
+			}
 		}
 	case "custom":
 		if !hasFrom {
@@ -1824,7 +1928,7 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 			toTime = now
 		}
 	default:
-		return VoiceStatsOutput{}, validationErrorf("invalid period %q (expected day, week, month, or custom)", in.Period)
+		return VoiceStatsOutput{}, validationErrorf("invalid period %q (expected day, week, month, 24h, 7d, 30d, or custom)", in.Period)
 	}
 
 	if fromTime.After(toTime) {
@@ -1848,13 +1952,25 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 		endCol := prefix + "ended_at"
 		startSub := db.SQLSubsecExpr(startCol)
 		endSub := db.SQLSubsecExpr(endCol)
-		if halfOpen {
-			clause := `((unixepoch(` + endCol + `), ` + endSub + `) > (?, ?) OR ((unixepoch(` + endCol + `), ` + endSub + `) = (unixepoch(` + startCol + `), ` + startSub + `) AND (unixepoch(` + startCol + `), ` + startSub + `) >= (?, ?)))` +
-				` AND (unixepoch(` + startCol + `), ` + startSub + `) < (?, ?)`
-			return clause, []any{fromSec, fromFrac, fromSec, fromFrac, toSec, toFrac}
+
+		var (
+			clauses []string
+			args    []any
+		)
+		if leftExclusive {
+			clauses = append(clauses, `((unixepoch(`+endCol+`), `+endSub+`) > (?, ?) OR ((unixepoch(`+endCol+`), `+endSub+`) = (unixepoch(`+startCol+`), `+startSub+`) AND (unixepoch(`+startCol+`), `+startSub+`) >= (?, ?)))`)
+			args = append(args, fromSec, fromFrac, fromSec, fromFrac)
+		} else {
+			clauses = append(clauses, `(unixepoch(`+endCol+`), `+endSub+`) >= (?, ?)`)
+			args = append(args, fromSec, fromFrac)
 		}
-		clause := `(unixepoch(` + endCol + `), ` + endSub + `) >= (?, ?) AND (unixepoch(` + startCol + `), ` + startSub + `) <= (?, ?)`
-		return clause, []any{fromSec, fromFrac, toSec, toFrac}
+		if rightExclusive {
+			clauses = append(clauses, `(unixepoch(`+startCol+`), `+startSub+`) < (?, ?)`)
+		} else {
+			clauses = append(clauses, `(unixepoch(`+startCol+`), `+startSub+`) <= (?, ?)`)
+		}
+		args = append(args, toSec, toFrac)
+		return strings.Join(clauses, " AND "), args
 	}
 
 	sessTimeClause, sessTimeArgs := buildTimeWhere("")

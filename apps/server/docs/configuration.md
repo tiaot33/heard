@@ -313,7 +313,7 @@ Silero VAD 与同机跨场声纹共享同一组约定路径（留空时自动探
 | `GET /api/v1/sessions/{session_id}/transcript` | Bearer | `?page=&from_ms=&from_seq=&page_size=`（`page_size` 限制 `200..500`，默认 `350` 字） | 返回分页逐字稿（每条含 `seq`、`speaker`、`speaker_label`、`start_ms`/`end_ms`、`start_at`/`end_at`、`text`、`raw_text?`） |
 | `GET /api/v1/sessions/{session_id}/audio` | Bearer 或 `heard_audio_session` Cookie | 可选 `?asset_id=`；同时支持 `HEAD` 与 HTTP `Range` | 流式输出受 `os.OpenRoot` 沙盒约束的归档原声文件，`Cache-Control: private, no-store`；若该会话音频已被磁盘瘦身清理（`audio_pruned = 1`），返回 `410 Gone`（逐字稿与摘要仍可正常访问） |
 | `GET /api/v1/search` | Bearer | 必填 `?q=`；可选 `date`、`timezone`、`from`、`to`、`source_type`、`source_app`、`speaker`、`kind`、`include_noise`、`include_duplicates`、`limit`（HTTP 接口默认 `20`，最大 `100`） | 全文（FTS5）+ 语义（内存余弦）RRF 融合检索，返回 `{results, total, hidden_noise_count?, hidden_duplicate_count?}` |
-| `GET /api/v1/stats` | Bearer | `?granularity=` 或 `?period=`（`day` / `week` / `month` / `custom`，默认 `week`），`&from=&to=&include_noise=&include_duplicates=` | 返回周期结构化语音统计（总时长、会话数、`by_kind`、`by_source_type`、`by_source_app`、本人/远端占比、轮次、高频标签、隐藏计数） |
+| `GET /api/v1/stats` | Bearer | `?granularity=` 或 `?period=`（自然周期 `day` / `week` / `month`、滚动窗口 `24h` / `7d` / `30d` 或 `custom`，默认 `week`），`&timezone=&from=&to=&include_noise=&include_duplicates=` | 返回周期结构化语音统计（总时长、会话数、`by_kind`、`by_source_type`、`by_source_app`、本人/远端占比、轮次、高频标签、隐藏计数） |
 
 ### 4.4 说话人、声纹与草稿审阅
 

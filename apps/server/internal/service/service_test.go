@@ -1500,6 +1500,132 @@ func TestVoiceStatsCalendarEdgeCases(t *testing.T) {
 	}
 }
 
+func TestVoiceStatsRollingPeriodsCrossYearBoundary(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+
+	// Simulate 2027-01-01 19:08:00 +08:00 (2027-01-01T11:08:00Z): cross-month & cross-year day 1.
+	shLoc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("LoadLocation Asia/Shanghai: %v", err)
+	}
+	fixedNow := time.Date(2027, 1, 1, 19, 8, 0, 0, shLoc)
+	svc.now = func() time.Time { return fixedNow }
+
+	// Seed sessions across Dec 2026 and Jan 1, 2027:
+	// - r-dec02:   2026-12-02 22:00..22:30 +08 (outside 30d: starts 2026-12-03 00:00 +08)
+	// - r-dec03:   2026-12-03 09:00..09:30 +08 (inside 30d, outside 7d)
+	// - r-dec25-end-midnight: 2026-12-25 23:00..2026-12-26 00:00 +08 (ended right at 7d start -> excluded from 7d, inside 30d)
+	// - r-dec26:   2026-12-26 10:00..10:30 +08 (inside 7d & 30d, outside 24h)
+	// - r-dec31-early: 2026-12-31 18:00..18:30 +08 (outside 24h, inside 7d & 30d)
+	// - r-dec31-late:  2026-12-31 20:00..20:30 +08 (inside 24h, 7d, 30d)
+	// - r-jan01:   2027-01-01 10:00..10:30 +08 (inside 24h, 7d, 30d)
+	// - r-future:  2027-01-02 10:00..10:30 +08 (future -> must never be included in rolling windows)
+	seed := []struct {
+		id, start, end string
+	}{
+		{"r-dec02", "2026-12-02T14:00:00Z", "2026-12-02T14:30:00Z"},
+		{"r-dec03", "2026-12-03T01:00:00Z", "2026-12-03T01:30:00Z"},
+		{"r-dec25-end-midnight", "2026-12-25T15:00:00Z", "2026-12-25T16:00:00Z"},
+		{"r-dec26", "2026-12-26T02:00:00Z", "2026-12-26T02:30:00Z"},
+		{"r-dec31-early", "2026-12-31T10:00:00Z", "2026-12-31T10:30:00Z"},
+		{"r-dec31-late", "2026-12-31T12:00:00Z", "2026-12-31T12:30:00Z"},
+		{"r-jan01", "2027-01-01T02:00:00Z", "2027-01-01T02:30:00Z"},
+		{"r-future", "2027-01-02T02:00:00Z", "2027-01-02T02:30:00Z"},
+	}
+	for _, s := range seed {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, source_app, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES (?, ?, 'meeting', 'desktop_macos', 'feishu', ?, ?, 1800000, 'done', ?, ?)
+		`, s.id, s.id, s.start, s.end, s.end, s.end); err != nil {
+			t.Fatalf("seed %s: %v", s.id, err)
+		}
+	}
+
+	// 1. 24h: [2026-12-31T19:08:00+08:00, 2027-01-01T19:08:00+08:00] -> r-dec31-late + r-jan01 (2 sessions).
+	out24h, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{Period: "24h", Timezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatalf("GetVoiceStats 24h: %v", err)
+	}
+	if out24h.From != "2026-12-31T19:08:00+08:00" || out24h.To != "2027-01-01T19:08:00+08:00" {
+		t.Fatalf("24h bounds = [%s, %s], want [2026-12-31T19:08:00+08:00, 2027-01-01T19:08:00+08:00]", out24h.From, out24h.To)
+	}
+	if out24h.SessionCount != 2 {
+		t.Fatalf("24h SessionCount = %d, want 2", out24h.SessionCount)
+	}
+
+	// 2. 7d: (2026-12-26T00:00:00+08:00, 2027-01-01T19:08:00+08:00] -> r-dec26, r-dec31-early, r-dec31-late, r-jan01 (4 sessions).
+	// Crucially: To is now (never future 2027-01-04), and r-dec25-end-midnight ending at Dec 26 00:00 is excluded.
+	out7d, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{Period: "7d", Timezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatalf("GetVoiceStats 7d: %v", err)
+	}
+	if out7d.From != "2026-12-26T00:00:00+08:00" || out7d.To != "2027-01-01T19:08:00+08:00" {
+		t.Fatalf("7d bounds = [%s, %s], want [2026-12-26T00:00:00+08:00, 2027-01-01T19:08:00+08:00]", out7d.From, out7d.To)
+	}
+	if out7d.SessionCount != 4 {
+		t.Fatalf("7d SessionCount = %d, want 4", out7d.SessionCount)
+	}
+
+	// 3. 30d: (2026-12-03T00:00:00+08:00, 2027-01-01T19:08:00+08:00] -> includes Dec 3..Jan 1 (6 sessions), excludes Dec 2 & future.
+	out30d, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{Period: "30d", Timezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatalf("GetVoiceStats 30d: %v", err)
+	}
+	if out30d.From != "2026-12-03T00:00:00+08:00" || out30d.To != "2027-01-01T19:08:00+08:00" {
+		t.Fatalf("30d bounds = [%s, %s], want [2026-12-03T00:00:00+08:00, 2027-01-01T19:08:00+08:00]", out30d.From, out30d.To)
+	}
+	if out30d.SessionCount != 6 {
+		t.Fatalf("30d SessionCount = %d, want 6", out30d.SessionCount)
+	}
+
+	// 4. Backward compatibility: calendar "month" on 2027-01-01 still uses [2027-01-01, 2027-02-01).
+	calMonth, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{Period: "month", Timezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatalf("GetVoiceStats calendar month: %v", err)
+	}
+	if calMonth.From != "2027-01-01T00:00:00+08:00" || calMonth.To != "2027-02-01T00:00:00+08:00" {
+		t.Fatalf("calendar month bounds = [%s, %s)", calMonth.From, calMonth.To)
+	}
+
+	// 5. Timezone shifts the local-day boundary for 7d when UTC is still 2026-12-31 while Shanghai is 2027-01-01.
+	svc.now = func() time.Time { return time.Date(2026, 12, 31, 18, 0, 0, 0, time.UTC) } // 2027-01-01 02:00 +08:00
+	sh7d, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{Period: "7d", Timezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatalf("GetVoiceStats sh7d: %v", err)
+	}
+	if sh7d.From != "2026-12-26T00:00:00+08:00" || sh7d.To != "2027-01-01T02:00:00+08:00" {
+		t.Fatalf("sh7d bounds = [%s, %s]", sh7d.From, sh7d.To)
+	}
+	utc7d, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{Period: "7d", Timezone: "UTC"})
+	if err != nil {
+		t.Fatalf("GetVoiceStats utc7d: %v", err)
+	}
+	if utc7d.From != "2026-12-25T00:00:00Z" || utc7d.To != "2026-12-31T18:00:00Z" {
+		t.Fatalf("utc7d bounds = [%s, %s]", utc7d.From, utc7d.To)
+	}
+	// r-dec25-end-midnight (2026-12-25T15:00Z..16:00Z) is included in UTC 7d (starts Dec 25 00:00Z) but excluded in Shanghai 7d (starts Dec 26 00:00+08 = Dec 25 16:00Z).
+	if utc7d.SessionCount != sh7d.SessionCount+1 {
+		t.Fatalf("timezone boundary difference: utc7d=%d sh7d=%d, want utc7d == sh7d + 1", utc7d.SessionCount, sh7d.SessionCount)
+	}
+
+	// 6. Explicit midnight To for 7d resolves preceding 7 local days half-open [Dec 25 00:00, Jan 1 00:00).
+	mid7d, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{
+		Period:   "7d",
+		Timezone: "Asia/Shanghai",
+		To:       "2027-01-01T00:00:00+08:00",
+	})
+	if err != nil {
+		t.Fatalf("GetVoiceStats midnight To 7d: %v", err)
+	}
+	if mid7d.From != "2026-12-25T00:00:00+08:00" || mid7d.To != "2027-01-01T00:00:00+08:00" {
+		t.Fatalf("midnight To 7d bounds = [%s, %s)", mid7d.From, mid7d.To)
+	}
+	if mid7d.SessionCount != 4 { // r-dec25-end-midnight, r-dec26, r-dec31-early, r-dec31-late
+		t.Fatalf("midnight To 7d SessionCount = %d, want 4", mid7d.SessionCount)
+	}
+}
+
 func TestGetPipelineStatusRecentFailedPreservesFailedStage(t *testing.T) {
 	ctx := t.Context()
 	svc, store, _ := setupServiceTest(t)

@@ -1464,3 +1464,264 @@ vm.runInContext(source, ctx);
 		t.Fatalf("node diff-toggle restore test failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestHandleGetStatsTimezoneAndRollingWindows(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	archiveDir := filepath.Join(dataDir, "archive")
+
+	store, err := db.Open(ctx, filepath.Join(dataDir, "stats_tz.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	shLoc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("LoadLocation: %v", err)
+	}
+	fixedNow := time.Date(2027, 1, 1, 19, 8, 0, 0, shLoc)
+
+	appSvc, err := service.New(store, nil, service.WithNow(func() time.Time { return fixedNow }))
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	// Seed December sessions (would be missed on Jan 1 under calendar month!) plus one Jan 1 session.
+	for _, s := range []struct{ id, st, et string }{
+		{"s-dec15", "2026-12-15T02:00:00Z", "2026-12-15T02:30:00Z"},
+		{"s-dec29", "2026-12-29T02:00:00Z", "2026-12-29T02:30:00Z"},
+		{"s-dec31-night", "2026-12-31T13:00:00Z", "2026-12-31T13:30:00Z"}, // 2026-12-31 21:00 +08
+	} {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, source_app, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES (?, ?, 'meeting', 'desktop_macos', 'feishu', ?, ?, 1800000, 'done', ?, ?)
+		`, s.id, s.id, s.st, s.et, s.et, s.et); err != nil {
+			t.Fatalf("seed %s: %v", s.id, err)
+		}
+	}
+
+	const token = "stats-tz-token"
+	h, err := New(Config{
+		Service:    appSvc,
+		ArchiveDir: archiveDir,
+		AuthToken:  token,
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("web.New: %v", err)
+	}
+	ts := httptest.NewServer(h)
+	t.Cleanup(ts.Close)
+
+	doGet := func(path string) (int, []byte) {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// 1. Invalid timezone returns 400 Bad Request.
+	if code, raw := doGet("/api/v1/stats?granularity=7d&timezone=Mars/Olympus_Mons"); code != http.StatusBadRequest {
+		t.Fatalf("invalid timezone status = %d, want 400; body=%s", code, raw)
+	}
+
+	// 2. 30d on 2027-01-01 in Asia/Shanghai returns all 3 December sessions and ends at now (no future date).
+	code, raw := doGet("/api/v1/stats?granularity=30d&timezone=Asia/Shanghai")
+	if code != http.StatusOK {
+		t.Fatalf("30d status = %d; body=%s", code, raw)
+	}
+	var out30d service.VoiceStatsOutput
+	if err := json.Unmarshal(raw, &out30d); err != nil {
+		t.Fatalf("unmarshal 30d: %v", err)
+	}
+	if out30d.From != "2026-12-03T00:00:00+08:00" || out30d.To != "2027-01-01T19:08:00+08:00" || out30d.SessionCount != 3 {
+		t.Fatalf("unexpected 30d stats: %+v", out30d)
+	}
+
+	// 3. 7d on 2027-01-01 returns 2 sessions (Dec 29 + Dec 31 night) and ends at now.
+	code, raw = doGet("/api/v1/stats?granularity=7d&timezone=%2B08%3A00")
+	if code != http.StatusOK {
+		t.Fatalf("7d status = %d; body=%s", code, raw)
+	}
+	var out7d service.VoiceStatsOutput
+	if err := json.Unmarshal(raw, &out7d); err != nil {
+		t.Fatalf("unmarshal 7d: %v", err)
+	}
+	if out7d.From != "2026-12-26T00:00:00+08:00" || out7d.To != "2027-01-01T19:08:00+08:00" || out7d.SessionCount != 2 {
+		t.Fatalf("unexpected 7d stats: %+v", out7d)
+	}
+
+	// 4. 24h on 2027-01-01 19:08 +08 returns 1 session (Dec 31 21:00 +08).
+	code, raw = doGet("/api/v1/stats?granularity=24h&timezone=Asia/Shanghai")
+	if code != http.StatusOK {
+		t.Fatalf("24h status = %d; body=%s", code, raw)
+	}
+	var out24h service.VoiceStatsOutput
+	if err := json.Unmarshal(raw, &out24h); err != nil {
+		t.Fatalf("unmarshal 24h: %v", err)
+	}
+	if out24h.From != "2026-12-31T19:08:00+08:00" || out24h.To != "2027-01-01T19:08:00+08:00" || out24h.SessionCount != 1 {
+		t.Fatalf("unexpected 24h stats: %+v", out24h)
+	}
+
+	// 5. Legacy calendar granularity=month remains backward compatible (Jan 1..Feb 1, 0 sessions).
+	code, raw = doGet("/api/v1/stats?granularity=month&timezone=Asia/Shanghai")
+	if code != http.StatusOK {
+		t.Fatalf("legacy month status = %d; body=%s", code, raw)
+	}
+	var outCalMonth service.VoiceStatsOutput
+	if err := json.Unmarshal(raw, &outCalMonth); err != nil {
+		t.Fatalf("unmarshal legacy month: %v", err)
+	}
+	if outCalMonth.From != "2027-01-01T00:00:00+08:00" || outCalMonth.To != "2027-02-01T00:00:00+08:00" || outCalMonth.SessionCount != 0 {
+		t.Fatalf("unexpected legacy calendar month stats: %+v", outCalMonth)
+	}
+}
+
+func TestStatsDashboardRollingGranularityAndTimezoneNodeVM(t *testing.T) {
+	htmlBytes, err := staticEmbedFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	html := string(htmlBytes)
+	for _, needle := range []string{
+		`data-granularity="24h" type="button">近 24 小时</button>`,
+		`data-granularity="7d" type="button">近 7 天</button>`,
+		`data-granularity="30d" type="button">近 30 天</button>`,
+	} {
+		if !strings.Contains(html, needle) {
+			t.Fatalf("embedded index.html missing %q", needle)
+		}
+	}
+
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+
+	script := `
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+function makeClassList(initial = []) {
+  const s = new Set(initial);
+  return {
+    add: (...c) => c.forEach((x) => s.add(x)),
+    remove: (...c) => c.forEach((x) => s.delete(x)),
+    toggle: (c, f) => (f === undefined ? (s.has(c) ? (s.delete(c), false) : (s.add(c), true)) : (f ? s.add(c) : s.delete(c), Boolean(f))),
+    contains: (c) => s.has(c),
+  };
+}
+function makeNode(id = "") {
+  return {
+    id, value: "", checked: false, disabled: false, textContent: "", className: "",
+    dataset: {}, children: [], listeners: {}, style: {},
+    classList: makeClassList(),
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] || ""; },
+    removeAttribute(k) { delete this[k]; },
+    addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); },
+    appendChild(c) { this.children.push(c); return c; },
+    replaceChildren(...n) { this.children = n; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    pause() {}, load() {}, reset() {}, focus() {},
+  };
+}
+const byId = new Map();
+const getEl = (id) => { if (!byId.has(id)) byId.set(id, makeNode(id)); return byId.get(id); };
+const btn24h = makeNode("g-24h"); btn24h.dataset.granularity = "24h";
+const btn7d = makeNode("g-7d"); btn7d.dataset.granularity = "7d"; btn7d.classList.add("active");
+const btn30d = makeNode("g-30d"); btn30d.dataset.granularity = "30d";
+const granButtons = [btn24h, btn7d, btn30d];
+
+const document = {
+  readyState: "complete",
+  visibilityState: "visible",
+  getElementById: getEl,
+  createElement: (tag) => makeNode(tag),
+  createTextNode: (text) => { const n = makeNode("#text"); n.textContent = String(text); return n; },
+  addEventListener() {},
+  querySelectorAll(sel) {
+    if (sel === "[data-granularity]") return granButtons;
+    return [];
+  },
+};
+
+const statsRequests = [];
+const okResp = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+const fetch = async (url) => {
+  if (url.startsWith("/api/v1/stats?")) {
+    statsRequests.push(url);
+    const qs = new URLSearchParams(url.split("?")[1]);
+    const g = qs.get("granularity");
+    if (g === "24h") {
+      return okResp({ period: "24h", from: "2026-12-31T19:08:00+08:00", to: "2027-01-01T19:08:00+08:00", total_duration_ms: 1800000, session_count: 1, total_turns: 4, self_talk_ratio: 0.5, self_talk_duration_ms: 900000, remote_talk_duration_ms: 900000, by_source_type: {}, by_source_app: {}, by_kind: {}, top_tags: [] });
+    }
+    if (g === "30d") {
+      return okResp({ period: "30d", from: "2026-12-03T00:00:00+08:00", to: "2027-01-01T19:08:00+08:00", total_duration_ms: 5400000, session_count: 3, total_turns: 12, self_talk_ratio: 0.5, self_talk_duration_ms: 2700000, remote_talk_duration_ms: 2700000, by_source_type: {}, by_source_app: {}, by_kind: {}, top_tags: [] });
+    }
+    return okResp({ period: "7d", from: "2026-12-26T00:00:00+08:00", to: "2027-01-01T19:08:00+08:00", total_duration_ms: 3600000, session_count: 2, total_turns: 8, self_talk_ratio: 0.5, self_talk_duration_ms: 1800000, remote_talk_duration_ms: 1800000, by_source_type: {}, by_source_app: {}, by_kind: {}, top_tags: [] });
+  }
+  if (url.startsWith("/api/v1/drafts/count")) return okResp({ count: 0 });
+  return okResp({});
+};
+
+const fakeIntl = {
+  DateTimeFormat: () => ({ resolvedOptions: () => ({ timeZone: "Asia/Shanghai" }) }),
+};
+const makeStorage = () => {
+  const m = new Map();
+  return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) };
+};
+const ctx = {
+  document, fetch, Headers, URLSearchParams, Intl: fakeIntl, Date, console,
+  sessionStorage: makeStorage(), localStorage: makeStorage(),
+  TextEncoder, TextDecoder, setTimeout: () => 1, clearTimeout() {},
+};
+vm.createContext(ctx);
+let source = fs.readFileSync("static/app.js", "utf8");
+const marker = '  if (document.readyState === "loading") {';
+source = source.replace(marker, "  globalThis.testAPI = { state, loadStats, buildStatsQuery, connectWithToken };\n" + marker);
+vm.runInContext(source, ctx);
+
+(async () => {
+  const { state: st, loadStats, buildStatsQuery } = ctx.testAPI;
+  assert.equal(st.granularity, "7d", "default granularity should be 7d");
+  assert.equal(buildStatsQuery(), "/api/v1/stats?granularity=7d&timezone=Asia%2FShanghai");
+
+  st.token = "tok";
+  await loadStats();
+  assert.equal(statsRequests.at(-1), "/api/v1/stats?granularity=7d&timezone=Asia%2FShanghai");
+  assert.equal(byId.get("kpi-sessions").textContent, "2");
+  assert.ok(!byId.get("kpi-range").textContent.includes("2027-01-04"), "7d range must not show future date");
+
+  // Click 30d button (近 30 天)
+  btn30d.listeners.click[0]();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(st.granularity, "30d");
+  assert.equal(statsRequests.at(-1), "/api/v1/stats?granularity=30d&timezone=Asia%2FShanghai");
+  assert.equal(byId.get("kpi-sessions").textContent, "3");
+  assert.ok(!byId.get("kpi-range").textContent.includes("2027-02-01"), "30d range must not show future date");
+
+  // Click 24h button (近 24 小时)
+  btn24h.listeners.click[0]();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(st.granularity, "24h");
+  assert.equal(statsRequests.at(-1), "/api/v1/stats?granularity=24h&timezone=Asia%2FShanghai");
+  assert.equal(byId.get("kpi-sessions").textContent, "1");
+})();
+`
+	cmd := exec.CommandContext(t.Context(), nodePath, "-e", script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node stats rolling granularity test failed: %v\n%s", err, string(out))
+	}
+}

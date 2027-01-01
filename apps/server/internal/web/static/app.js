@@ -163,7 +163,7 @@
     liveRefreshInFlight: false,
     liveRefreshBoostUntil: 0,
     activeTab: "stats",
-    granularity: "week",
+    granularity: "7d",
     sessions: [],
     sessionsNextCursor: "",
     sessionsHasMore: false,
@@ -878,7 +878,7 @@
     const prevToken = state.token;
     state.token = trimmed;
     try {
-      await apiFetch(`/api/v1/stats?granularity=${encodeURIComponent(state.granularity)}`);
+      await apiFetch(buildStatsQuery());
       const audioRes = await apiFetch("/api/v1/web/audio-session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1235,13 +1235,21 @@
     }
   }
 
+  function buildStatsQuery() {
+    const params = new URLSearchParams();
+    params.set("granularity", state.granularity || "7d");
+    const tz = getBrowserTimezone();
+    if (tz) params.set("timezone", tz);
+    return `/api/v1/stats?${params.toString()}`;
+  }
+
   async function loadStats() {
     if (!state.token) return;
     showAlert("");
     const seq = ++state.statsReqSeq;
     try {
       const [stats, draftsData] = await Promise.all([
-        apiFetch(`/api/v1/stats?granularity=${encodeURIComponent(state.granularity)}`),
+        apiFetch(buildStatsQuery()),
         apiFetch("/api/v1/drafts/count?status=pending_review"),
       ]);
       if (seq !== state.statsReqSeq || !state.token) return;
@@ -7725,7 +7733,7 @@
 
     document.querySelectorAll("[data-granularity]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.granularity = btn.dataset.granularity;
+        state.granularity = btn.dataset.granularity || "7d";
         document.querySelectorAll("[data-granularity]").forEach((b) => {
           b.classList.toggle("active", b === btn);
         });
