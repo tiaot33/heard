@@ -17,8 +17,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -157,14 +157,44 @@ func newTestFixture(t *testing.T) *testFixture {
 func TestStaticUIAndSecurityHeaders(t *testing.T) {
 	fx := newTestFixture(t)
 
+	indexResp, err := http.Get(fx.ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	indexBody, _ := io.ReadAll(indexResp.Body)
+	_ = indexResp.Body.Close()
+
+	if indexResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200 (run 'cd apps/server/web && npm run build' or 'make web-build' first)", indexResp.StatusCode)
+	}
+	indexHTML := string(indexBody)
+
+	assetRE := regexp.MustCompile(`(?:src|href)="(/assets/[^"]+)"`)
+	matches := assetRE.FindAllStringSubmatch(indexHTML, -1)
+	var jsPath, cssPath string
+	for _, m := range matches {
+		p := m[1]
+		if strings.HasSuffix(p, ".js") && jsPath == "" {
+			jsPath = p
+		}
+		if strings.HasSuffix(p, ".css") && cssPath == "" {
+			cssPath = p
+		}
+	}
+	if jsPath == "" || cssPath == "" {
+		t.Fatalf("dist/index.html missing expected Vite JS/CSS assets; html=%s", indexHTML)
+	}
+
 	for _, tc := range []struct {
 		path   string
 		wantCT string
 		substr string
 	}{
-		{path: "/", wantCT: "text/html", substr: "heard"},
-		{path: "/assets/app.css", wantCT: "text/css", substr: ".topbar"},
-		{path: "/assets/app.js", wantCT: "text/javascript", substr: "IncrementalSHA256"},
+		{path: "/", wantCT: "text/html", substr: `<div id="root">`},
+		{path: "/favicon.svg", wantCT: "image/svg+xml", substr: "<svg"},
+		{path: "/assets/favicon.svg", wantCT: "image/svg+xml", substr: "<svg"},
+		{path: cssPath, wantCT: "text/css", substr: "--color-rail"},
+		{path: jsPath, wantCT: "text/javascript", substr: "heard"},
 	} {
 		resp, err := http.Get(fx.ts.URL + tc.path)
 		if err != nil {
@@ -193,7 +223,13 @@ func TestStaticUIAndSecurityHeaders(t *testing.T) {
 		}
 	}
 
-	for _, missing := range []string{"/assets/index.html", "/assets/missing.js", "/assets/../web.go", "/does-not-exist"} {
+	for _, forbid := range []string{"http://", "https://", "onclick=", "style="} {
+		if strings.Contains(indexHTML, forbid) {
+			t.Fatalf("GET / unexpectedly contains forbidden %q", forbid)
+		}
+	}
+
+	for _, missing := range []string{"/assets/index.html", "/assets/README.md", "/assets/missing.js", "/assets/../web.go", "/does-not-exist"} {
 		resp, err := http.Get(fx.ts.URL + missing)
 		if err != nil {
 			t.Fatalf("GET %s: %v", missing, err)
@@ -964,64 +1000,19 @@ func TestTranscriptCorrectionDiffAPIAndOfflineAssets(t *testing.T) {
 		t.Fatalf("uncorrected entry should omit raw_text, got %q", out.Entries[1].RawText)
 	}
 
-	assetChecks := []struct {
-		path      string
-		mustHave  []string
-		forbidStr []string
-	}{
-		{
-			path: "/",
-			mustHave: []string{
-				"transcript-diff-toggle", "显示校对原文",
-				"panel-hotwords", "hotwords-add-form", "hotwords-input",
-				"panel-ops", "jobs-list", "pullsync-sources", "plaud-token-form",
-				"detail-edit-form", "detail-delete-confirm", "detail-delete-confirm-text", "filter-speaker",
-			},
-			forbidStr: []string{"http://", "https://", "onclick=", "style="},
-		},
-		{
-			path: "/assets/app.js",
-			mustHave: []string{
-				"computeInlineDiffOps", "renderTranscriptDiffBox", "badge-corrected", "已校对", "显示校对原文", "隐藏校对原文", "raw_text",
-				"/api/v1/search", "openSessionAtMs", "from_ms=", "from_seq=", "segment_seq",
-				"pendingDeleteSessionId", "pendingSessionTarget", "resetAudioPlayer", "detailLoadingSessionId", "clearVisibleSessionDetail", "sessionMutSeq", "speakerRenameReqSeq",
-				"/api/v1/hotwords", "parseHotwordsInput",
-				"handleSessionEditSubmit", "handleConfirmDeleteSession", "/speakers/",
-				"/api/v1/jobs", "/retry",
-				"/api/v1/pullsync/status", "/api/v1/pullsync/plaud/token", "triggerPullSync",
-			},
-			forbidStr: []string{"innerHTML", "http://", "https://"},
-		},
-		{
-			path: "/assets/app.css",
-			mustHave: []string{
-				".badge-corrected", ".transcript-diff-box", ".diff-del", ".diff-ins",
-				".search-mode-bar", ".transcript-row-highlight", ".hotword-chip",
-				".data-table", ".pullsync-card", ".speaker-rename-btn", ".confirm-bar",
-			},
-			forbidStr: []string{"http://", "https://"},
-		},
+	indexResp, err := http.Get(fx.ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
 	}
-	for _, tc := range assetChecks {
-		assetResp, err := http.Get(fx.ts.URL + tc.path)
-		if err != nil {
-			t.Fatalf("GET %s: %v", tc.path, err)
-		}
-		bodyBytes, _ := io.ReadAll(assetResp.Body)
-		_ = assetResp.Body.Close()
-		if assetResp.StatusCode != http.StatusOK {
-			t.Fatalf("GET %s status = %d, want 200", tc.path, assetResp.StatusCode)
-		}
-		body := string(bodyBytes)
-		for _, want := range tc.mustHave {
-			if !strings.Contains(body, want) {
-				t.Fatalf("GET %s missing %q", tc.path, want)
-			}
-		}
-		for _, forbid := range tc.forbidStr {
-			if strings.Contains(body, forbid) {
-				t.Fatalf("GET %s unexpectedly contains forbidden %q", tc.path, forbid)
-			}
+	indexBody, _ := io.ReadAll(indexResp.Body)
+	_ = indexResp.Body.Close()
+	if indexResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", indexResp.StatusCode)
+	}
+	html := string(indexBody)
+	for _, forbid := range []string{"http://", "https://", "onclick=", "style="} {
+		if strings.Contains(html, forbid) {
+			t.Fatalf("GET / unexpectedly contains forbidden %q", forbid)
 		}
 	}
 }
@@ -1227,46 +1218,6 @@ func TestLegacyWAVHealMigratesPathCodecAndWebServesAudioOgg(t *testing.T) {
 	}
 }
 
-func TestEmbeddedAppJSNoLegacyPrimaryBackupRefs(t *testing.T) {
-	raw, err := staticEmbedFS.ReadFile("static/app.js")
-	if err != nil {
-		t.Fatalf("read embedded static/app.js: %v", err)
-	}
-	src := string(raw)
-	legacyProp := strings.Join([]string{"is", "Primary"}, "")
-	if strings.Contains(src, legacyProp) {
-		t.Fatalf("embedded app.js still contains broken %s references", legacyProp)
-	}
-	legacyRole := `role === "` + strings.Join([]string{"back", "up"}, "") + `"`
-	if strings.Contains(src, legacyRole) {
-		t.Fatalf("embedded app.js still contains legacy %s branch", legacyRole)
-	}
-}
-
-func TestEmbeddedOpsContainsComputeNodeAndBulkRetryUI(t *testing.T) {
-	htmlRaw, err := staticEmbedFS.ReadFile("static/index.html")
-	if err != nil {
-		t.Fatalf("read embedded static/index.html: %v", err)
-	}
-	html := string(htmlRaw)
-	for _, needle := range []string{"compute-node-ops-card", "compute-node-refresh-btn", "jobs-retry-failed-btn"} {
-		if !strings.Contains(html, needle) {
-			t.Fatalf("embedded index.html missing expected Ops element %q", needle)
-		}
-	}
-
-	jsRaw, err := staticEmbedFS.ReadFile("static/app.js")
-	if err != nil {
-		t.Fatalf("read embedded static/app.js: %v", err)
-	}
-	js := string(jsRaw)
-	for _, needle := range []string{"/api/v1/ops/status", "/api/v1/jobs/retry-failed", "loadOpsStatus", "retryAllFailedJobs"} {
-		if !strings.Contains(js, needle) {
-			t.Fatalf("embedded app.js missing expected Ops wiring %q", needle)
-		}
-	}
-}
-
 func TestStreamAudioReturns410GoneWhenPrunedWhileTranscriptRemains200(t *testing.T) {
 	ctx := t.Context()
 	fx := newTestFixture(t)
@@ -1320,148 +1271,6 @@ func TestStreamAudioReturns410GoneWhenPrunedWhileTranscriptRemains200(t *testing
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s status = %d, want 200; body=%s", path, resp.StatusCode, body)
 		}
-	}
-}
-
-func TestRestoreRawResetsTranscriptDiffToggleAndTier3CopyMatchesOps(t *testing.T) {
-	htmlBytes, err := staticEmbedFS.ReadFile("static/index.html")
-	if err != nil {
-		t.Fatalf("read static/index.html: %v", err)
-	}
-	html := string(htmlBytes)
-	for _, want := range []string{"整句重写", "多人拆句", "说话人纠偏", "开启多模态带音频精校"} {
-		if !strings.Contains(html, want) {
-			t.Fatalf("index.html Tier 3 copy missing %q", want)
-		}
-	}
-	for _, stale := range []string{"锁定前置 ASR 时间戳与说话人归属", "稀疏错词校准", "开启多模态带音频稀疏校准"} {
-		if strings.Contains(html, stale) {
-			t.Fatalf("index.html still contains outdated Tier 3 copy %q", stale)
-		}
-	}
-
-	appJSBytes, err := staticEmbedFS.ReadFile("static/app.js")
-	if err != nil {
-		t.Fatalf("read static/app.js: %v", err)
-	}
-	if strings.Contains(string(appJSBytes), "多模态稀疏校准") {
-		t.Fatal("app.js still contains outdated Tier 3 copy 多模态稀疏校准")
-	}
-
-	nodePath, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not found in PATH")
-	}
-	script := `
-const fs = require("node:fs");
-const vm = require("node:vm");
-const assert = require("node:assert/strict");
-
-const html = fs.readFileSync("static/index.html", "utf8");
-const ids = new Set(Array.from(html.matchAll(/\bid="([^"]+)"/g), (m) => m[1]));
-const classes = (node) => String(node.className || "").split(/\s+/).filter(Boolean);
-const walk = (node) => [node, ...node.children.flatMap(walk)];
-function makeNode(tag = "div", id = "") {
-  const node = {
-    tagName: tag.toUpperCase(), id, className: "", children: [], listeners: {},
-    dataset: {}, attributes: {}, style: {}, disabled: false, value: "", textContent: "", isConnected: true,
-    appendChild(ch) { this.children.push(ch); ch.parentNode = this; return ch; },
-    replaceChildren(...nodes) { this.children = nodes; for (const ch of nodes) ch.parentNode = this; this.textContent = ""; },
-    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
-    setAttribute(k, v) { this.attributes[k] = String(v); },
-    getAttribute(k) { return this.attributes[k] || ""; },
-    removeAttribute(k) { delete this.attributes[k]; },
-    querySelectorAll(sel) {
-      if (sel.startsWith(".")) return walk(this).slice(1).filter((n) => classes(n).includes(sel.slice(1)));
-      return [];
-    },
-    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
-    load() {}, pause() {}, focus() {}, scrollIntoView() {},
-  };
-  node.classList = {
-    add(...cs) { node.className = Array.from(new Set([...classes(node), ...cs])).join(" "); },
-    remove(...cs) { node.className = classes(node).filter((c) => !cs.includes(c)).join(" "); },
-    contains(c) { return classes(node).includes(c); },
-    toggle(c, force) {
-      const set = new Set(classes(node));
-      const add = force === undefined ? !set.has(c) : Boolean(force);
-      if (add) set.add(c); else set.delete(c);
-      node.className = Array.from(set).join(" ");
-      return add;
-    },
-  };
-  return node;
-}
-
-const byId = new Map(Array.from(ids, (id) => [id, makeNode("div", id)]));
-const document = {
-  readyState: "loading",
-  getElementById(id) { return byId.get(id) || null; },
-  createElement(tag) { return makeNode(tag); },
-  createTextNode(text) { const n = makeNode("#text"); n.textContent = String(text); return n; },
-  addEventListener() {},
-  querySelectorAll() { return []; },
-};
-
-let restored = false;
-const okResp = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
-const fetch = async (url, opts = {}) => {
-  if (url.endsWith("/transcript/restore-raw") && opts.method === "POST") {
-    restored = true;
-    return okResp({ session_id: "sess-1", restored_from_raw: true, segment_count: 1 });
-  }
-  if (url.includes("/transcript?")) {
-    return okResp({
-      session_id: "sess-1", page: 1, total_pages: 1, has_more: false,
-      entries: [{ seq: 0, speaker_label: "spk_0", speaker: "spk_0", channel: "mixed", start_ms: 0, end_ms: 3000, text: "原始台词" }],
-    });
-  }
-  return okResp({
-    session_id: "sess-1", status: "done", has_raw_transcript: true, has_manual_edits: false,
-    has_corrected_segments: false, refinement_summary: null,
-    speakers: [{ speaker_label: "spk_0", talk_duration_ms: 3000, turn_count: 1, talk_ratio: 1 }],
-    audio_assets: [],
-  });
-};
-
-const ctx = { document, fetch, Headers, URLSearchParams, console, TextEncoder, TextDecoder, setTimeout, clearTimeout };
-vm.createContext(ctx);
-let source = fs.readFileSync("static/app.js", "utf8");
-const marker = '  if (document.readyState === "loading") {';
-source = source.replace(marker, "  globalThis.testAPI = { state, renderTranscriptEntries, handleConfirmRestoreRaw };\n" + marker);
-vm.runInContext(source, ctx);
-
-(async () => {
-  const { state: st, renderTranscriptEntries, handleConfirmRestoreRaw } = ctx.testAPI;
-  st.token = "tok";
-  st.selectedSessionId = "sess-1";
-  st.transcriptPage = 1;
-  st.selectedSessionDetail = {
-    session_id: "sess-1", status: "done", has_raw_transcript: true, has_manual_edits: true,
-    refinement_summary: { rewritten: 1 }, speakers: [{ speaker_label: "spk_0" }], audio_assets: [],
-  };
-  st.transcriptEntries = [{
-    seq: 0, speaker_label: "spk_0", speaker: "spk_0", channel: "mixed",
-    start_ms: 0, end_ms: 3000, text: "改后台词", raw_text: "原始台词", refinement_kind: "rewrite",
-  }];
-  st.showAllCorrectionDiffs = true;
-  renderTranscriptEntries();
-
-  const toggleBtn = byId.get("transcript-diff-toggle");
-  assert.equal(toggleBtn.classList.contains("hidden"), false, "toggle should be visible before restore");
-  assert.equal(toggleBtn.textContent, "隐藏校对原文");
-
-  await handleConfirmRestoreRaw();
-  assert.equal(restored, true);
-  assert.equal(st.showAllCorrectionDiffs, false, "showAllCorrectionDiffs must reset to false after restore");
-  assert.equal(toggleBtn.classList.contains("hidden"), true, "toggle must be hidden after restore");
-  assert.equal(toggleBtn.textContent, "显示校对原文");
-  assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
-})();
-`
-	cmd := exec.CommandContext(t.Context(), nodePath, "-e", script)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("node diff-toggle restore test failed: %v\n%s", err, string(out))
 	}
 }
 
@@ -1582,146 +1391,5 @@ func TestHandleGetStatsTimezoneAndRollingWindows(t *testing.T) {
 	}
 	if outCalMonth.From != "2027-01-01T00:00:00+08:00" || outCalMonth.To != "2027-02-01T00:00:00+08:00" || outCalMonth.SessionCount != 0 {
 		t.Fatalf("unexpected legacy calendar month stats: %+v", outCalMonth)
-	}
-}
-
-func TestStatsDashboardRollingGranularityAndTimezoneNodeVM(t *testing.T) {
-	htmlBytes, err := staticEmbedFS.ReadFile("static/index.html")
-	if err != nil {
-		t.Fatalf("read embedded index.html: %v", err)
-	}
-	html := string(htmlBytes)
-	for _, needle := range []string{
-		`data-granularity="24h" type="button">近 24 小时</button>`,
-		`data-granularity="7d" type="button">近 7 天</button>`,
-		`data-granularity="30d" type="button">近 30 天</button>`,
-	} {
-		if !strings.Contains(html, needle) {
-			t.Fatalf("embedded index.html missing %q", needle)
-		}
-	}
-
-	nodePath, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
-
-	script := `
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const vm = require("node:vm");
-
-function makeClassList(initial = []) {
-  const s = new Set(initial);
-  return {
-    add: (...c) => c.forEach((x) => s.add(x)),
-    remove: (...c) => c.forEach((x) => s.delete(x)),
-    toggle: (c, f) => (f === undefined ? (s.has(c) ? (s.delete(c), false) : (s.add(c), true)) : (f ? s.add(c) : s.delete(c), Boolean(f))),
-    contains: (c) => s.has(c),
-  };
-}
-function makeNode(id = "") {
-  return {
-    id, value: "", checked: false, disabled: false, textContent: "", className: "",
-    dataset: {}, children: [], listeners: {}, style: {},
-    classList: makeClassList(),
-    setAttribute(k, v) { this[k] = v; },
-    getAttribute(k) { return this[k] || ""; },
-    removeAttribute(k) { delete this[k]; },
-    addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); },
-    appendChild(c) { this.children.push(c); return c; },
-    replaceChildren(...n) { this.children = n; },
-    querySelectorAll() { return []; },
-    querySelector() { return null; },
-    pause() {}, load() {}, reset() {}, focus() {},
-  };
-}
-const byId = new Map();
-const getEl = (id) => { if (!byId.has(id)) byId.set(id, makeNode(id)); return byId.get(id); };
-const btn24h = makeNode("g-24h"); btn24h.dataset.granularity = "24h";
-const btn7d = makeNode("g-7d"); btn7d.dataset.granularity = "7d"; btn7d.classList.add("active");
-const btn30d = makeNode("g-30d"); btn30d.dataset.granularity = "30d";
-const granButtons = [btn24h, btn7d, btn30d];
-
-const document = {
-  readyState: "complete",
-  visibilityState: "visible",
-  getElementById: getEl,
-  createElement: (tag) => makeNode(tag),
-  createTextNode: (text) => { const n = makeNode("#text"); n.textContent = String(text); return n; },
-  addEventListener() {},
-  querySelectorAll(sel) {
-    if (sel === "[data-granularity]") return granButtons;
-    return [];
-  },
-};
-
-const statsRequests = [];
-const okResp = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
-const fetch = async (url) => {
-  if (url.startsWith("/api/v1/stats?")) {
-    statsRequests.push(url);
-    const qs = new URLSearchParams(url.split("?")[1]);
-    const g = qs.get("granularity");
-    if (g === "24h") {
-      return okResp({ period: "24h", from: "2026-12-31T19:08:00+08:00", to: "2027-01-01T19:08:00+08:00", total_duration_ms: 1800000, session_count: 1, total_turns: 4, self_talk_ratio: 0.5, self_talk_duration_ms: 900000, remote_talk_duration_ms: 900000, by_source_type: {}, by_source_app: {}, by_kind: {}, top_tags: [] });
-    }
-    if (g === "30d") {
-      return okResp({ period: "30d", from: "2026-12-03T00:00:00+08:00", to: "2027-01-01T19:08:00+08:00", total_duration_ms: 5400000, session_count: 3, total_turns: 12, self_talk_ratio: 0.5, self_talk_duration_ms: 2700000, remote_talk_duration_ms: 2700000, by_source_type: {}, by_source_app: {}, by_kind: {}, top_tags: [] });
-    }
-    return okResp({ period: "7d", from: "2026-12-26T00:00:00+08:00", to: "2027-01-01T19:08:00+08:00", total_duration_ms: 3600000, session_count: 2, total_turns: 8, self_talk_ratio: 0.5, self_talk_duration_ms: 1800000, remote_talk_duration_ms: 1800000, by_source_type: {}, by_source_app: {}, by_kind: {}, top_tags: [] });
-  }
-  if (url.startsWith("/api/v1/drafts/count")) return okResp({ count: 0 });
-  return okResp({});
-};
-
-const fakeIntl = {
-  DateTimeFormat: () => ({ resolvedOptions: () => ({ timeZone: "Asia/Shanghai" }) }),
-};
-const makeStorage = () => {
-  const m = new Map();
-  return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) };
-};
-const ctx = {
-  document, fetch, Headers, URLSearchParams, Intl: fakeIntl, Date, console,
-  sessionStorage: makeStorage(), localStorage: makeStorage(),
-  TextEncoder, TextDecoder, setTimeout: () => 1, clearTimeout() {},
-};
-vm.createContext(ctx);
-let source = fs.readFileSync("static/app.js", "utf8");
-const marker = '  if (document.readyState === "loading") {';
-source = source.replace(marker, "  globalThis.testAPI = { state, loadStats, buildStatsQuery, connectWithToken };\n" + marker);
-vm.runInContext(source, ctx);
-
-(async () => {
-  const { state: st, loadStats, buildStatsQuery } = ctx.testAPI;
-  assert.equal(st.granularity, "7d", "default granularity should be 7d");
-  assert.equal(buildStatsQuery(), "/api/v1/stats?granularity=7d&timezone=Asia%2FShanghai");
-
-  st.token = "tok";
-  await loadStats();
-  assert.equal(statsRequests.at(-1), "/api/v1/stats?granularity=7d&timezone=Asia%2FShanghai");
-  assert.equal(byId.get("kpi-sessions").textContent, "2");
-  assert.ok(!byId.get("kpi-range").textContent.includes("2027-01-04"), "7d range must not show future date");
-
-  // Click 30d button (近 30 天)
-  btn30d.listeners.click[0]();
-  await new Promise((r) => setImmediate(r));
-  assert.equal(st.granularity, "30d");
-  assert.equal(statsRequests.at(-1), "/api/v1/stats?granularity=30d&timezone=Asia%2FShanghai");
-  assert.equal(byId.get("kpi-sessions").textContent, "3");
-  assert.ok(!byId.get("kpi-range").textContent.includes("2027-02-01"), "30d range must not show future date");
-
-  // Click 24h button (近 24 小时)
-  btn24h.listeners.click[0]();
-  await new Promise((r) => setImmediate(r));
-  assert.equal(st.granularity, "24h");
-  assert.equal(statsRequests.at(-1), "/api/v1/stats?granularity=24h&timezone=Asia%2FShanghai");
-  assert.equal(byId.get("kpi-sessions").textContent, "1");
-})();
-`
-	cmd := exec.CommandContext(t.Context(), nodePath, "-e", script)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("node stats rolling granularity test failed: %v\n%s", err, string(out))
 	}
 }

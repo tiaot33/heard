@@ -1,0 +1,80 @@
+/* heard Web Console Design Tokens — Direction C: Pure-White Minimal Editorial (Granola / Apple Notes) */
+:root,
+[data-appearance="light"] {
+  /* Surfaces — whisper-light mist + pure white reading canvas */
+  --color-bg: #ffffff;
+  --color-canvas: #ffffff;
+  --color-surface: #ffffff;
+  --color-rail: #f5f5f7;
+  --color-surface-subtle: #efeff2;
+  --color-surface-wash: #fbfbfc;
+  --color-surface-hover: rgba(17, 19, 24, 0.045);
+  --color-fill: rgba(17, 19, 24, 0.06);
+
+  /* Hairlines & borders — barely-there tonal separation */
+  --color-separator: rgba(17, 19, 24, 0.07);
+  --color-border: rgba(17, 19, 24, 0.11);
+  --color-border-strong: rgba(17, 19, 24, 0.20);
+
+  /* Three ink roles (>= 4.5:1 on white) */
+  --color-text: #111318;
+  --color-text-secondary: #4e535e;
+  --color-text-muted: #707582;
+
+  /* Brand ink primary + restrained REC crimson accent */
+  --color-accent: #111318;
+  --color-accent-hover: #272b34;
+  --color-accent-text: #111318;
+  --color-accent-soft: rgba(17, 19, 24, 0.06);
+  --color-accent-border: rgba(17, 19, 24, 0.18);
+
+  --color-live: #e5484d;
+  --color-live-soft: rgba(229, 72, 77, 0.10);
+  --color-live-border: rgba(229, 72, 77, 0.26);
+
+  /* Semantic roles (quiet, archival) */
+  --color-ok: #15803d;
+  --color-ok-bg: #eef8f1;
+  --color-ok-border: rgba(21, 128, 61, 0.20);
+  --color-warn: #925400;
+  --color-warn-bg: #fef7e8;
+  --color-warn-border: rgba(146, 84, 0, 0.22);
+  --color-danger: #c81e2b;
+  --color-danger-bg: #fef1f2;
+  --color-danger-border: rgba(200, 30, 43, 0.22);
+
+  /* Floating dark capsule island */
+  --color-island-bg: #14161b;
+  --color-island-text: #ffffff;
+  --color-island-muted: rgba(255, 255, 255, 0.62);
+
+  /* Typography */
+  --font-body: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", "Hiragino Sans GB", "Inter", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  /* Spacing scale (4px grid) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Radii */
+  --radius-sm: 6px;
+  --radius-md: 9px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-pill: 999px;
+
+  /* Whisper-soft neutral elevation */
+  --shadow-sm: 0 1px 2px rgba(17, 19, 24, 0.05);
+  --shadow-md: 0 4px 16px rgba(17, 19, 24, 0.07), 0 1px 3px rgba(17, 19, 24, 0.04);
+  --shadow-lg: 0 14px 36px rgba(17, 19, 24, 0.16), 0 2px 8px rgba(17, 19, 24, 0.06);
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 150ms;
+  --dur-med: 220ms;
+}
