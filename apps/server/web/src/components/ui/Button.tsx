@@ -14,7 +14,7 @@ const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
     "border-0 bg-[var(--color-accent)] text-white hover:bg-[var(--color-accent-hover)] active:scale-[0.985]",
   pill:
-    "border-0 rounded-full bg-[var(--color-accent)] text-white hover:bg-[var(--color-accent-hover)] active:scale-[0.985]",
+    "border-0 bg-[var(--color-accent)] text-white hover:bg-[var(--color-accent-hover)] active:scale-[0.985]",
   secondary:
     "border border-[var(--color-border)] bg-[var(--color-canvas)] text-[var(--color-text)] hover:border-[var(--color-border-strong)] hover:bg-[var(--color-surface-wash)]",
   ghost:
@@ -24,11 +24,19 @@ const VARIANT_CLASSES: Record<ButtonVariant, string> = {
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {
-  xs: "h-7 px-2.5 text-xs rounded-[var(--radius-sm)] gap-1.5",
-  sm: "h-8 px-3 text-[13px] rounded-[var(--radius-sm)] gap-1.5",
-  md: "h-9 px-3.5 text-[13.5px] rounded-[var(--radius-md)] gap-2",
-  lg: "h-11 px-5 text-sm rounded-full gap-2",
-  icon: "h-8 w-8 p-0 rounded-[var(--radius-sm)]",
+  xs: "h-7 px-2.5 text-xs gap-1.5",
+  sm: "h-8 px-3 text-[13px] gap-1.5",
+  md: "h-9 px-3.5 text-[13.5px] gap-2",
+  lg: "h-11 px-5 text-sm gap-2",
+  icon: "h-8 w-8 p-0",
+};
+
+const SIZE_RADIUS: Record<ButtonSize, string> = {
+  xs: "rounded-[var(--radius-sm)]",
+  sm: "rounded-[var(--radius-sm)]",
+  md: "rounded-[var(--radius-md)]",
+  lg: "rounded-full",
+  icon: "rounded-[var(--radius-sm)]",
 };
 
 export function Button({
@@ -44,8 +52,8 @@ export function Button({
       className={cn(
         "inline-flex items-center justify-center font-medium cursor-pointer select-none transition-[background-color,border-color,color,transform] duration-150 disabled:opacity-50 disabled:cursor-not-allowed",
         SIZE_CLASSES[size],
+        variant === "pill" ? "rounded-full" : SIZE_RADIUS[size],
         VARIANT_CLASSES[variant],
-        variant === "pill" && "rounded-full",
         className,
       )}
       {...props}

@@ -505,4 +505,57 @@ describe("Phase 0 AuthScreen, AppShell, routing, banners, shortcuts & guards", (
     });
     expect(localStorage.getItem(TOKEN_STORAGE_KEY)).toBeNull();
   });
+
+  it("switches desktop rail 3-segment tabs, rail icons, and mobile dock active states without conflicting bg-transparent classes", async () => {
+    installFetchMock({ asrConfigured: true, pendingDraftsCount: 2 });
+    saveStoredToken("heard-phase0-test-token", true);
+    const user = userEvent.setup();
+    render(<App />);
+
+    const tabMemories = await screen.findByRole("tab", { name: "记忆" });
+    const tabDigests = screen.getByRole("tab", { name: "简报" });
+    const tabPeople = screen.getByRole("tab", { name: "人物" });
+
+    // Initial: 记忆 selected, zero conflicting Tailwind bg-transparent / border-0 on segmented tabs
+    expect(tabMemories).toHaveAttribute("aria-selected", "true");
+    expect(tabDigests).toHaveAttribute("aria-selected", "false");
+    expect(tabPeople).toHaveAttribute("aria-selected", "false");
+    expect(tabMemories.className).toContain("heard-segmented-tab");
+    expect(tabMemories.className).not.toContain("bg-transparent");
+    expect(tabMemories.className).not.toContain("border-0");
+
+    // Switch to 简报
+    await user.click(tabDigests);
+    await waitFor(() => {
+      expect(tabDigests).toHaveAttribute("aria-selected", "true");
+    });
+    expect(tabMemories).toHaveAttribute("aria-selected", "false");
+    expect(window.location.hash).toBe("#/digests");
+    const dailyBtn = screen.getByRole("button", { name: /每日记忆简报/ });
+    expect(dailyBtn).toHaveAttribute("data-active", "true");
+    expect(dailyBtn.className).toContain("heard-rail-item");
+    expect(dailyBtn.className).not.toContain("bg-transparent");
+
+    // Switch to 人物
+    await user.click(tabPeople);
+    await waitFor(() => {
+      expect(tabPeople).toHaveAttribute("aria-selected", "true");
+    });
+    expect(tabDigests).toHaveAttribute("aria-selected", "false");
+    expect(window.location.hash).toBe("#/speakers");
+    const clustersBtn = screen.getByRole("button", { name: /未归属声纹簇/ });
+    expect(clustersBtn).toHaveAttribute("data-active", "true");
+
+    // Switch to Settings -> top-right settings icon active without conflicting bg-transparent
+    const settingsBtns = screen.getAllByRole("button", { name: "系统设置与运维" });
+    await user.click(settingsBtns[0]);
+    await waitFor(() => {
+      expect(window.location.hash).toBe("#/settings");
+    });
+    expect(settingsBtns[0]).toHaveAttribute("data-active", "true");
+    expect(settingsBtns[0].className).toContain("heard-rail-icon-btn");
+    expect(settingsBtns[0].className).not.toContain("bg-transparent");
+    expect(settingsBtns[1]).toHaveAttribute("data-active", "true");
+    expect(settingsBtns[1].className).not.toContain("bg-transparent");
+  });
 });

@@ -56,7 +56,7 @@ export function TabsList({
       aria-label={ariaLabel}
       className={cn(
         variant === "segmented"
-          ? "grid auto-cols-fr grid-flow-col gap-0.5 rounded-[var(--radius-md)] bg-[rgba(17,19,24,0.055)] p-[3px]"
+          ? "grid auto-cols-fr grid-flow-col gap-0.5 rounded-[var(--radius-md)] bg-[rgba(17,19,24,0.08)] p-[3px]"
           : "flex items-center gap-1 border-b border-[var(--color-separator)]",
         className,
       )}
@@ -86,10 +86,10 @@ export function TabsTrigger({
       value={value}
       disabled={disabled}
       className={cn(
-        "cursor-pointer border-0 bg-transparent transition-[background-color,color,box-shadow] duration-150 disabled:opacity-45 disabled:cursor-not-allowed",
+        "cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 disabled:opacity-45 disabled:cursor-not-allowed",
         variant === "segmented"
-          ? "h-7 rounded-[7px] px-2.5 text-[13px] font-medium text-[var(--color-text-secondary)] hover:text-[var(--color-text)] data-[selected]:bg-[var(--color-canvas)] data-[selected]:font-semibold data-[selected]:text-[var(--color-text)] data-[selected]:shadow-[var(--shadow-sm)]"
-          : "relative inline-flex h-11 items-center gap-1.5 px-3 text-[13px] font-medium text-[var(--color-text-secondary)] hover:text-[var(--color-text)] data-[selected]:font-semibold data-[selected]:text-[var(--color-text)]",
+          ? "h-7 rounded-[7px] border border-transparent bg-transparent px-2.5 text-[13px] font-medium text-[#646975] hover:bg-[rgba(17,19,24,0.035)] hover:text-[var(--color-text)] data-[selected]:border-[rgba(17,19,24,0.09)] data-[selected]:bg-[#ffffff] data-[selected]:font-semibold data-[selected]:text-[var(--color-text)] data-[selected]:shadow-[0_1px_3px_rgba(17,19,24,0.12),0_1px_1px_rgba(17,19,24,0.06)]"
+          : "relative inline-flex h-11 items-center gap-1.5 border-0 bg-transparent px-3 text-[13px] font-medium text-[#646975] hover:text-[var(--color-text)] data-[selected]:font-semibold data-[selected]:text-[var(--color-text)]",
         className,
       )}
     >

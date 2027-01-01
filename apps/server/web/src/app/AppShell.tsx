@@ -253,12 +253,10 @@ export function AppShell({ children }: AppShellProps) {
               type="button"
               title={pendingDraftsCount > 0 ? `草稿审阅 (${pendingDraftsCount})` : "草稿审阅"}
               aria-label={pendingDraftsCount > 0 ? `草稿审阅，${pendingDraftsCount} 条待审` : "草稿审阅"}
+              data-active={state.route === "drafts" ? "true" : "false"}
+              aria-current={state.route === "drafts" ? "page" : undefined}
               onClick={() => void navigate({ route: "drafts" })}
-              className={cn(
-                "relative inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-sm)] border-0 bg-transparent text-[var(--color-text-secondary)] transition-colors duration-150 hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text)] cursor-pointer",
-                state.route === "drafts" &&
-                  "bg-[var(--color-canvas)] text-[var(--color-text)] shadow-[var(--shadow-sm)]",
-              )}
+              className="heard-rail-icon-btn"
             >
               <Inbox size={16} />
               {pendingDraftsCount > 0 ? (
@@ -275,12 +273,10 @@ export function AppShell({ children }: AppShellProps) {
               type="button"
               title="系统设置与运维"
               aria-label="系统设置与运维"
+              data-active={inSettingsWorkspace ? "true" : "false"}
+              aria-current={inSettingsWorkspace ? "page" : undefined}
               onClick={() => void navigate({ route: "settings" })}
-              className={cn(
-                "relative inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-sm)] border-0 bg-transparent text-[var(--color-text-secondary)] transition-colors duration-150 hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text)] cursor-pointer",
-                inSettingsWorkspace &&
-                  "bg-[var(--color-canvas)] text-[var(--color-text)] shadow-[var(--shadow-sm)]",
-              )}
+              className="heard-rail-icon-btn"
             >
               <Settings size={16} />
             </button>
@@ -292,7 +288,7 @@ export function AppShell({ children }: AppShellProps) {
           <div
             role="tablist"
             aria-label="主视图切换"
-            className="grid grid-cols-3 gap-0.5 rounded-[var(--radius-md)] bg-[rgba(17,19,24,0.055)] p-[3px]"
+            className="heard-segmented"
           >
             {(
               [
@@ -309,11 +305,7 @@ export function AppShell({ children }: AppShellProps) {
                   role="tab"
                   aria-selected={active}
                   onClick={() => handleSelectRailTab(tab.id)}
-                  className={cn(
-                    "h-7 rounded-[7px] border-0 bg-transparent text-[13px] font-medium text-[var(--color-text-secondary)] transition-[background-color,color,box-shadow] duration-150 hover:text-[var(--color-text)] cursor-pointer",
-                    active &&
-                      "bg-[var(--color-canvas)] font-semibold text-[var(--color-text)] shadow-[var(--shadow-sm)]",
-                  )}
+                  className="heard-segmented-tab"
                 >
                   {tab.label}
                 </button>
@@ -348,8 +340,10 @@ export function AppShell({ children }: AppShellProps) {
                   notify.info(next ? "已展开筛选条件（Phase 1 将提供日期/来源/标签筛选）" : "已收起筛选条件");
                 }}
                 className={cn(
-                  "inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--color-text-secondary)] transition-colors duration-150 hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text)] cursor-pointer",
-                  railFilterOpen && "bg-[var(--color-accent-soft)] text-[var(--color-text)]",
+                  "inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-[6px] border-0 transition-colors duration-150 cursor-pointer",
+                  railFilterOpen
+                    ? "bg-[var(--color-accent-soft)] text-[var(--color-text)]"
+                    : "bg-transparent text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text)]",
                 )}
               >
                 <SlidersHorizontal size={13} />
@@ -379,18 +373,17 @@ export function AppShell({ children }: AppShellProps) {
                         <button
                           key={item.session_id}
                           type="button"
+                          data-active={active ? "true" : "false"}
+                          aria-current={active ? "page" : undefined}
                           onClick={() =>
                             void navigate({ route: "sessions", sessionId: item.session_id })
                           }
-                          className={cn(
-                            "mb-0.5 flex w-full flex-col gap-0.5 rounded-[var(--radius-md)] border-0 bg-transparent px-2.5 py-2 text-left transition-colors duration-150 hover:bg-[var(--color-surface-hover)] cursor-pointer",
-                            active && "bg-[var(--color-canvas)] shadow-[var(--shadow-sm)]",
-                          )}
+                          className="heard-rail-item"
                         >
                           <div
                             className={cn(
-                              "truncate text-[13px] font-medium text-[var(--color-text)]",
-                              active && "font-semibold",
+                              "truncate text-[13px] text-[var(--color-text)]",
+                              active ? "font-semibold" : "font-medium",
                             )}
                           >
                             {item.title || "未命名会话"}
@@ -419,14 +412,20 @@ export function AppShell({ children }: AppShellProps) {
             <div>
               <button
                 type="button"
+                data-active={state.route === "stats" ? "true" : "false"}
+                aria-current={state.route === "stats" ? "page" : undefined}
                 onClick={() => void navigate({ route: "stats" })}
-                className={cn(
-                  "mb-2 flex w-full items-center justify-between rounded-[var(--radius-md)] border border-[var(--color-separator)] bg-white/80 px-2.5 py-2 text-[13px] font-medium text-[var(--color-text)] transition-colors duration-150 hover:border-[var(--color-border)] hover:bg-[var(--color-canvas)] cursor-pointer",
-                  state.route === "stats" && "border-[var(--color-border)] bg-[var(--color-canvas)] font-semibold shadow-[var(--shadow-sm)]",
-                )}
+                className="heard-rail-shortcut"
               >
                 <span className="inline-flex items-center gap-2">
-                  <BarChart3 size={15} className="text-[var(--color-text-secondary)]" />
+                  <BarChart3
+                    size={15}
+                    className={
+                      state.route === "stats"
+                        ? "text-[var(--color-text)]"
+                        : "text-[var(--color-text-secondary)]"
+                    }
+                  />
                   <span>统计看板</span>
                 </span>
                 <ChevronRight size={14} className="text-[var(--color-text-muted)]" />
@@ -435,101 +434,150 @@ export function AppShell({ children }: AppShellProps) {
               <div className="px-1 pt-2 pb-1 text-[11px] font-semibold text-[var(--color-text-muted)]">
                 记忆简报
               </div>
-              <button
-                type="button"
-                onClick={() => void navigate({ route: "digests", query: { period: "daily" } })}
-                className={cn(
-                  "mb-0.5 flex w-full flex-col gap-0.5 rounded-[var(--radius-md)] border-0 bg-transparent px-2.5 py-2 text-left transition-colors duration-150 hover:bg-[var(--color-surface-hover)] cursor-pointer",
-                  state.route === "digests" &&
-                    (state.query.period ?? "daily") === "daily" &&
-                    "bg-[var(--color-canvas)] shadow-[var(--shadow-sm)]",
-                )}
-              >
-                <div className="truncate text-[13px] font-medium text-[var(--color-text)]">
-                  每日记忆简报
-                </div>
-                <div className="text-xs text-[var(--color-text-muted)]">按日聚合关键结论与待办</div>
-              </button>
-              <button
-                type="button"
-                onClick={() => void navigate({ route: "digests", query: { period: "weekly" } })}
-                className={cn(
-                  "mb-0.5 flex w-full flex-col gap-0.5 rounded-[var(--radius-md)] border-0 bg-transparent px-2.5 py-2 text-left transition-colors duration-150 hover:bg-[var(--color-surface-hover)] cursor-pointer",
-                  state.route === "digests" &&
-                    state.query.period === "weekly" &&
-                    "bg-[var(--color-canvas)] shadow-[var(--shadow-sm)]",
-                )}
-              >
-                <div className="truncate text-[13px] font-medium text-[var(--color-text)]">
-                  每周记忆周报
-                </div>
-                <div className="text-xs text-[var(--color-text-muted)]">按周回顾主题与核心参与人</div>
-              </button>
+              {(() => {
+                const dailyActive =
+                  state.route === "digests" && (state.query.period ?? "daily") === "daily";
+                const weeklyActive =
+                  state.route === "digests" && state.query.period === "weekly";
+                return (
+                  <>
+                    <button
+                      type="button"
+                      data-active={dailyActive ? "true" : "false"}
+                      aria-current={dailyActive ? "page" : undefined}
+                      onClick={() => void navigate({ route: "digests", query: { period: "daily" } })}
+                      className="heard-rail-item"
+                    >
+                      <div
+                        className={cn(
+                          "truncate text-[13px] text-[var(--color-text)]",
+                          dailyActive ? "font-semibold" : "font-medium",
+                        )}
+                      >
+                        每日记忆简报
+                      </div>
+                      <div className="text-xs text-[var(--color-text-muted)]">
+                        按日聚合关键结论与待办
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      data-active={weeklyActive ? "true" : "false"}
+                      aria-current={weeklyActive ? "page" : undefined}
+                      onClick={() => void navigate({ route: "digests", query: { period: "weekly" } })}
+                      className="heard-rail-item"
+                    >
+                      <div
+                        className={cn(
+                          "truncate text-[13px] text-[var(--color-text)]",
+                          weeklyActive ? "font-semibold" : "font-medium",
+                        )}
+                      >
+                        每周记忆周报
+                      </div>
+                      <div className="text-xs text-[var(--color-text-muted)]">
+                        按周回顾主题与核心参与人
+                      </div>
+                    </button>
+                  </>
+                );
+              })()}
             </div>
           ) : (
             <div>
-              <button
-                type="button"
-                onClick={() => void navigate({ route: "speakers" })}
-                className={cn(
-                  "mb-2 flex w-full items-center justify-between rounded-[var(--radius-md)] border border-[var(--color-separator)] bg-white/80 px-2.5 py-2 text-[13px] font-medium text-[var(--color-text)] transition-colors duration-150 hover:border-[var(--color-border)] hover:bg-[var(--color-canvas)] cursor-pointer",
-                  state.route === "speakers" && "border-[var(--color-border)] bg-[var(--color-canvas)] shadow-[var(--shadow-sm)]",
-                )}
-              >
-                <span className="inline-flex items-center gap-2">
-                  <Users size={15} className="text-[var(--color-text-secondary)]" />
-                  <span>未归属声纹簇</span>
-                </span>
-                <span
-                  className={cn(
-                    "tabular-nums rounded-full px-1.5 py-0.5 text-[11px]",
-                    railData.unmatchedClustersCount > 0
-                      ? "bg-[var(--color-live-soft)] font-semibold text-[var(--color-live)]"
-                      : "bg-[var(--color-surface-subtle)] text-[var(--color-text-secondary)]",
-                  )}
-                >
-                  {railData.unmatchedClustersCount}
-                </span>
-              </button>
+              {(() => {
+                const clustersActive = state.route === "speakers" && !state.query.id;
+                const hotwordsActive = state.route === "hotwords";
+                return (
+                  <>
+                    <button
+                      type="button"
+                      data-active={clustersActive ? "true" : "false"}
+                      aria-current={clustersActive ? "page" : undefined}
+                      onClick={() => void navigate({ route: "speakers" })}
+                      className="heard-rail-shortcut"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Users
+                          size={15}
+                          className={
+                            clustersActive
+                              ? "text-[var(--color-text)]"
+                              : "text-[var(--color-text-secondary)]"
+                          }
+                        />
+                        <span>未归属声纹簇</span>
+                      </span>
+                      <span
+                        className={cn(
+                          "tabular-nums rounded-full px-1.5 py-0.5 text-[11px]",
+                          railData.unmatchedClustersCount > 0
+                            ? "bg-[var(--color-live-soft)] font-semibold text-[var(--color-live)]"
+                            : "bg-[var(--color-surface-subtle)] text-[var(--color-text-secondary)]",
+                        )}
+                      >
+                        {railData.unmatchedClustersCount}
+                      </span>
+                    </button>
 
-              <button
-                type="button"
-                onClick={() => void navigate({ route: "hotwords" })}
-                className={cn(
-                  "mb-2 flex w-full items-center justify-between rounded-[var(--radius-md)] border border-[var(--color-separator)] bg-white/80 px-2.5 py-2 text-[13px] font-medium text-[var(--color-text)] transition-colors duration-150 hover:border-[var(--color-border)] hover:bg-[var(--color-canvas)] cursor-pointer",
-                  state.route === "hotwords" && "border-[var(--color-border)] bg-[var(--color-canvas)] shadow-[var(--shadow-sm)]",
-                )}
-              >
-                <span className="inline-flex items-center gap-2">
-                  <Tag size={15} className="text-[var(--color-text-secondary)]" />
-                  <span>热词表</span>
-                </span>
-                <span className="tabular-nums rounded-full bg-[var(--color-surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--color-text-secondary)]">
-                  {railData.hotwordsCount}
-                </span>
-              </button>
+                    <button
+                      type="button"
+                      data-active={hotwordsActive ? "true" : "false"}
+                      aria-current={hotwordsActive ? "page" : undefined}
+                      onClick={() => void navigate({ route: "hotwords" })}
+                      className="heard-rail-shortcut"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Tag
+                          size={15}
+                          className={
+                            hotwordsActive
+                              ? "text-[var(--color-text)]"
+                              : "text-[var(--color-text-secondary)]"
+                          }
+                        />
+                        <span>热词表</span>
+                      </span>
+                      <span className="tabular-nums rounded-full bg-[var(--color-surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--color-text-secondary)]">
+                        {railData.hotwordsCount}
+                      </span>
+                    </button>
+                  </>
+                );
+              })()}
 
               <div className="px-1 pt-2 pb-1 text-[11px] font-semibold text-[var(--color-text-muted)]">
                 已建档说话人
               </div>
               {railData.speakers.length > 0 ? (
-                railData.speakers.map((sp) => (
-                  <button
-                    key={sp.speaker_id}
-                    type="button"
-                    onClick={() =>
-                      void navigate({ route: "speakers", query: { id: sp.speaker_id } })
-                    }
-                    className="mb-0.5 flex w-full flex-col gap-0.5 rounded-[var(--radius-md)] border-0 bg-transparent px-2.5 py-2 text-left transition-colors duration-150 hover:bg-[var(--color-surface-hover)] cursor-pointer"
-                  >
-                    <div className="truncate text-[13px] font-medium text-[var(--color-text)]">
-                      {sp.display_name || "未命名"}
-                    </div>
-                    <div className="tabular-nums text-xs text-[var(--color-text-muted)]">
-                      {sp.session_count} 场会话 · {sp.verified_embedding_count} 条声纹
-                    </div>
-                  </button>
-                ))
+                railData.speakers.map((sp) => {
+                  const active =
+                    state.route === "speakers" && state.query.id === sp.speaker_id;
+                  return (
+                    <button
+                      key={sp.speaker_id}
+                      type="button"
+                      data-active={active ? "true" : "false"}
+                      aria-current={active ? "page" : undefined}
+                      onClick={() =>
+                        void navigate({ route: "speakers", query: { id: sp.speaker_id } })
+                      }
+                      className="heard-rail-item"
+                    >
+                      <div
+                        className={cn(
+                          "truncate text-[13px] text-[var(--color-text)]",
+                          active ? "font-semibold" : "font-medium",
+                        )}
+                      >
+                        {sp.display_name || "未命名"}
+                      </div>
+                      <div className="tabular-nums text-xs text-[var(--color-text-muted)]">
+                        {sp.session_count} 场会话 · {sp.verified_embedding_count} 条声纹
+                      </div>
+                    </button>
+                  );
+                })
               ) : (
                 <div className="px-2 py-2 text-xs text-[var(--color-text-muted)]">
                   暂无已建档说话人
@@ -616,10 +664,13 @@ export function AppShell({ children }: AppShellProps) {
             <button
               type="button"
               aria-label={pendingDraftsCount > 0 ? `草稿审阅，${pendingDraftsCount} 条待审` : "草稿审阅"}
+              data-active={state.route === "drafts" ? "true" : "false"}
               onClick={() => void navigate({ route: "drafts" })}
               className={cn(
-                "relative inline-flex h-[38px] w-[38px] items-center justify-center rounded-[9px] border-0 bg-transparent text-[var(--color-text)] hover:bg-[var(--color-surface-hover)] cursor-pointer",
-                state.route === "drafts" && "bg-[var(--color-rail)]",
+                "relative inline-flex h-[38px] w-[38px] items-center justify-center rounded-[9px] border transition-colors duration-150 cursor-pointer",
+                state.route === "drafts"
+                  ? "border-[rgba(17,19,24,0.09)] bg-[var(--color-rail)] text-[var(--color-text)] shadow-[0_1px_2px_rgba(17,19,24,0.08)]"
+                  : "border-transparent bg-transparent text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text)]",
               )}
             >
               <Inbox size={18} />
@@ -633,10 +684,13 @@ export function AppShell({ children }: AppShellProps) {
             <button
               type="button"
               aria-label="系统设置与运维"
+              data-active={inSettingsWorkspace ? "true" : "false"}
               onClick={() => void navigate({ route: "settings" })}
               className={cn(
-                "inline-flex h-[38px] w-[38px] items-center justify-center rounded-[9px] border-0 bg-transparent text-[var(--color-text)] hover:bg-[var(--color-surface-hover)] cursor-pointer",
-                inSettingsWorkspace && "bg-[var(--color-rail)]",
+                "inline-flex h-[38px] w-[38px] items-center justify-center rounded-[9px] border transition-colors duration-150 cursor-pointer",
+                inSettingsWorkspace
+                  ? "border-[rgba(17,19,24,0.09)] bg-[var(--color-rail)] text-[var(--color-text)] shadow-[0_1px_2px_rgba(17,19,24,0.08)]"
+                  : "border-transparent bg-transparent text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text)]",
               )}
             >
               <Settings size={18} />
@@ -744,8 +798,10 @@ export function AppShell({ children }: AppShellProps) {
                     aria-current={active ? "page" : undefined}
                     onClick={() => void navigate({ route: tab.id })}
                     className={cn(
-                      "heard-subtab inline-flex h-11 shrink-0 items-center gap-1 border-0 bg-transparent px-2 text-[12.5px] font-medium text-[var(--color-text-secondary)] transition-colors duration-150 hover:text-[var(--color-text)] cursor-pointer md:gap-1.5 md:px-3 md:text-[13px]",
-                      active && "font-semibold text-[var(--color-text)]",
+                      "heard-subtab inline-flex h-11 shrink-0 items-center gap-1 border-0 bg-transparent px-2 text-[12.5px] transition-colors duration-150 hover:text-[var(--color-text)] cursor-pointer md:gap-1.5 md:px-3 md:text-[13px]",
+                      active
+                        ? "font-semibold text-[var(--color-text)]"
+                        : "font-medium text-[#646975]",
                     )}
                   >
                     {settingsTabIcon(tab.id)}
