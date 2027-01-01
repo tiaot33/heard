@@ -433,6 +433,63 @@ describe("Phase 0 AuthScreen, AppShell, routing, banners, shortcuts & guards", (
     expect(window.location.hash).toBe("#/sessions");
   });
 
+  it("restores committed URL hash when browser back is superseded by in-app navigate and then cancelled", async () => {
+    const user = userEvent.setup();
+    window.location.hash = "#/settings";
+
+    function BackThenInAppProbe() {
+      const { state, navigate } = useRouter();
+      const { pendingPrompt, confirmLeave, cancelLeave } = useUnsavedChangesContext();
+      useUnsavedChangesGuard(true, {
+        title: "配置尚未保存",
+        description: "确定放弃修改吗？",
+      });
+      return (
+        <div>
+          <span data-testid="cancel-sync-state-hash">{state.hash}</span>
+          <button type="button" onClick={() => void navigate({ route: "speakers" })}>
+            站内跳说话人
+          </button>
+          <ConfirmDialog
+            open={Boolean(pendingPrompt)}
+            title={pendingPrompt?.title ?? ""}
+            description={pendingPrompt?.description}
+            confirmLabel={pendingPrompt?.confirmLabel}
+            cancelLabel={pendingPrompt?.cancelLabel}
+            onConfirm={confirmLeave}
+            onCancel={cancelLeave}
+          />
+        </div>
+      );
+    }
+
+    render(
+      <RouterProvider>
+        <UnsavedChangesProvider>
+          <BackThenInAppProbe />
+        </UnsavedChangesProvider>
+      </RouterProvider>,
+    );
+
+    // 1. Browser back changes URL to #/digests and opens unsaved confirm dialog.
+    act(() => {
+      window.history.replaceState(null, "", "#/digests");
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    expect(await screen.findByText("配置尚未保存")).toBeInTheDocument();
+
+    // 2. In-app navigation supersedes the pending back guard while URL is still #/digests.
+    await user.click(screen.getByText("站内跳说话人"));
+    expect(await screen.findByText("配置尚未保存")).toBeInTheDocument();
+
+    // 3. User clicks "留在此页" -> BOTH router state AND URL hash must return to #/settings.
+    await user.click(await screen.findByText("留在此页"));
+    await waitFor(() => {
+      expect(window.location.hash).toBe("#/settings");
+    });
+    expect(screen.getByTestId("cancel-sync-state-hash")).toHaveTextContent("#/settings");
+  });
+
   it("provides mobile disconnect control inside Settings workspace", async () => {
     installFetchMock({ asrConfigured: true });
     saveStoredToken("heard-phase0-test-token", true);

@@ -308,6 +308,15 @@ export function RouterProvider({ children }: { children: ReactNode }) {
     setState(parsed);
   }, []);
 
+  const restoreUrlHash = useCallback((targetHash: string) => {
+    if (window.location.hash === targetHash) return;
+    internalHashChangeRef.current = true;
+    window.history.replaceState(null, "", targetHash);
+    queueMicrotask(() => {
+      internalHashChangeRef.current = false;
+    });
+  }, []);
+
   const navigate = useCallback(
     async (target: NavigateTarget | string, options?: { replace?: boolean }) => {
       const nextHash = buildHash(target);
@@ -315,11 +324,14 @@ export function RouterProvider({ children }: { children: ReactNode }) {
       const seq = ++navSeqRef.current;
       const allowed = await runGuards(next, stateRef.current);
       if (seq !== navSeqRef.current) return false;
-      if (!allowed) return false;
+      if (!allowed) {
+        restoreUrlHash(stateRef.current.hash);
+        return false;
+      }
       commitHash(next.hash, options?.replace);
       return true;
     },
-    [commitHash, runGuards],
+    [commitHash, restoreUrlHash, runGuards],
   );
 
   const setQueryParams = useCallback(
@@ -360,18 +372,14 @@ export function RouterProvider({ children }: { children: ReactNode }) {
         if (allowed) {
           commitHash(next.hash, true);
         } else {
-          // Restore previous URL hash when user cancels leaving a dirty form.
-          internalHashChangeRef.current = true;
-          window.history.replaceState(null, "", prev.hash);
-          queueMicrotask(() => {
-            internalHashChangeRef.current = false;
-          });
+          // Restore last committed route hash when user cancels leaving a dirty form.
+          restoreUrlHash(stateRef.current.hash);
         }
       })();
     };
     window.addEventListener("hashchange", handleHashChange);
     return () => window.removeEventListener("hashchange", handleHashChange);
-  }, [commitHash, runGuards]);
+  }, [commitHash, restoreUrlHash, runGuards]);
 
   const value = useMemo<RouterContextValue>(
     () => ({ state, navigate, setQueryParams, registerGuard }),
