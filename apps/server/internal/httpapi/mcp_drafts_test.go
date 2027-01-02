@@ -224,6 +224,9 @@ func TestStreamableHTTPMCPBearerAuthAnd5StepFlowPlusDraftAPI(t *testing.T) {
 	if err := json.Unmarshal(listRaw, &listBody); err != nil || len(listBody.Drafts) != 1 {
 		t.Fatalf("unexpected drafts list: err=%v body=%s", err, listRaw)
 	}
+	if listBody.Drafts[0].SessionTitle != "商务评审" {
+		t.Fatalf("draft session_title = %q, want %q (body=%s)", listBody.Drafts[0].SessionTitle, "商务评审", listRaw)
+	}
 
 	approveResp, err := httpClient.Post(ts.URL+"/api/v1/drafts/"+editOut.DraftID+"/approve", "application/json", nil)
 	if err != nil {
