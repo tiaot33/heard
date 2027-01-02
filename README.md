@@ -1,135 +1,215 @@
-# heard
+<div align="center">
 
-`heard` 是一套**个人全场景语音记忆系统**：电脑端安静地双轨采集会议声音并自动上传，轻量 Go 服务端在单文件 SQLite 中完成转写、校对、跨设备去重、跨场声纹识别、摘要统计与混合检索，最后通过 **Streamable HTTP MCP** 与 **`SKILL.md`** 把语音记忆开放给你的 AI 助手，并通过内置离线 Web 管理台承接人工审阅与原声回听。
+<img alt="heard logo" src="./apps/desktop/assets/app-icon.svg" width="88">
 
-> **让 AI 助手全自动帮你安装**：把 [`docs/ai-install.md`](docs/ai-install.md) 直接发给 Claude Code / Antigravity / Codex / Cursor，AI 会先自动探测你的硬件与依赖，再给出三档转写方案对照表（纯云端 Seed-ASR 2.0 / 纯本地 MLX / 顶配音频精校），你只需回答 2 个问题即可全自动完成部署与端到端验收。
+<h1>heard</h1>
+
+<p>Self-hosted personal voice memory that records meetings silently and lets your AI assistant search everything you've said.</p>
+
+<p>
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#why-heard">Why heard</a> ·
+  <a href="#how-it-works">How It Works</a> ·
+  <a href="#limitations--non-goals">Limitations</a> ·
+  <a href="#documentation">Docs</a> ·
+  <b>English</b> | <a href="./README.zh-CN.md">简体中文</a>
+</p>
+
+<p>
+  <a href="https://github.com/tiaot33/heard/releases"><img src="https://img.shields.io/github/v/release/tiaot33/heard?style=flat-square" alt="Latest Release"></a>
+  <a href="https://github.com/tiaot33/heard/actions/workflows/desktop-ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tiaot33/heard/desktop-ci.yml?branch=main&style=flat-square&label=Desktop%20CI" alt="Desktop CI"></a>
+  <a href="https://github.com/tiaot33/heard/actions/workflows/local-infer-ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tiaot33/heard/local-infer-ci.yml?branch=main&style=flat-square&label=Local%20Infer%20CI" alt="Local Infer CI"></a>
+  <a href="https://github.com/tiaot33/heard/actions/workflows/server-release.yml"><img src="https://img.shields.io/github/actions/workflow/status/tiaot33/heard/server-release.yml?branch=main&style=flat-square&label=Server%20GHCR" alt="Server GHCR"></a>
+</p>
+
+</div>
+
+> [!TIP]
+> **AI-assisted setup**: hand [`docs/ai-install.md`](docs/ai-install.md) to Claude Code, Cursor, Codex, or Antigravity to probe your machine, pick a transcription setup, install the server, and run a smoke test. *(Detailed guides under `docs/` and `apps/*/docs/` are currently in Simplified Chinese.)*
 
 ---
 
-## 系统如何协作
+## Why heard
 
-四个独立组件各司其职，通过标准 HTTP 契约单向解耦（**箭头表示主动发起请求的方向**）：
+| Alternative | Common friction | What `heard` does instead |
+| --- | --- | --- |
+| **Meeting bots** (Otter, Fireflies) | A bot joins every call; transcripts live in a vendor cloud | Records locally at the OS audio layer with no bots or virtual drivers—left track is your mic, right track is remote audio |
+| **Desktop-only apps** (Granola, Anarlog) | Misses phone calls and in-person talks | One inbox merges desktop recordings, `inbox/` drops, Web uploads, and Anker (`lark-cli`) / Plaud V2 sync, automatically folding duplicates while keeping all raw files |
+| **Hardware/enterprise clouds** (Plaud, Feishu Minutes) | Vendor lock-in and limited external AI access | Single static Go binary (`CGO_ENABLED=0`) + single-file SQLite (full-text + semantic search), offline Web Console, and **10 MCP tools** (`POST /mcp`) |
+| **Fixed cloud or 24/7 GPU** | Ongoing per-minute cloud bills or an always-on GPU box | Switch transcription tiers live in Settings without restarting: cloud APIs, optional Apple Silicon MLX, plus optional multimodal audio refinement |
+
+Raw transcripts are never overwritten: optional LLM typo fixes are stored separately, and AI assistants must propose title, summary, or speaker edits as reviewable drafts (`propose_edit`) that you approve in the Web Console.
+
+- **Tier 1 (Cloud ASR)**: Volcengine Seed-ASR 2.0, OpenAI-compatible ASR, or Deepgram.
+- **Tier 2 (Local Apple Silicon)**: Optional `apps/local-infer` running MLX models on your Mac—keeps audio inside your private network and unloads the worker after 180 s idle.
+- **Tier 3 (Audio Refinement, optional add-on)**: Sends short Ogg Opus clips to a multimodal model (`auto` or `manual`) to fix proper nouns and muffled phrases while keeping original timestamps.
+
+---
+
+## How It Works
+
+Four decoupled components communicate over HTTP and JSON. **Arrows show who initiates each request**:
 
 ```mermaid
 flowchart LR
-    PC["apps/desktop 或 apps/recorder (Rust)\n电脑双轨采集 · 切片 · 断网续传"]
-    Ext["外部音频源\n录音豆 / 语音备忘录 / 同步目录"]
-    Srv["apps/server (Go 静态二进制)\n收件箱 · 处理流水线 · SQLite 记忆库\n跨场声纹 · MCP · 离线 Web 管理台"]
-    Cloud["云端 API\nASR / Embedding / LLM"]
-    Infer["apps/local-infer (可选, Python MLX)\n本地 ASR + 场内说话人分离"]
-    AI["外部 AI 客户端\nMCP + packages/skill/SKILL.md"]
-    Web["个人浏览器\nWeb 管理台"]
+    PC["apps/desktop & apps/recorder\nDual-track capture (Rust)"]
+    Ext["External audio\nPocket recorders · inbox/"]
+    Srv["apps/server (Go)\nSQLite memory · MCP · Web UI"]
+    Cloud["Cloud APIs\nASR · Embedding · LLM"]
+    Infer["apps/local-infer (optional)\nApple Silicon MLX"]
+    AI["AI clients\nMCP + SKILL.md"]
+    Web["Browser\nWeb Console"]
 
-    PC -->|"HTTPS 主动推送\nPOST /api/v1/ingest/upload"| Srv
-    Ext -->|"inbox/ 监听 · Web 上传 · 硬件定时拉取"| Srv
-    Srv -->|"HTTPS 主动调用"| Cloud
-    Srv -.->|"可选：内网 / Tailscale 主动调用\nPOST /v1/audio/transcriptions"| Infer
-    AI -->|"Streamable HTTP MCP\nPOST /mcp (Bearer)"| Srv
-    Web -->|"HTTPS 管理台与原声流\nGET /"| Srv
+    PC -->|"HTTPS upload"| Srv
+    Ext -->|"inbox/ · Web · pull sync"| Srv
+    Srv -->|"HTTPS"| Cloud
+    Srv -.->|"LAN / Tailscale"| Infer
+    AI -->|"POST /mcp"| Srv
+    Web -->|"GET /"| Srv
 ```
 
 ---
 
-## 组件一览与当前状态
+## Quick Start
 
-| 组件 | 定位 | 运行栈 | 当前验证状态 |
-| --- | --- | --- | --- |
-| [`apps/desktop`](apps/desktop/README.md) | 跨平台原生菜单栏/托盘与设置端（单进程内嵌采集引擎） | Rust + `longbridge/nsh` 0.9.0（零 WebView） | **macOS Apple Silicon (14.4+) 已实机验证**；Windows x64 完成交叉检查与打包流水线，**尚未真机实测** |
-| [`apps/recorder`](apps/recorder/README.md) | 无头命令行双轨内录器与核心采集库 `heard_recorder` | Rust（CoreAudio Process Tap / WASAPI） | **macOS (14.4+) 已实机验证**（含 AirPods HFP 自愈）；Windows 完成单测与交叉检查，**尚未真机实测** |
-| [`apps/server`](apps/server/README.md) | 统一服务端（收件箱、处理流水线、自闭环跨场声纹、SQLite 混合检索、MCP、离线 Web 管理台） | Go 1.27.3（`CGO_ENABLED=0`）+ 可选轻量 Python ONNX Helper | **核心全链路与安克 `lark-cli` 同步已实测**；Plaud V2 真实绑定设备账号同步待补测；声纹生产阈值需用个人音频离线标定 |
-| [`apps/local-infer`](apps/local-infer/README.md) | 可选本地重算力推理服务（被动监听端口，替代云端 ASR + 场内分离） | 极简 Python（`uv` + FastAPI + 隔离 `mlx-audio` Worker；默认 `VibeVoice-ASR-8bit` + `Qwen3-ForcedAligner-0.6B-bf16`，零 ONNX） | **Apple Silicon (M1 Max Metal) 实机基准与 `apps/server` 联调已验证**（仅支持 macOS Apple Silicon） |
-| [`packages/skill`](packages/skill/SKILL.md) | 供外部 AI Agent 加载的语音记忆查询、草稿提议与热词维护规范 | Markdown (`SKILL.md`) | **已随 `apps/server` MCP 7 工具对齐** |
+Clone the repo first:
 
-**已知边界与暂缓项**：
-- 电脑采集端无法录到手机戴耳机通话或手机微信语音（由外部录音豆、语音备忘录或手动上传补齐）；同一浏览器多个标签页的声音在系统层混在一起，无法按标签页分离。
-- Windows Process Loopback API 每次仅能排除一个活跃黑名单进程树；在极端通信流 + 蓝牙 HFP 冲突场景下会发出告警提醒切网页版或有线耳机。
-- `apps/server` 归档音频静态加密增强暂缓，依赖宿主机磁盘加密与目录权限保护。
+```bash
+git clone https://github.com/tiaot33/heard.git
+cd heard
+```
 
----
+### 1. Start the Server (`apps/server`)
 
-## 最短上手路径
-
-### 1. 启动服务端（`apps/server`）
-
-需要 Go `1.27.3+`（建议安装 `ffmpeg` 用于双轨拆声道与音频时间探测）；低配 VPS 也可直接用 Docker 部署（详见 [`apps/server/docs/usage.md`](apps/server/docs/usage.md)）：
+**Docker (fastest, recommended for a VPS)** — `ghcr.io/tiaot33/heard-server:latest` bundles `heard`, `ffmpeg`, and local ONNX voiceprint/VAD models:
 
 ```bash
 cd apps/server
 mkdir -p data
 cp config.example.yaml data/config.yaml
 chmod 600 data/config.yaml
-# 编辑 data/config.yaml：设置 server.auth_token，并按需填写 asr / embedding / llm 配置
-
-go run ./cmd/heard
+# Set server.auth_token, and set server.listen_addr="0.0.0.0:4327", server.data_dir="/data"
+docker compose pull && docker compose up -d
 ```
 
-验证服务已启动：
+**Local from source** — requires Go `1.27.3+`, Node.js `22+`, and `ffmpeg` (`make build` builds the embedded Web UI and static binary):
+
+```bash
+cd apps/server
+make build
+./bin/heard --listen 127.0.0.1:4327 --data-dir ./data
+```
+
+On `127.0.0.1` with no token set, `heard` auto-generates a `0600` Bearer token at `./data/auth_token`. Verify startup:
 
 ```bash
 curl -fsS http://127.0.0.1:4327/healthz
-# 预期输出：{"status":"ok"}
+# {"status":"ok"}
 ```
 
-浏览器打开 `http://127.0.0.1:4327/`，填入 `server.auth_token` 即可进入 Web 管理台。
+Open `http://127.0.0.1:4327/`, paste your token, and configure a transcription backend (cloud ASR key or local MLX) plus optional LLM / Embedding in **Settings**. For Linux volume permissions and public HTTPS reverse-proxy setup, see [`apps/server/docs/usage.md`](apps/server/docs/usage.md).
 
-### 2. 启动桌面采集端并连接服务端（`apps/desktop`）
+### 2. Install the Desktop Recorder (`apps/desktop`)
 
-从 GitHub Releases 下载安装包，或在 macOS（14.4+，Rust `1.97+`）本地打包运行：
+Download a release from [GitHub Releases](https://github.com/tiaot33/heard/releases), or package locally on macOS 14.4+ (Rust `1.97+`):
 
 ```bash
 ./apps/desktop/scripts/package-macos.sh --output-dir /tmp/heard-dist
 open /tmp/heard-dist/Heard.app
 ```
 
-首次启动会自动弹出设置窗口：在「连接服务端」中填入 `apps/server` 根地址（如 `http://127.0.0.1:4327`）和 `server.auth_token`，授予麦克风与系统音频权限即可开始自动或手动双轨录会。
+In the settings window, enter your server root URL (e.g. `http://127.0.0.1:4327`, without `/api/v1/ingest/upload`) and `auth_token`, then grant mic and system audio permissions. See [`apps/desktop/docs/usage.md`](apps/desktop/docs/usage.md) for macOS permissions/Gatekeeper notes, or [`apps/recorder/docs/usage.md`](apps/recorder/docs/usage.md) for the headless CLI.
 
-> 如只需无头命令行录制与后台守护，请见 [`apps/recorder/docs/usage.md`](apps/recorder/docs/usage.md)。
+### 3. Connect Your AI Assistant
 
-### 3. 接入你的 AI 助手
+Add `heard` as a Streamable HTTP MCP server (replace with `https://<your-domain>/mcp` for remote servers) and load [`packages/skill/SKILL.md`](packages/skill/SKILL.md) in your client's skills or instructions directory:
 
-在支持 Streamable HTTP MCP 的 AI 客户端（Claude、Cursor、Codex、Antigravity 等）中配置：
-- **MCP 端点**：`http://127.0.0.1:4327/mcp`（公网部署请经 HTTPS 反代后使用 `https://<你的域名>/mcp`）
-- **鉴权头**：`Authorization: Bearer <你的 server.auth_token>`
-- **Agent 规范**：加载 [`packages/skill/SKILL.md`](packages/skill/SKILL.md)
+```json
+{
+  "mcpServers": {
+    "heard": {
+      "type": "http",
+      "url": "http://127.0.0.1:4327/mcp",
+      "headers": { "Authorization": "Bearer <your-auth-token>" }
+    }
+  }
+}
+```
 
-### 4. 可选：接入本地 ASR 推理节点（`apps/local-infer`）
+<details>
+<summary>All 10 MCP tools exposed at <code>POST /mcp</code></summary>
 
-如需省去云端转写费用或确保音频不出私网，可在 Apple Silicon Mac 上通过 `uv tool install --force "git+https://github.com/tiaot33/heard.git#subdirectory=apps/local-infer"` 安装并启动 `heard-local-infer`（默认监听 `127.0.0.1:8090`）：同机部署由 `apps/server` 自动探测连接，跨机部署在 Web 管理台「方案配置 → 档位 2」或 **`apps/server/config.yaml`** 的顶层 `local_infer.url` / `local_infer.api_key` 中配置即可。完整双端配置步骤见 [`apps/local-infer/docs/usage.md`](apps/local-infer/docs/usage.md)。
+| Tool | Read-only | Purpose |
+| --- | :---: | --- |
+| `search_memories` | Yes | Hybrid full-text and semantic search across transcripts and summaries |
+| `list_sessions` | Yes | Daily timelines (`date` + `timezone`) and filtered session lists |
+| `get_session_overview` | Yes | Summary, key conclusions, speaker stats, folded duplicates, and pending drafts |
+| `get_transcript_page` | Yes | Paginated transcript slices (200–500 chars) with wall-clock timestamps |
+| `list_speakers` | Yes | Known speaker directory, self flag, session counts, and voiceprint counts |
+| `get_pipeline_status` | Yes | Queue depth, active jobs, redacted failures, and local-infer health |
+| `get_voice_stats` | Yes | Natural day/week/month speaking stats (excludes noise & duplicates by default) |
+| `propose_edit` | No | Submit human-reviewed drafts for title, summary, kind, tags, or speaker names |
+| `manage_hotwords` | No | Read or atomically add/delete personal ASR hotwords |
+| `relisten_audio_excerpt` | Yes | Clip up to 60 s of archived audio for multimodal verification of unclear speech |
+
+</details>
+
+### 4. Optional: Local Apple Silicon ASR (`apps/local-infer`)
+
+Requires an Apple Silicon Mac (≥ 16 GB RAM recommended), [`uv`](https://docs.astral.sh/uv/), and `ffmpeg` (~11.3 GB disk for default models):
+
+```bash
+uv tool install --force "git+https://github.com/tiaot33/heard.git#subdirectory=apps/local-infer"
+heard-local-infer
+```
+
+On the same machine, `apps/server` auto-discovers `http://127.0.0.1:8090` with zero config. For cross-machine Tailscale setup or 4-bit models, see [`apps/local-infer/docs/usage.md`](apps/local-infer/docs/usage.md).
 
 ---
 
-## 文档导航
+## Components & Status
 
-### 整仓完整文档（端到端全系统视角）
+| Component | Role | Stack | Status |
+| --- | --- | --- | --- |
+| [`apps/desktop`](apps/desktop/README.md) | Native menu bar / tray app & settings UI | Rust (zero WebView) | **macOS 14.4+ verified**; Windows x64 CI-built, **untested on real hardware**; no Linux desktop |
+| [`apps/recorder`](apps/recorder/README.md) | Headless dual-track CLI/daemon & core library | Rust (CoreAudio / WASAPI, Ogg Opus) | **macOS 14.4+ verified** (incl. AirPods recovery); Windows **untested on real hardware** |
+| [`apps/server`](apps/server/README.md) | Inbox, pipeline, voiceprint, SQLite, MCP & Web UI | Go `1.27.3` (`CGO_ENABLED=0`) + React/Vite | **Core stack & Anker `lark-cli` verified**; Plaud V2 real-device sync pending |
+| [`apps/local-infer`](apps/local-infer/README.md) | Optional passive local ASR + diarization | Python (`uv` + FastAPI + `mlx-audio`) | **Apple Silicon (M1 Max) verified** (Apple Silicon macOS only) |
+| [`packages/skill`](packages/skill/SKILL.md) | AI agent rules for querying & proposing drafts | Markdown (`SKILL.md`) | **Aligned with all 10 MCP tools** |
 
-| 文档 | 目标读者 | 内容说明 |
-| --- | --- | --- |
-| [整仓使用与部署指南](docs/usage.md) | 终端用户 / 自托管部署者 | 四种部署组合选择、从 `apps/server` → 电脑采集端 → 外部录音豆 → 可选 `apps/local-infer` → 跨场声纹 → AI MCP 的端到端搭建与跨组件排障 |
-| [整仓配置与联调参考](docs/configuration.md) | 部署者 / 运维 / 开发者 | 全仓配置文件与优先级总览、7 组跨组件成对地址/密钥对齐矩阵、端口与本地 IPC 清单、全仓环境变量命名空间与契约索引 |
-| [整仓开发与发布指南](docs/development.md) | 贡献者 / 维护者 | 全仓工具链、独立工程边界、全仓测试与许可证检查矩阵、本地三端联调实战、跨组件契约变更清单与双端发布体系 |
-| [整仓系统架构文档](docs/architecture.md) | 架构维护者 / 评审者 | 全系统四层解耦全景、跨组件数据流、部署拓扑与网络方向、全栈选型红线、系统级决策汇总与实测基准 |
+---
 
-### 各组件内部文档（单组件深入视角）
+## Limitations & Non-Goals
 
-| 组件 | 入口 | 使用指南 | 配置与接口参考 | 开发与构建 | 组件架构 |
-| --- | --- | --- | --- | --- | --- |
-| **桌面端** (`apps/desktop`) | [README](apps/desktop/README.md) | [使用指南](apps/desktop/docs/usage.md) | [配置参考](apps/desktop/docs/configuration.md) | [开发与发布](apps/desktop/docs/development.md) | [组件架构](apps/desktop/docs/architecture.md) |
-| **采集器** (`apps/recorder`) | [README](apps/recorder/README.md) | [使用指南](apps/recorder/docs/usage.md) | [配置参考](apps/recorder/docs/configuration.md) | [开发指南](apps/recorder/docs/development.md) | [组件架构](apps/recorder/docs/architecture.md) |
-| **服务端** (`apps/server`) | [README](apps/server/README.md) | [使用与部署](apps/server/docs/usage.md) | [配置与 API](apps/server/docs/configuration.md) | [开发指南](apps/server/docs/development.md) | [组件架构](apps/server/docs/architecture.md) |
-| **本地推理** (`apps/local-infer`) | [README](apps/local-infer/README.md) | [使用与部署](apps/local-infer/docs/usage.md) | [配置与接口](apps/local-infer/docs/configuration.md) | [开发指南](apps/local-infer/docs/development.md) | [组件架构](apps/local-infer/docs/architecture.md) |
+- **Non-goals**: No custom recording hardware, no team/enterprise multi-tenancy (single-user personal archive), and no meeting bots joining calls.
+- **Capture blind spots**: Desktop capture cannot record phone calls on earbuds or mobile WeChat voice (import via pocket recorders or manual upload); tabs in the same browser share one OS audio process and cannot be split per tab.
+- **Platform & hardware status**: Linux runs `apps/server` only; `apps/local-infer` is Apple Silicon macOS only; Windows desktop/recorder builds and real hardware-bound Plaud V2 sync have not yet been verified end-to-end.
+- **Calibration & encryption**: Cross-session voiceprint thresholds work best after calibrating on your own audio (see [`apps/server/docs/usage.md`](apps/server/docs/usage.md)); at-rest archive encryption is deferred in favor of host disk encryption.
 
-> `apps/server` 同机轻量声纹/VAD 工具说明见 [`apps/server/tools/onnx-helper/README.md`](apps/server/tools/onnx-helper/README.md)。
+---
 
-### 专题设计、契约与历史归档
+## Documentation
 
-| 文档 | 说明 |
+| Document | Covers |
 | --- | --- |
-| [docs/multi-component-synergy-adr.md](docs/multi-component-synergy-adr.md) | 多组件协同优化架构决策基线（`#58`~`#64`：3 场景零选择默认联动、去 WAV 统一 Opus、算力归口与 `WeSpeaker` 选型） |
-| [docs/local-infer-architecture.md](docs/local-infer-architecture.md) | 服务端自闭环跨场声纹识别与可选本地推理端（`apps/local-infer`）边界专题设计 |
-| [docs/desktop-gui-adr.md](docs/desktop-gui-adr.md) | 桌面端壳 4 套候选方案实测基准与 `longbridge/nsh` 0.9.0 架构决策记录（ADR） |
-| [docs/background-handoff.md](docs/background-handoff.md) | 项目起源、历史背景与核心决策演进归档 |
-| [contracts/ingest-meta.schema.json](contracts/ingest-meta.schema.json) | 音频入库元数据 JSON Schema 契约 |
-| [contracts/mcp-tools.md](contracts/mcp-tools.md) | Streamable HTTP MCP 7 个核心工具契约与本机控录协议对照 |
-| [packages/skill/SKILL.md](packages/skill/SKILL.md) | 外部 AI Agent 语音记忆查询、草稿提议与热词操作守则 |
-| [docs/research/desktop-meeting-audio-capture/report.md](docs/research/desktop-meeting-audio-capture/report.md) | macOS / Windows 系统会议内录底层调研与 [独立核查报告](docs/research/desktop-meeting-audio-capture/verify.md) |
-| [AGENTS.md](AGENTS.md) | 仓库架构红线、技术栈约束与协作规范 |
+| [`docs/ai-install.md`](docs/ai-install.md) | AI-assisted 4-step install & verification runbook |
+| [`docs/usage.md`](docs/usage.md) | Deployment topologies, hardware sync, voiceprint calibration & troubleshooting |
+| [`docs/configuration.md`](docs/configuration.md) | Config precedence, paired URL/token matrix, ports/IPC & env var reference |
+| [`docs/development.md`](docs/development.md) | Toolchains, build boundaries, test/license matrix & local 3-component E2E |
+| [`docs/architecture.md`](docs/architecture.md) | 4-layer architecture, data flow, license boundaries & benchmarks |
+
+<details>
+<summary>Per-component docs, contracts & design ADRs</summary>
+
+| Component | Entry | Usage | Config | Development | Architecture |
+| --- | --- | --- | --- | --- | --- |
+| **Desktop** (`apps/desktop`) | [README](apps/desktop/README.md) | [Usage](apps/desktop/docs/usage.md) | [Config](apps/desktop/docs/configuration.md) | [Dev](apps/desktop/docs/development.md) | [Architecture](apps/desktop/docs/architecture.md) |
+| **Recorder** (`apps/recorder`) | [README](apps/recorder/README.md) | [Usage](apps/recorder/docs/usage.md) | [Config](apps/recorder/docs/configuration.md) | [Dev](apps/recorder/docs/development.md) | [Architecture](apps/recorder/docs/architecture.md) |
+| **Server** (`apps/server`) | [README](apps/server/README.md) | [Usage](apps/server/docs/usage.md) | [Config](apps/server/docs/configuration.md) | [Dev](apps/server/docs/development.md) | [Architecture](apps/server/docs/architecture.md) |
+| **Local Infer** (`apps/local-infer`) | [README](apps/local-infer/README.md) | [Usage](apps/local-infer/docs/usage.md) | [Config](apps/local-infer/docs/configuration.md) | [Dev](apps/local-infer/docs/development.md) | [Architecture](apps/local-infer/docs/architecture.md) |
+
+- Same-host ONNX helper: [`apps/server/tools/onnx-helper/README.md`](apps/server/tools/onnx-helper/README.md)
+- Contracts & Skill: [`contracts/ingest-meta.schema.json`](contracts/ingest-meta.schema.json) · [`contracts/mcp-tools.md`](contracts/mcp-tools.md) · [`packages/skill/SKILL.md`](packages/skill/SKILL.md)
+- ADRs & Research: [`docs/local-infer-architecture.md`](docs/local-infer-architecture.md) · [`docs/desktop-gui-adr.md`](docs/desktop-gui-adr.md) · [`docs/background-handoff.md`](docs/background-handoff.md) · [`docs/research/desktop-meeting-audio-capture/report.md`](docs/research/desktop-meeting-audio-capture/report.md) ([verify](docs/research/desktop-meeting-audio-capture/verify.md)) · [`AGENTS.md`](AGENTS.md)
+
+</details>
