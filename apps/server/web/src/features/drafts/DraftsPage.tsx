@@ -171,7 +171,6 @@ export function DraftsPage() {
   const { refreshPendingDraftsCount } = useShell();
   const isDesktop = useIsDesktop();
   const focusSessionId = (state.query.session_id ?? "").trim();
-  const focusDraftId = (state.query.draft_id ?? "").trim();
   const appliedFocusKeyRef = useRef("");
 
   const [pendingDrafts, setPendingDrafts] = useState<DraftRecord[]>([]);
@@ -179,6 +178,7 @@ export function DraftsPage() {
   const [reviewedDrafts, setReviewedDrafts] = useState<DraftRecord[]>([]);
   const [reviewedTotal, setReviewedTotal] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [loadedFocusSessionId, setLoadedFocusSessionId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [statusTab, setStatusTab] = useState<DraftFilterTab>("pending_review");
   const [activeDraftId, setActiveDraftId] = useState<string>("");
@@ -261,7 +261,6 @@ export function DraftsPage() {
             session_id: focusSessionId,
             limit: 50,
           });
-          if (seq !== loadReqSeqRef.current) return;
           const extra = Array.isArray(targeted.drafts)
             ? targeted.drafts.filter((d) => d.status === "pending_review")
             : [];
@@ -273,6 +272,10 @@ export function DraftsPage() {
           // Best-effort targeted hydration; keep base queue intact.
         }
       }
+
+      // Unified generation check across both success and catch paths so a stale targeted
+      // failure can never overwrite a newer session load.
+      if (seq !== loadReqSeqRef.current) return;
 
       const reviewedMerged = [...approvedItems, ...rejectedItems].sort((a, b) =>
         (b.created_at || "").localeCompare(a.created_at || "") ||
@@ -290,6 +293,7 @@ export function DraftsPage() {
         (typeof approvedRes.total === "number" ? approvedRes.total : approvedItems.length) +
           (typeof rejectedRes.total === "number" ? rejectedRes.total : rejectedItems.length),
       );
+      setLoadedFocusSessionId(focusSessionId);
     } catch (err) {
       if (seq !== loadReqSeqRef.current) return;
       const msg = err instanceof Error ? err.message : "加载草稿列表失败";
@@ -306,40 +310,36 @@ export function DraftsPage() {
     void loadAllDrafts();
   }, [loadAllDrafts]);
 
-  // Auto-focus matching draft when deep-linked via #/drafts?session_id=... or ?draft_id=...
+  // Auto-focus matching draft when deep-linked via #/drafts?session_id=...
+  // Only consumes the focus key once data for the current focusSessionId has finished loading.
+  const focusPending = Boolean(focusSessionId) && (loading || loadedFocusSessionId !== focusSessionId);
+
   useEffect(() => {
-    const focusKey = `${focusSessionId}|${focusDraftId}`;
-    if (!focusSessionId && !focusDraftId) {
+    if (!focusSessionId) {
       appliedFocusKeyRef.current = "";
       return;
     }
-    if (loading) return;
-    if (appliedFocusKeyRef.current === focusKey) return;
+    if (focusPending) return;
+    if (appliedFocusKeyRef.current === focusSessionId) return;
 
-    const matchPending =
-      (focusDraftId ? pendingDrafts.find((d) => d.draft_id === focusDraftId) : undefined) ??
-      (focusSessionId ? pendingDrafts.find((d) => d.session_id === focusSessionId) : undefined);
-
+    const matchPending = pendingDrafts.find((d) => d.session_id === focusSessionId);
     if (matchPending) {
-      appliedFocusKeyRef.current = focusKey;
+      appliedFocusKeyRef.current = focusSessionId;
       setStatusTab("pending_review");
       setActiveDraftId(matchPending.draft_id);
       return;
     }
 
-    const matchReviewed =
-      (focusDraftId ? reviewedDrafts.find((d) => d.draft_id === focusDraftId) : undefined) ??
-      (focusSessionId ? reviewedDrafts.find((d) => d.session_id === focusSessionId) : undefined);
-
+    const matchReviewed = reviewedDrafts.find((d) => d.session_id === focusSessionId);
     if (matchReviewed) {
-      appliedFocusKeyRef.current = focusKey;
+      appliedFocusKeyRef.current = focusSessionId;
       setStatusTab("reviewed");
       setActiveDraftId(matchReviewed.draft_id);
       return;
     }
 
-    appliedFocusKeyRef.current = focusKey;
-  }, [focusDraftId, focusSessionId, loading, pendingDrafts, reviewedDrafts]);
+    appliedFocusKeyRef.current = focusSessionId;
+  }, [focusPending, focusSessionId, pendingDrafts, reviewedDrafts]);
 
   const focusedSessionDraftCount = useMemo(() => {
     if (!focusSessionId) return 0;
@@ -349,25 +349,21 @@ export function DraftsPage() {
   }, [focusSessionId, pendingDrafts, reviewedDrafts, statusTab]);
 
   const clearSessionFocus = useCallback(() => {
-    void setQueryParams({ session_id: undefined, draft_id: undefined }, { replace: true });
+    void setQueryParams({ session_id: undefined }, { replace: true });
   }, [setQueryParams]);
 
   const visibleList = statusTab === "pending_review" ? pendingDrafts : reviewedDrafts;
 
-  // Keep activeDraftId pointing at a valid visible draft, prioritizing deep-linked session/draft.
+  // Keep activeDraftId pointing at a valid visible draft, prioritizing deep-linked session.
   const activeDraft = useMemo(() => {
     const found = visibleList.find((d) => d.draft_id === activeDraftId);
     if (found) return found;
-    if (focusDraftId) {
-      const byDraft = visibleList.find((d) => d.draft_id === focusDraftId);
-      if (byDraft) return byDraft;
-    }
     if (focusSessionId) {
       const bySession = visibleList.find((d) => d.session_id === focusSessionId);
       if (bySession) return bySession;
     }
     return visibleList[0] ?? null;
-  }, [visibleList, activeDraftId, focusDraftId, focusSessionId]);
+  }, [visibleList, activeDraftId, focusSessionId]);
 
   const prevInspectorDraftIdRef = useRef<string>("");
   useEffect(() => {
@@ -631,7 +627,7 @@ export function DraftsPage() {
               data-testid="drafts-session-focus-banner"
             >
               <span className="truncate">
-                {loading
+                {focusPending
                   ? "正在定位关联会话草稿…"
                   : focusedSessionDraftCount > 0
                     ? `已定位关联会话草稿（${focusedSessionDraftCount} 条）`
@@ -1054,7 +1050,7 @@ export function DraftsPage() {
             data-testid="drafts-session-focus-banner"
           >
             <span className="truncate">
-              {loading
+              {focusPending
                 ? "正在定位关联会话草稿…"
                 : focusedSessionDraftCount > 0
                   ? `已定位关联会话草稿（${focusedSessionDraftCount} 条）`

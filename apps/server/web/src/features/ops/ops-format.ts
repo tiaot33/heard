@@ -65,10 +65,13 @@ export function formatJobType(jobType: string): string {
     case "voiceprint":
       return "跨场声纹";
     case "rerun_correct":
-      return "词级校对";
+    case "recorrect":
+      return "重跑精校";
     case "rerun_summarize":
+    case "resummarize":
       return "重算纪要";
     case "rerun_embed":
+    case "reembed":
       return "向量索引";
     default:
       return jobType || "后台任务";

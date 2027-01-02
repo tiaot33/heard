@@ -113,8 +113,9 @@ export function labelStatus(status?: string): string {
 
 export function labelCorrectionMode(mode?: string): string {
   const trimmed = (mode ?? "").trim();
-  if (!trimmed) return "";
-  return CORRECTION_MODE_LABELS[trimmed] ?? "已精校";
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === "off" || lower === "disabled" || lower === "none") return "";
+  return CORRECTION_MODE_LABELS[lower] ?? "已精校";
 }
 
 export function labelMatchType(matchType?: string): string {
