@@ -122,6 +122,60 @@ func TestListSessionsCursorPaginationAndFilters(t *testing.T) {
 	if len(byTag.Sessions) != 2 || byTag.Sessions[0].SessionID != "s2" || byTag.Sessions[1].SessionID != "s1" {
 		t.Fatalf("unexpected tag filter output: %+v", byTag.Sessions)
 	}
+
+	// Verify unknown source_app and speaker_id filters work identically across ListSessions and SearchMemories.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, summary, tags_json, created_at, updated_at)
+		VALUES ('s4', '未标注录音', 'offline_bean', '', '2026-12-13T10:00:00Z', '2026-12-13T10:30:00Z', 1800000, 'done', '录音豆会议纪要', '[]', '2026-12-13T10:30:00Z', '2026-12-13T10:30:00Z')
+	`); err != nil {
+		t.Fatalf("seed s4: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO speakers (id, display_name, is_self, created_at, updated_at)
+		VALUES ('spk-zhou', '周叙言', 0, '2026-12-13T10:30:00Z', '2026-12-13T10:30:00Z')
+	`); err != nil {
+		t.Fatalf("seed speaker spk-zhou: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO session_speakers (session_id, speaker_label, speaker_id, display_name, talk_duration_ms, turn_count, talk_ratio, updated_at)
+		VALUES ('s4', 'spk_0', 'spk-zhou', '周叙言', 600000, 2, 0.5, '2026-12-13T10:30:00Z')
+	`); err != nil {
+		t.Fatalf("seed session_speakers s4: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+		VALUES ('s4', 0, 'spk_0', 'mono', 0, 5000, '这是周叙言关于未标注录音豆的讨论。', 0.95, '2026-12-13T10:30:00Z')
+	`); err != nil {
+		t.Fatalf("seed transcript_segments s4: %v", err)
+	}
+
+	unknownList, err := svc.ListSessions(ctx, ListSessionsInput{SourceApp: "unknown"})
+	if err != nil {
+		t.Fatalf("ListSessions unknown source_app: %v", err)
+	}
+	if len(unknownList.Sessions) != 1 || unknownList.Sessions[0].SessionID != "s4" {
+		t.Fatalf("unexpected unknown source_app list: %+v", unknownList.Sessions)
+	}
+
+	bySpeakerID, err := svc.ListSessions(ctx, ListSessionsInput{Speaker: "spk-zhou"})
+	if err != nil {
+		t.Fatalf("ListSessions by speaker_id: %v", err)
+	}
+	if len(bySpeakerID.Sessions) != 1 || bySpeakerID.Sessions[0].SessionID != "s4" {
+		t.Fatalf("unexpected speaker_id list: %+v", bySpeakerID.Sessions)
+	}
+
+	searchRes, err := svc.SearchMemories(ctx, SearchMemoriesInput{
+		Query:     "录音豆",
+		SourceApp: "unknown",
+		Speaker:   "spk-zhou",
+	})
+	if err != nil {
+		t.Fatalf("SearchMemories with unknown source_app and speaker_id: %v", err)
+	}
+	if len(searchRes.Results) != 1 || searchRes.Results[0].SessionID != "s4" {
+		t.Fatalf("unexpected searchRes: %+v", searchRes.Results)
+	}
 }
 
 func TestTranscriptPaginationUTF8BoundariesAndFromMs(t *testing.T) {

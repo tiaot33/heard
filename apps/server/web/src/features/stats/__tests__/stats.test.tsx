@@ -166,8 +166,18 @@ describe("Stats helpers (granularity, drilldown routes, trend buckets)", () => {
     expect(parseGranularity("30d")).toBe("30d");
     expect(parseGranularity("invalid")).toBe("7d");
 
-    expect(buildHash(buildDrilldownTarget("source_app", "腾讯会议", "7d"))).toBe(
-      "#/sessions?granularity=7d&source_app=%E8%85%BE%E8%AE%AF%E4%BC%9A%E8%AE%AE",
+    expect(
+      buildHash(
+        buildDrilldownTarget("source_app", "腾讯会议", "7d", {
+          from: "2026-12-26T00:00:00+08:00",
+          to: "2027-01-02T20:00:00+08:00",
+        }),
+      ),
+    ).toBe(
+      "#/sessions?from=2026-12-26T00%3A00%3A00%2B08%3A00&granularity=7d&source_app=%E8%85%BE%E8%AE%AF%E4%BC%9A%E8%AE%AE&to=2027-01-02T20%3A00%3A00%2B08%3A00",
+    );
+    expect(buildHash(buildDrilldownTarget("source_app", "", "7d"))).toBe(
+      "#/sessions?granularity=7d&source_app=unknown",
     );
     expect(buildHash(buildDrilldownTarget("source_type", "desktop_macos", "30d"))).toBe(
       "#/sessions?granularity=30d&source_type=desktop_macos",
@@ -263,8 +273,16 @@ describe("StatsPage (Option B trend chart, URL persistence, full drilldowns, & g
     expect(await screen.findByText("腾讯会议")).toBeInTheDocument();
     expect(screen.getByText("未标注应用")).toBeInTheDocument();
     expect(screen.queryByText("unknown")).not.toBeInTheDocument();
-    // P2-8: placeholder unknown app row is read-only, never a dead-end drilldown button
-    expect(screen.queryByRole("button", { name: /未标注应用/ })).not.toBeInTheDocument();
+
+    // Unknown app row is now drillable to source_app=unknown with full rolling window params
+    await user.click(screen.getByRole("button", { name: /未标注应用/ }));
+    await waitFor(() => {
+      const hash = screen.getByTestId("route-hash").textContent ?? "";
+      expect(hash).toContain("source_app=unknown");
+      expect(hash).toContain("granularity=7d");
+      expect(hash).toContain("from=2026-12-26T00%3A00%3A00%2B08%3A00");
+      expect(hash).toContain("to=2027-01-02T20%3A00%3A00%2B08%3A00");
+    });
 
     // Switch to 来源类型 tab -> must show localized Chinese labels, never desktop_macos/offline_bean
     await user.click(screen.getByRole("tab", { name: "来源类型" }));
@@ -273,28 +291,30 @@ describe("StatsPage (Option B trend chart, URL persistence, full drilldowns, & g
     expect(screen.queryByText("desktop_macos")).not.toBeInTheDocument();
     expect(screen.queryByText("offline_bean")).not.toBeInTheDocument();
 
-    // Click source_type row -> drills down with source_type=desktop_macos
+    // Click source_type row -> drills down with source_type=desktop_macos and stats window
     await user.click(screen.getByRole("button", { name: /macOS 电脑内录/ }));
     await waitFor(() => {
-      expect(screen.getByTestId("route-hash")).toHaveTextContent(
-        "#/sessions?granularity=7d&source_type=desktop_macos",
-      );
+      const hash = screen.getByTestId("route-hash").textContent ?? "";
+      expect(hash).toContain("source_type=desktop_macos");
+      expect(hash).toContain("granularity=7d");
+      expect(hash).toContain("from=");
+      expect(hash).toContain("to=");
     });
 
     // Click kind quick card -> drills down with kind=meeting
     await user.click(screen.getByRole("button", { name: /会议.*60\.5%/ }));
     await waitFor(() => {
-      expect(screen.getByTestId("route-hash")).toHaveTextContent(
-        "#/sessions?granularity=7d&kind=meeting",
-      );
+      const hash = screen.getByTestId("route-hash").textContent ?? "";
+      expect(hash).toContain("kind=meeting");
+      expect(hash).toContain("granularity=7d");
     });
 
     // Click tag cloud pill -> drills down with tag=架构评审
     await user.click(screen.getByRole("button", { name: /#架构评审/ }));
     await waitFor(() => {
-      expect(screen.getByTestId("route-hash")).toHaveTextContent(
-        "#/sessions?granularity=7d&tag=%E6%9E%B6%E6%9E%84%E8%AF%84%E5%AE%A1",
-      );
+      const hash = screen.getByTestId("route-hash").textContent ?? "";
+      expect(hash).toContain("tag=%E6%9E%B6%E6%9E%84%E8%AF%84%E5%AE%A1");
+      expect(hash).toContain("granularity=7d");
     });
 
     // Click pending drafts card -> navigates to #/drafts

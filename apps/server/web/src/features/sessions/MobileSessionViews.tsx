@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { Badge, Button, DropdownMenu } from "@/components/ui";
-import type { SessionSummary } from "@/lib/types";
+import type { SessionSummary, SpeakerDirectoryItem } from "@/lib/types";
 import { HighlightText, SourceTypeIcon } from "./HighlightText";
 import { buildOverflowMenuItems } from "./SessionHeader";
 import { buildActiveFilterChips } from "./SessionRailSlot";
@@ -49,6 +49,7 @@ export interface MobileListViewProps {
   loadingMore: boolean;
   hasMore: boolean;
   filters: SessionFilters;
+  speakers?: readonly SpeakerDirectoryItem[];
   onOpenFilterDrawer: () => void;
   onChangeFilters: (patch: Partial<SessionFilters>) => void;
   onResetFilters: () => void;
@@ -66,6 +67,7 @@ export function MobileListView({
   loadingMore,
   hasMore,
   filters,
+  speakers = [],
   onOpenFilterDrawer,
   onChangeFilters,
   onResetFilters,
@@ -77,7 +79,8 @@ export function MobileListView({
   const today = getTodayDateKey();
   const yesterday = getYesterdayDateKey();
   const activeCount = countActiveFilters(filters, searchMode);
-  const chips = buildActiveFilterChips(filters, searchMode);
+  const chips = buildActiveFilterChips(filters, searchMode, speakers);
+  const hasRangeFilter = Boolean(!filters.date && (filters.from || filters.to || filters.granularity));
 
   const grouped: Array<{ label: string; items: SessionSummary[] }> = [];
   for (const s of sessions) {
@@ -96,10 +99,10 @@ export function MobileListView({
       <div className="mb-2 flex items-center gap-1.5 overflow-x-auto pb-0.5">
         <button
           type="button"
-          aria-pressed={filters.date === ""}
-          onClick={() => onChangeFilters({ date: "" })}
+          aria-pressed={filters.date === "" && !hasRangeFilter}
+          onClick={() => onChangeFilters({ date: "", from: "", to: "", granularity: "" })}
           className={
-            filters.date === ""
+            filters.date === "" && !hasRangeFilter
               ? "h-7 shrink-0 rounded-md border border-[var(--color-accent)] bg-[var(--color-accent)] px-2.5 text-xs font-semibold text-white cursor-pointer"
               : "h-7 shrink-0 rounded-md border border-transparent bg-[var(--color-rail)] px-2.5 text-xs font-medium text-[var(--color-text-secondary)] cursor-pointer"
           }
@@ -109,7 +112,7 @@ export function MobileListView({
         <button
           type="button"
           aria-pressed={filters.date === today}
-          onClick={() => onChangeFilters({ date: today })}
+          onClick={() => onChangeFilters({ date: today, from: "", to: "", granularity: "" })}
           className={
             filters.date === today
               ? "h-7 shrink-0 rounded-md border border-[var(--color-accent)] bg-[var(--color-accent)] px-2.5 text-xs font-semibold text-white cursor-pointer"
@@ -121,7 +124,7 @@ export function MobileListView({
         <button
           type="button"
           aria-pressed={filters.date === yesterday}
-          onClick={() => onChangeFilters({ date: yesterday })}
+          onClick={() => onChangeFilters({ date: yesterday, from: "", to: "", granularity: "" })}
           className={
             filters.date === yesterday
               ? "h-7 shrink-0 rounded-md border border-[var(--color-accent)] bg-[var(--color-accent)] px-2.5 text-xs font-semibold text-white cursor-pointer"
@@ -152,7 +155,9 @@ export function MobileListView({
               key={chip.key}
               type="button"
               onClick={() => {
-                if (
+                if (chip.key === "range") {
+                  onChangeFilters({ from: "", to: "", granularity: "" });
+                } else if (
                   chip.key === "include_noise" ||
                   chip.key === "include_duplicates" ||
                   chip.key === "include_not_participated"

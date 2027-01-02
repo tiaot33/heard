@@ -5,6 +5,8 @@ import type { RailTab, RouteId } from "./types";
 export interface HeardAgentStateSnapshot {
   authenticated: boolean;
   route: RouteId;
+  sessionId?: string;
+  query: Record<string, string>;
   hash: string;
   railTab: RailTab;
   railCollapsed: boolean;
@@ -29,6 +31,8 @@ export const uiSdkAgent = createAgent({
 let currentSnapshot: HeardAgentStateSnapshot = {
   authenticated: false,
   route: "sessions",
+  sessionId: undefined,
+  query: {},
   hash: "#/sessions",
   railTab: "memories",
   railCollapsed: false,
@@ -53,6 +57,7 @@ export function initHeardAgentBridge(): HeardAgentBridge {
     agent: uiSdkAgent,
     getState: () => ({
       ...currentSnapshot,
+      query: { ...currentSnapshot.query },
       banners: { ...currentSnapshot.banners },
     }),
     navigate: (target) => navigateImpl(target),

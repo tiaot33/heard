@@ -67,11 +67,12 @@ export function buildDimensionRows(
         : stats.by_kind || {};
 
   const rows: DimensionRow[] = Object.entries(sourceMap).map(([rawKey, item]) => {
-    const isUnknownPlaceholder =
-      dimTab === "source_app" &&
-      (!rawKey.trim() || rawKey.trim().toLowerCase() === "unknown");
+    const normalizedKey =
+      dimTab === "source_app" && (!rawKey.trim() || rawKey.trim().toLowerCase() === "unknown")
+        ? "unknown"
+        : rawKey;
     return {
-      rawKey,
+      rawKey: normalizedKey,
       label:
         dimTab === "source_app"
           ? formatSourceAppLabel(rawKey)
@@ -82,10 +83,7 @@ export function buildDimensionRows(
       session_count: item?.session_count ?? 0,
       duration_ms: item?.duration_ms ?? 0,
       ratio: item?.ratio ?? 0,
-      // Go GetVoiceStats maps empty source_app to "unknown", whereas ListSessions filters by
-      // exact equality source_app='unknown' (0 rows). Keep placeholder rows read-only until
-      // Phase 2 aligns empty-app filtering across backend and #131.
-      drillable: !isUnknownPlaceholder,
+      drillable: true,
     };
   });
 
@@ -99,12 +97,17 @@ export function buildDrilldownTarget(
   param: DrilldownParam,
   value: string,
   granularity?: StatsGranularity,
+  range?: { from?: string; to?: string },
 ): NavigateTarget {
+  const normalizedVal =
+    param === "source_app" && !value.trim() ? "unknown" : value;
   const query: Record<string, string | undefined> = {
-    [param]: value,
+    [param]: normalizedVal,
   };
-  if (granularity && param !== "date") {
-    query.granularity = granularity;
+  if (param !== "date") {
+    if (granularity) query.granularity = granularity;
+    if (range?.from) query.from = range.from;
+    if (range?.to) query.to = range.to;
   }
   return {
     route: "sessions",

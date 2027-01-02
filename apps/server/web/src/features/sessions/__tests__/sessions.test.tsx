@@ -626,12 +626,13 @@ describe("sessions pure helpers (filters, highlights, diffs, split, keypoints)",
     const f = parseFiltersFromQuery({
       speaker: "林致远",
       tag: "产品评审",
+      granularity: "7d",
       include_not_participated: "true",
     });
-    // Timeline mode: speaker is not supported, tag + include_not_participated are supported
-    expect(countActiveFilters(f, false)).toBe(2);
-    // Search mode: speaker is supported, tag + include_not_participated are not supported
-    expect(countActiveFilters({ ...f, q: "声纹" }, true)).toBe(1);
+    // Timeline mode: speaker, tag, granularity range, and include_not_participated are all supported
+    expect(countActiveFilters(f, false)).toBe(4);
+    // Search mode: speaker + granularity range are supported, tag + include_not_participated are list-only
+    expect(countActiveFilters({ ...f, q: "声纹" }, true)).toBe(2);
   });
 });
 

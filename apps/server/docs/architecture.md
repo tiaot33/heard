@@ -57,6 +57,7 @@ flowchart LR
 ### 明确边界约定
 
 - **不内置采集端能力**：所有来源统一汇聚为 `ingest.Meta` 契约，服务端不关心录音发生在 macOS、Windows 还是离线录音豆。
+- **离线嵌入式 Web 管理台（`apps/server/web/` → `internal/web/dist/`）**：前端工程使用 React 19 + Vite 8 + Tailwind CSS v4 + `@ui-sdk/react`（含 Agent Bridge / WebMCP），构建为纯静态离线产物并通过 `//go:embed dist/*` 编入单一 Go 二进制；运行时严格执行 `script-src 'self'; style-src 'self'` CSP，零外部 CDN 依赖，认证隔离页完全前置。
 - **主动向外调用推理**：无论接云端 ASR 还是可选 `apps/local-infer`，均由 `apps/server` 的流水线 Worker 主动发起 HTTP 请求；`apps/local-infer` 不读写 `apps/server` 的数据库，也不维护跨场声纹底库。
 - **跨场声纹归属 `apps/server` 自闭环**：即使未部署 `apps/local-infer`，服务端通过同机轻量的 `heard-onnx-helper` 即可独立完成跨场声纹识别与历史追认。
 
@@ -73,7 +74,7 @@ flowchart TB
     subgraph Edge["接入层"]
         HTTP["internal/httpapi\nREST API 与鉴权路由"]
         MCP["internal/mcp\nStreamable HTTP MCP (7 工具)"]
-        Web["internal/web\nembed.FS 静态页与原声流"]
+        Web["internal/web\n//go:embed dist/* 静态页与原声流\n(源码位于 apps/server/web/)"]
     end
 
     subgraph App["应用与任务调度层"]

@@ -13,7 +13,7 @@ Produces:
 - apps/desktop/assets/tray-macos-light-rec.png (44x32 @2x macOS light-bar recording, 22x16pt)
 - apps/desktop/assets/tray-macos-dark-rec.png  (44x32 @2x macOS dark-bar recording, 22x16pt)
 - apps/desktop/assets/app-icon.svg           (vector source for Obsidian Dual-Reel Capsule)
-- apps/server/internal/web/static/favicon.svg (matching Web console favicon)
+- apps/server/web/public/favicon.svg         (matching Web console favicon)
 
 Requires macOS built-in `swift` and `iconutil` (zero third-party dependencies).
 """
@@ -28,7 +28,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 DESKTOP_ASSETS = ROOT / "apps" / "desktop" / "assets"
-WEB_STATIC = ROOT / "apps" / "server" / "internal" / "web" / "static"
+WEB_PUBLIC = ROOT / "apps" / "server" / "web" / "public"
 
 SWIFT_RENDERER = r"""
 import Foundation
@@ -427,13 +427,13 @@ def main() -> None:
             shutil.copy2(tmp_dir / name, DESKTOP_ASSETS / name)
 
     (DESKTOP_ASSETS / "app-icon.svg").write_text(APP_ICON_SVG, encoding="utf-8")
-    if WEB_STATIC.is_dir():
-        (WEB_STATIC / "favicon.svg").write_text(APP_ICON_SVG, encoding="utf-8")
+    if WEB_PUBLIC.is_dir():
+        (WEB_PUBLIC / "favicon.svg").write_text(APP_ICON_SVG, encoding="utf-8")
 
     for p in sorted(DESKTOP_ASSETS.iterdir()):
         print(f"generated: {p.relative_to(ROOT)} ({p.stat().st_size} bytes)")
-    if (WEB_STATIC / "favicon.svg").exists():
-        p = WEB_STATIC / "favicon.svg"
+    if (WEB_PUBLIC / "favicon.svg").exists():
+        p = WEB_PUBLIC / "favicon.svg"
         print(f"generated: {p.relative_to(ROOT)} ({p.stat().st_size} bytes)")
 
 

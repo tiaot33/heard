@@ -9,9 +9,10 @@
 | 依赖 | 版本要求 | 用途与说明 |
 |---|---|---|
 | **Go** | **`1.27.3` 及以上**（见 [go.mod](../go.mod)） | 源码使用了 Go 1.27 标准库特性：`encoding/json/v2`、`encoding/json/jsontext`、`uuid`（UUIDv7）、`errors.AsType`、`sync.WaitGroup.Go`、`new(expr)`、`os.OpenRoot` |
+| **Node.js & npm** | **Node `22+`** | 构建与测试 `apps/server/web/` 前端工程（Vite 8 + React 19 + Tailwind CSS v4 + `@ui-sdk/react`），产物输出至 `internal/web/dist/` 供 Go `//go:embed dist/*` 嵌入 |
 | **`ffmpeg` / `ffprobe`** | 推荐系统安装 | 外部 WAV 自动转 Ogg Opus、双轨拆道（含左轨静音检测）、长录音单区间 Opus 截取、`ffmpeg` VAD 回退、非 WAV 容器元信息探测与声纹切片提取（核心单测中涉及 `ffmpeg` 的用例在缺失时会自动跳过或按条件校验） |
 | **Python + `uv`** | Python `>= 3.10`（可选） | 仅开发/测试 `tools/onnx-helper` 时需要 |
-| **Docker** | 可选 | 构建统一 Debian 生产镜像（[Dockerfile](../Dockerfile)，内置 `heard` + `ffmpeg` + `heard-onnx-helper` + 校验模型） |
+| **Docker** | 可选 | 多阶段构建统一 Debian 生产镜像（[Dockerfile](../Dockerfile)：`node:22-slim` 编译前端 → `golang:1.27.3-bookworm` 静态编译 Go 二进制 → `debian:bookworm-slim` 运行时） |
 
 ---
 
@@ -21,9 +22,17 @@
 apps/server/
 ├── cmd/heard/            # 进程入口：参数路由（heard / heard serve）、信号处理、依赖装配与优雅停机
 ├── config.example.yaml   # 全量静态配置模板
-├── Makefile              # 静态编译、交叉编译、vet 与 race 测试入口
-├── Dockerfile            # 统一 Debian bookworm-slim 镜像（heard + ffmpeg + heard-onnx-helper + 内置 Silero VAD / WeSpeaker 模型）
+├── Makefile              # 前端构建/单测、Go 静态编译、交叉编译、vet 与 race 测试入口
+├── Dockerfile            # 三阶段构建镜像（node:22-slim 编前端 -> golang 编单二进制 -> debian:bookworm-slim 运行时）
 ├── docker-compose.yml    # 低配 VPS 默认编排模板（mem_limit: 512m）
+├── web/                  # Web 管理台前端源码（React 19 + TypeScript + Vite 8 + Tailwind CSS v4 + @ui-sdk/react）
+│   ├── public/           # 静态公共资源（favicon.svg）
+│   ├── src/
+│   │   ├── app/          # AuthScreen、AppShell、shell-context 与全局路由装配
+│   │   ├── components/   # 基于 @ui-sdk/react 的基础组件库
+│   │   ├── features/     # 按业务域隔离的模块（sessions/digests/stats/drafts/speakers/hotwords/settings/usage/ops/upload）
+│   │   └── lib/          # API 客户端、Hash 路由、Agent Bridge / WebMCP 封装、Toast 与未保存保护
+│   └── vite.config.ts    # 构建产物输出到 ../internal/web/dist/，开发态代理 /api 与 /healthz -> :4327
 ├── internal/
 │   ├── config/           # 四层优先级配置加载、严格 YAML 解析（KnownFields）与参数校验
 │   ├── db/               # SQLite 双池（Writer/Reader）、Schema 迁移、FTS5 触发器、任务租约、去重与声纹 DAO
@@ -32,13 +41,13 @@ apps/server/
 │   ├── ingest/           # 音频流暂存、SHA-256 幂等归档、长录音路由、inbox/ 目录监听与音频/文件名时间探测
 │   ├── mcp/              # Streamable HTTP MCP 服务端装配与 7 个工具注册
 │   ├── pipeline/         # 异步 Worker 池、租约心跳、VAD 切分、双轨拆道/ASR、LLM 稀疏校对、切块、摘要与声纹任务
-│   ├── provider/         # 外部云端/兼容接口客户端（OpenAI 兼容 ASR/Embedding/LLM、Deepgram ASR）
+│   ├── provider/         # 外部云端/兼容接口客户端（OpenAI SDK v3、Gemini SDK、Seed-ASR、Deepgram ASR）
 │   ├── pullsync/         # 可插拔拉取调度底座（Runner/Scheduler/Manager）、Plaud V2 与安克 lark-cli 适配器
 │   ├── search/           # FTS5 全文检索、进程内 int8 粗排 + float32 精排向量缓存与 RRF 混合融合
 │   ├── service/          # 统一应用服务层（同时被 httpapi、mcp、web 复用）
 │   ├── stats/            # 说话人时长/轮次统计聚合与规范本人（is_self = 1）归口
 │   ├── voiceprint/       # 声纹切片提取、CLI/HTTP Extractor 客户端、多原型余弦匹配与历史追认
-│   └── web/              # embed.FS 静态托管、AudioSessionStore Cookie 管理、安全头与原生前端 static/*
+│   └── web/              # //go:embed dist/* 静态托管、AudioSessionStore Cookie 管理与严格 CSP 安全头
 └── tools/onnx-helper/    # 轻量零 PyTorch Python 工具（Silero VAD / 声纹向量提取 / 回环 Sidecar / 阶段 0 标定）
 ```
 
@@ -49,10 +58,14 @@ apps/server/
 在 `apps/server/` 目录下执行：
 
 ```bash
-# 静态检查
+# 前端类型检查、单测与生产构建（输出到 internal/web/dist/）
+make web-test
+make web-build
+
+# Go 静态检查（会自动依赖 web-build）
 make vet
 
-# 全量测试（开启竞态检测，禁用测试缓存）
+# Go 全量测试（开启竞态检测，禁用测试缓存，自动依赖 web-build）
 make test
 
 # 单独运行某个包测试或性能基准测试
@@ -60,7 +73,7 @@ go test -race -v ./internal/dedup/...
 go test -race -v ./internal/voiceprint/...
 go test -run TestPerf ./internal/search/... ./internal/pipeline/...
 
-# 零 CGO 静态编译（本机及跨平台）
+# 零 CGO 静态编译（自动先执行 web-build，再嵌入 dist/*）
 make build              # -> bin/heard
 make build-linux-amd64  # -> bin/heard-linux-amd64
 make build-linux-arm64  # -> bin/heard-linux-arm64
@@ -95,14 +108,28 @@ uv run pytest -v
 
 ---
 
-## 5. 内嵌前端 `internal/web` 开发方式
+## 5. 内嵌前端 `apps/server/web/` 与 `internal/web` 开发方式
 
-- 静态资源位于 [internal/web/static/](../internal/web/static/)（`index.html`、`app.css`、`app.js`），通过 `//go:embed static/*` 直接编入二进制，**零打包工具链、零外部 CDN**。
-- 安全头在 [internal/web/web.go](../internal/web/web.go) 中强制设置：
-  - `Content-Security-Policy` 禁止外部脚本、外部样式、内联脚本与 `iframe` 嵌入（`script-src 'self'; style-src 'self'; frame-ancestors 'none'`）；
-  - 修改前端时不要在 HTML 中写入内联 `<script>` 或 `onclick="..."`，事件绑定统一写在 `app.js`。
-- 原声流播放经由 `GET /api/v1/sessions/{session_id}/audio`，服务端用 `os.OpenRoot` 严格限制在 `archive/` 目录内且拒绝软链接，并配合 `heard_audio_session` HttpOnly Cookie 避免把 Bearer Token 暴露到 `<audio src>` URL。
-- 修改静态文件后直接重启 `go run ./cmd/heard` 即可生效（响应带 `Cache-Control: no-cache`）。
+- **前端工程与嵌入边界**：
+  - 前端源码位于 [apps/server/web/](../web/)（React 19 + TypeScript + Vite 8 + Tailwind CSS v4 + `@ui-sdk/react`），全部产物打包为离线自包含静态文件（零外部 CDN、零运行时外链）输出至 `apps/server/internal/web/dist/`（`.gitignore` 忽略，不提交构建产物），由 [internal/web/web.go](../internal/web/web.go) 通过 `//go:embed dist/*` 编入单一静态 Go 二进制。
+  - 首次检出后必须先执行 `make web-build`（或 `cd apps/server/web && npm ci && npm run build`），再运行 `go build` / `go test`；Docker 构建时 [Dockerfile](../Dockerfile) 的 `web-builder`（`node:22-slim`）阶段会自动完成 `npm ci && npm run build` 并拷贝 `dist/` 至 Go 编译阶段。
+- **本地前后端热更新联调（Vite Dev Proxy + Go Server）**：
+  1. 先在终端 1 启动 Go 服务端（确保至少执行过一次 `make web-build`）：
+     ```bash
+     cd apps/server
+     HEARD_AUTH_TOKEN="dev-token" HEARD_LISTEN_ADDR="127.0.0.1:4327" go run ./cmd/heard
+     ```
+  2. 再在终端 2 启动 Vite 开发服务器（`vite.config.ts` 已自动将 `/api` 与 `/healthz` 代理至 `http://127.0.0.1:4327`）：
+     ```bash
+     cd apps/server/web
+     npm run dev
+     # 浏览器打开 http://127.0.0.1:5173/ 即可热更新联调
+     ```
+  3. 交付或验收单二进制嵌入态时，执行 `cd apps/server/web && npm run typecheck && npm run test && npm run build`，再以 `http://127.0.0.1:4327/` 访问 Go 内嵌版本。
+- **严格安全头与 Agent Bridge**：
+  - [internal/web/web.go](../internal/web/web.go) 强制下发 `Content-Security-Policy: default-src 'self'; media-src 'self' blob:; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'`，禁止外部脚本/样式、HTML 内联 `<script>`/`onclick="..."`/`style="..."` 及 `iframe` 嵌入。
+  - `@ui-sdk/react` Agent Bridge（`window.__HEARD_AGENT__`）与 WebMCP 工具注册位于 [web/src/lib/agent.ts](../web/src/lib/agent.ts)，所有密码/API Key 输入框均标记 `type="password"` 与 `data-agent-secret`，确保不向 Agent 快照暴露明文密钥。
+  - 原声流播放经由 `GET /api/v1/sessions/{session_id}/audio`，服务端用 `os.OpenRoot` 严格限制在 `archive/` 目录内且拒绝软链接，并配合 `heard_audio_session` HttpOnly Cookie 避免把 Bearer Token 暴露到 `<audio src>` URL。
 
 ---
 

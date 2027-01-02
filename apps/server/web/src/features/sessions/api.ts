@@ -7,6 +7,7 @@ import type {
   SessionFilters,
   TranscriptPageFull,
 } from "./types";
+import { resolveRollingWindowFromGranularity } from "./utils";
 
 function browserTimezone(): string {
   try {
@@ -52,10 +53,23 @@ export async function fetchSessions(
     qs.set("date", filters.date);
     qs.set("timezone", browserTimezone());
     qs.set("order", "desc");
+  } else {
+    let fromVal = filters.from;
+    let toVal = filters.to;
+    if (!fromVal && !toVal && filters.granularity) {
+      const resolved = resolveRollingWindowFromGranularity(filters.granularity);
+      if (resolved) {
+        fromVal = resolved.from;
+        toVal = resolved.to;
+      }
+    }
+    if (fromVal) qs.set("from", fromVal);
+    if (toVal) qs.set("to", toVal);
   }
   if (filters.kind) qs.set("kind", filters.kind);
   if (filters.source_type) qs.set("source_type", filters.source_type);
   if (filters.source_app) qs.set("source_app", filters.source_app);
+  if (filters.speaker) qs.set("speaker", filters.speaker);
   if (filters.tag) qs.set("tag", filters.tag);
   if (filters.include_noise) qs.set("include_noise", "true");
   if (filters.include_duplicates) qs.set("include_duplicates", "true");
@@ -75,6 +89,18 @@ export async function searchMemories(
   if (filters.date) {
     qs.set("date", filters.date);
     qs.set("timezone", browserTimezone());
+  } else {
+    let fromVal = filters.from;
+    let toVal = filters.to;
+    if (!fromVal && !toVal && filters.granularity) {
+      const resolved = resolveRollingWindowFromGranularity(filters.granularity);
+      if (resolved) {
+        fromVal = resolved.from;
+        toVal = resolved.to;
+      }
+    }
+    if (fromVal) qs.set("from", fromVal);
+    if (toVal) qs.set("to", toVal);
   }
   if (filters.kind) qs.set("kind", filters.kind);
   if (filters.source_type) qs.set("source_type", filters.source_type);

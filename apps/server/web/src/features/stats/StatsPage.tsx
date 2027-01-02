@@ -664,7 +664,10 @@ export function StatsPage() {
                         className="st-dim-row"
                         onClick={() =>
                           void navigate(
-                            buildDrilldownTarget(row.param, row.rawKey, granularity),
+                            buildDrilldownTarget(row.param, row.rawKey, granularity, {
+                              from: stats.from,
+                              to: stats.to,
+                            }),
                           )
                         }
                       >
@@ -692,7 +695,12 @@ export function StatsPage() {
                       type="button"
                       className="st-kind-card"
                       onClick={() =>
-                        void navigate(buildDrilldownTarget("kind", kindKey, granularity))
+                        void navigate(
+                          buildDrilldownTarget("kind", kindKey, granularity, {
+                            from: stats.from,
+                            to: stats.to,
+                          }),
+                        )
                       }
                     >
                       <div className="st-kind-label">{formatKindLabel(kindKey)}</div>
@@ -720,7 +728,12 @@ export function StatsPage() {
                       type="button"
                       className="st-tag-btn"
                       onClick={() =>
-                        void navigate(buildDrilldownTarget("tag", t.tag, granularity))
+                        void navigate(
+                          buildDrilldownTarget("tag", t.tag, granularity, {
+                            from: stats.from,
+                            to: stats.to,
+                          }),
+                        )
                       }
                     >
                       <span>#{t.tag}</span>

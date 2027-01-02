@@ -8,7 +8,7 @@ description: "Drive and verify the real `heard` self-hosted personal audio memor
 Black-box verification recipe for `tiaot33/heard`. Every command runs against isolated ports and temporary data under `/tmp/heard-verify-run` while persisting proof artifacts in `/tmp/heard-verify-evidence`.
 
 **Surfaces covered:**
-- Primary: `apps/server` embedded Web UI (`http://127.0.0.1:18087`) and HTTP API (`/healthz`, `/api/v1/*`) + SQLite (`heard.db`) side effects.
+- Primary: `apps/server` embedded React + `@ui-sdk/react` Web UI (`http://127.0.0.1:18087`, built from `apps/server/web/` into `apps/server/internal/web/dist/` and embedded via `//go:embed dist/*`), UI SDK Agent Bridge / WebMCP (`window.__HEARD_AGENT__`), and HTTP API (`/healthz`, `/api/v1/*`) + SQLite (`heard.db`) side effects.
 - Optional local compute sidecar: `apps/local-infer` (`http://127.0.0.1:18091`, reusing `~/.cache/heard-local-infer` read-only with `auto_download: false`).
 - Optional multimodal LLM boundary: `.agents/skills/verify-heard/scripts/mock-multimodal-llm.py` (`http://127.0.0.1:18092`, pure Python stdlib) validating `type: "input_audio"`, `format: "ogg"`, and `OggS` magic bytes.
 - Out of scope here: native desktop capture (`apps/recorder`, `apps/desktop` — use `/cua-driver` when desktop UI changes) and paid public cloud calls.
@@ -30,9 +30,12 @@ mkdir -p "$RUN_DIR/pids" "$RUN_DIR/data" "$RUN_DIR/local-infer-tmp" "$RUN_DIR/ch
 lsof -t -iTCP:8090 -sTCP:LISTEN > "$RUN_DIR/host-8090.pid" 2>/dev/null || true
 ```
 
-### 2. Build binaries into `/tmp/heard-verify-run` (keeps repo tree clean)
+### 2. Build embedded Web UI (`dist/*`) and Go binary into `/tmp/heard-verify-run`
+
+`apps/server/internal/web/dist/` is untracked and embedded at compile time via `//go:embed dist/*`; always build the frontend before compiling `heard`:
 
 ```sh
+(cd apps/server/web && ([ -d node_modules ] || npm ci) && npm run build)
 (cd apps/server && go build -o "$RUN_DIR/heard" ./cmd/heard)
 
 # Optional: only needed when driving Tier 2 (local-infer) or full audio pipeline
@@ -154,8 +157,9 @@ kill -0 "$HEARD_PID" && lsof -a -p "$HEARD_PID" -iTCP:18087 -sTCP:LISTEN -n -P
 # 2. Host :8090 untouched compared to pre-run baseline
 diff -u "$RUN_DIR/host-8090.pid" <(lsof -t -iTCP:8090 -sTCP:LISTEN 2>/dev/null || true) && echo "host :8090 untouched"
 
-# 3. Health + auth gate (401 unauthenticated, 200 authenticated)
+# 3. Health + strict CSP + auth gate (401 unauthenticated, 200 authenticated)
 curl -sf http://127.0.0.1:18087/healthz; echo ""
+curl -sI http://127.0.0.1:18087/ | grep -i "content-security-policy"
 UNAUTH_CODE=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18087/api/v1/capabilities)
 test "$UNAUTH_CODE" = "401" && echo "auth gate ok (401)"
 curl -sf -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18087/api/v1/capabilities; echo ""
@@ -173,7 +177,7 @@ if [ -f "$RUN_DIR/pids/mock-llm.pid" ]; then
 fi
 ```
 
-Doctor fails if any tracked PID is dead, `:18087` is owned by a different PID, `:8090` changed, unauthenticated `/api/v1/capabilities` does not return `401`, or SQLite failed to initialize.
+Doctor fails if any tracked PID is dead, `:18087` is owned by a different PID, `:8090` changed, CSP header is missing, unauthenticated `/api/v1/capabilities` does not return `401`, or SQLite failed to initialize.
 
 ---
 
@@ -184,11 +188,11 @@ Read [`features/README.md`](./features/README.md) first, then follow the exact f
 ### Primary harness: `browser-mcp`
 
 Prefer `browser-mcp` for driving `http://127.0.0.1:18087` when host Chrome attaches cleanly:
-- Open `http://127.0.0.1:18087` in a dedicated tab (`open_tab` / `navigate_tab`), drive controls by stable IDs (`#token-input`, `#connect-btn`, `#tier-radio-seed`, `#settings-save-btn`, `#rerun-correct-btn`, etc.) via `tab_act` / `js`, observe state via `tab_observe`, and close the tab via `session_finish`.
+- Open `http://127.0.0.1:18087/` in a dedicated tab (`open_tab` / `navigate_tab`), drive controls by stable `id`, `data-testid`, ARIA roles/labels, hash routes (`#/sessions`, `#/settings`, `#/drafts`, `#/speakers`, `#/hotwords`, `#/digests`, `#/stats`, `#/usage`, `#/ops/queue`), and `window.__HEARD_AGENT__` via `tab_act` / `js`, observe state via `tab_observe`, and close the tab via `session_finish`.
 
 ### Empirical fallback: isolated headless Chrome CDP
 
-**Known host-Chrome trap:** When the host Chrome profile has password-manager or new-tab extensions installed, submitting `#auth-form` (which contains `<input id="token-input" type="password">`) can cause Chrome to revoke debugger attachment with `not_debuggable: attach failed: Cannot access a chrome-extension:// URL of different extension`.
+**Known host-Chrome trap:** When the host Chrome profile has password-manager or new-tab extensions installed, submitting the `AuthScreen` form (which contains `<input id="heard-auth-token" type="password">`) can cause Chrome to revoke debugger attachment with `not_debuggable: attach failed: Cannot access a chrome-extension:// URL of different extension`.
 
 When that occurs, immediately finish the `browser-mcp` tab (`session_finish`) and launch an isolated headless Chrome instance with extensions disabled:
 
@@ -211,30 +215,45 @@ for i in $(seq 1 20); do
 done
 ```
 
+**React controlled input helper (important!):** Because the new Web UI is built with React 19 controlled inputs, plain `el.value = "..."` will NOT trigger React's `onChange`. In `cdp-drive.mjs --eval`, always set input values via the native `HTMLInputElement.prototype.value` setter before dispatching `input` / `change`:
+
+```js
+const setReactInput = (el, value) => {
+  const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+  proto.set.call(el, value);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+};
+```
+
 Drive it with the shipped zero-dependency Node 22+ CDP helper (`.agents/skills/verify-heard/scripts/cdp-drive.mjs`):
 
 ```sh
-# Example: connect, open Settings, assert DOM, and save a full-page screenshot (auto-scrolls to top)
+# Example: connect through standalone AuthScreen, verify AppShell + Agent Bridge, and save screenshot
 node .agents/skills/verify-heard/scripts/cdp-drive.mjs \
   --port 19222 \
   --url http://127.0.0.1:18087/ \
-  --eval 'document.querySelector("#token-input").value="verify-dummy-token-001"; document.querySelector("#connect-btn").click();' \
-  --wait-for 'document.querySelector("#conn-badge")?.textContent?.includes("已连接")' \
+  --eval '(() => { const el = document.querySelector("#heard-auth-token"); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, "verify-dummy-token-001"); el.dispatchEvent(new Event("input", { bubbles: true })); document.querySelector("form button[type=submit]").click(); })()' \
+  --wait-for 'Boolean(document.querySelector("aside[aria-label=\"主导航侧栏\"]") && window.__HEARD_AGENT__?.getState().authenticated)' \
   --screenshot /tmp/heard-verify-evidence/connected.png
 ```
 
-**Mandatory screenshot rule:** `.topbar` is `position: sticky`. Before capturing any full-page screenshot (`captureBeyondViewport: true`), ALWAYS run `window.scrollTo(0, 0)` (built into `cdp-drive.mjs --screenshot`) so the sticky header does not float over the middle of the page.
+**Mandatory screenshot rules:**
+- Before capturing screenshots, ensure scroll containers (`window` and `.heard-scroll`) are at top (`window.scrollTo(0, 0)` is built into `cdp-drive.mjs --screenshot`).
+- For responsive verification (desktop `1440×1080` and mobile `390×844`), verify zero horizontal overflow (`document.documentElement.scrollWidth <= window.innerWidth`).
 
-### Key stable selectors (`apps/server/internal/web/static/index.html`)
+### Key routes, Agent Bridge & stable selectors (`apps/server/web/src/`)
 
-| Area | Selectors |
+| Area | Routes / Selectors / Bridge APIs |
 |---|---|
-| Auth & Banner | `#auth-form`, `#token-input`, `#connect-btn`, `#disconnect-btn`, `#conn-badge`, `#global-alert`, `#asr-unconfigured-banner`, `#asr-banner-goto-settings`, `#empty-auth-state`, `#workspace` |
-| Navigation Tabs | `[data-tab="stats"]`, `[data-tab="sessions"]`, `[data-tab="drafts"]`, `[data-tab="speakers"]`, `[data-tab="hotwords"]`, `[data-tab="settings"]`, `[data-tab="ops"]`, `[data-tab="upload"]` |
-| Tier 1 (Seed-ASR) | `#tier-radio-seed`, `#src-asr-mode-seed`, `#tier-seed-badge`, `#cfg-seed-api-key`, `#src-seed-api-key`, `#hint-seed-api-key`, `#tier-seed-advanced`, `#cfg-seed-resource-id`, `#cfg-seed-base-url`, `#test-seed-btn`, `#test-seed-result` |
-| Tier 2 (local-infer) | `#tier-radio-local`, `#src-asr-mode-local`, `#tier-local-badge`, `#tier-local-node-status`, `#cfg-local-url`, `#cfg-local-api-key`, `#test-local-btn`, `#test-local-result`, `#tier-radio-disabled`, `#src-asr-mode-disabled` |
-| Tier 3 & Base LLM | `#cfg-llm-base-url`, `#cfg-llm-api-key`, `#cfg-llm-model`, `#test-llm-btn`, `#test-llm-result`, `#cfg-corr-audio-grounded`, `#cfg-corr-enabled`, `#corr-mode-auto`, `#corr-mode-manual`, `#cfg-corr-audio-mode-hint`, `#test-corr-btn`, `#test-corr-result`, `#settings-save-btn`, `#settings-active-badge` |
-| Upload, Detail & Voiceprint | `#file-input`, `#upload-title`, `#upload-submit-btn`, `#upload-result`, `#sessions-list`, `#detail-asr-badge`, `#detail-corr-badge`, `#detail-kind`, `#detail-status`, `#rerun-correct-btn`, `#transcript-diff-toggle`, `#detail-transcript`, `#speakers-badge`, `#unmatched-clusters-section` |
+| **Hash Routes** | `#/sessions`, `#/sessions/:id`, `#/digests`, `#/stats`, `#/drafts`, `#/speakers`, `#/hotwords`, `#/settings`, `#/usage`, `#/ops/queue`, `#/ops/storage`, `#/ops/engines`, `#/ops/sync`, `#/upload` |
+| **Agent Bridge / WebMCP** | `window.__HEARD_AGENT__.getState()`, `window.__HEARD_AGENT__.navigate(target)`, `window.__HEARD_AGENT__.agent.snapshot()`, `window.__HEARD_AGENT__.agent.query(...)`, `window.__HEARD_AGENT__.agent.act(...)`; WebMCP registers `snapshot` / `query` / `act` via `document.modelContext.registerTool` when available |
+| **AuthScreen (Isolated)** | `#heard-auth-token` (`data-agent-secret`), `#heard-remember-token`, `[data-testid="auth-error-banner"]`, `form button[type="submit"]` |
+| **AppShell & Banners** | `aside[aria-label="主导航侧栏"]`, `[aria-label="已连接，点击断开"]`, `[data-testid="mobile-disconnect-btn"]`, `[data-testid="rail-drafts-badge"]`, `[data-testid="asr-unconfigured-banner"]`, `[data-testid="budget-tripped-banner"]`, `nav[aria-label="系统设置与运维二级导航"]` |
+| **Settings — Tier 1 (Seed-ASR)** | `[data-testid="settings-page"]`, `[data-testid="asr-radio-seed_asr"]`, `[data-testid="asr-panel-seed_asr"]`, `#settings-seed-key` (`[data-testid="input-seed-api-key"]`, `data-agent-secret`), `#settings-seed-res`, `#settings-seed-url`, `[data-testid="secret-configured-hint"]`, `.settings-source-tag` |
+| **Settings — Tier 2 (local-infer)** | `[data-testid="asr-radio-local_infer"]`, `[data-testid="asr-panel-local_infer"]`, `#settings-local-url`, `#settings-local-key` (`[data-testid="input-local-infer-api-key"]`), `[data-testid="asr-radio-disabled"]`, `[data-testid="env-locked-notice"]` |
+| **Settings — Base LLM & Tier 3** | `#settings-llm-model`, `#settings-llm-key` (`[data-testid="input-llm-api-key"]`), `#settings-llm-url`, `[data-testid="corr-radio-off"]`, `[data-testid="corr-radio-text_sparse"]`, `[data-testid="corr-radio-audio_grounded"]`, `[data-testid="audio-mode-auto"]`, `[data-testid="audio-mode-manual"]`, `[data-testid="settings-save-btn"]`, `[data-testid="settings-revert-btn"]`, `[data-testid="settings-save-error"]` |
+| **Sessions & Filter** | `[data-testid="sessions-rail-slot"]`, `[data-testid="rail-active-chips"]`, `[data-testid="desktop-filter-popover"]`, `#sess-filter-app`, `#sess-filter-speaker`, `#sess-filter-tag`, `#sess-filter-date`, `[data-testid="desktop-session-workbench"]`, `[data-testid="session-detail-header"]`, `[data-testid="pending-drafts-chip"]`, `[data-testid="toolbar-toggle-diffs-btn"]`, `[data-testid="transcript-list"]` |
+| **Digests, Stats, Drafts, Speakers, Usage, Ops, Upload** | `[data-testid="digest-timezone"]`, `[data-testid="stats-timezone"]`, `[data-testid="stats-drafts-card"]`, `[data-testid="drafts-workbench"]`, `[data-testid="drafts-session-focus-banner"]`, `[data-testid="speakers-workbench"]`, `[data-testid="usage-page"]`, `input[aria-label="选择要批量上传的音频文件"]` |
 
 ---
 
@@ -244,9 +263,9 @@ Store all proof artifacts in `/tmp/heard-verify-evidence/` (a separate directory
 
 Proof standards:
 1. **Exercise the real user path** — click real Web UI buttons/forms and upload via the UI; do not bypass UI validation with internal DB writes.
-2. **Capture action + resulting state + persistence** — capture before/after actions, full-page screenshots after `location.reload()` where persistence matters, console error counts (`0`), and relevant API/DB readbacks.
+2. **Capture action + resulting state + persistence** — capture before/after actions, full-page screenshots after `location.reload()` where persistence matters, console error counts (`0`), CSP violation counts (`0`), and relevant API/DB readbacks.
 3. **Verify side effects** — check SQLite tables (`runtime_settings`, `transcript_segments.words_json`, `speaker_embeddings`, `sessions`) with `sqlite3 /tmp/heard-verify-run/data/heard.db` and check mock LLM request logs (`mock-llm-requests.jsonl`) when testing Tier 3.
-4. **Verify zero plaintext secrets** — scan `document.documentElement.outerHTML`, all `<input>.value`, `GET /api/v1/settings/pipeline`, `heard.log`, and screenshots to confirm zero dummy API keys appear unmasked.
+4. **Verify zero plaintext secrets** — scan `document.documentElement.outerHTML`, all `<input>.value`, `JSON.stringify(window.__HEARD_AGENT__?.agent.snapshot())`, `GET /api/v1/settings/pipeline`, `heard.log`, and screenshots to confirm zero dummy API keys appear unmasked.
 5. **Mocks only at production external boundaries** — only mock external paid LLMs (`:18092`) or use an unreachable loopback URL (`http://127.0.0.1:19999/...`) for paid cloud ASR connectivity errors.
 
 ---

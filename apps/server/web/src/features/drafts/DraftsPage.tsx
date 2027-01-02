@@ -167,9 +167,12 @@ function DraftDiffBlock({ draft }: { draft: DraftRecord }) {
  * Compact Card Stream + Floating Batch Dock on 390px Mobile).
  */
 export function DraftsPage() {
-  const { navigate } = useRouter();
+  const { state, navigate, setQueryParams } = useRouter();
   const { refreshPendingDraftsCount } = useShell();
   const isDesktop = useIsDesktop();
+  const focusSessionId = (state.query.session_id ?? "").trim();
+  const focusDraftId = (state.query.draft_id ?? "").trim();
+  const appliedFocusKeyRef = useRef("");
 
   const [pendingDrafts, setPendingDrafts] = useState<DraftRecord[]>([]);
   const [pendingTotal, setPendingTotal] = useState(0);
@@ -236,7 +239,7 @@ export function DraftsPage() {
       ]);
       if (seq !== loadReqSeqRef.current) return;
 
-      const pendingItems = Array.isArray(pendingRes.drafts)
+      let pendingItems = Array.isArray(pendingRes.drafts)
         ? pendingRes.drafts.filter((d) => d.status === "pending_review")
         : [];
       const approvedItems = Array.isArray(approvedRes.drafts)
@@ -245,6 +248,31 @@ export function DraftsPage() {
       const rejectedItems = Array.isArray(rejectedRes.drafts)
         ? rejectedRes.drafts.filter((d) => d.status === "rejected")
         : [];
+
+      // If deep-linked from a specific session and its pending drafts fell outside the top-100 page,
+      // fetch that session's pending drafts directly so focusing always lands on the right item.
+      if (
+        focusSessionId &&
+        !pendingItems.some((d) => d.session_id === focusSessionId)
+      ) {
+        try {
+          const targeted = await fetchDrafts({
+            status: "pending_review",
+            session_id: focusSessionId,
+            limit: 50,
+          });
+          if (seq !== loadReqSeqRef.current) return;
+          const extra = Array.isArray(targeted.drafts)
+            ? targeted.drafts.filter((d) => d.status === "pending_review")
+            : [];
+          if (extra.length > 0) {
+            const seen = new Set(pendingItems.map((d) => d.draft_id));
+            pendingItems = [...extra.filter((d) => !seen.has(d.draft_id)), ...pendingItems];
+          }
+        } catch {
+          // Best-effort targeted hydration; keep base queue intact.
+        }
+      }
 
       const reviewedMerged = [...approvedItems, ...rejectedItems].sort((a, b) =>
         (b.created_at || "").localeCompare(a.created_at || "") ||
@@ -272,19 +300,74 @@ export function DraftsPage() {
         setLoading(false);
       }
     }
-  }, []);
+  }, [focusSessionId]);
 
   useEffect(() => {
     void loadAllDrafts();
   }, [loadAllDrafts]);
 
+  // Auto-focus matching draft when deep-linked via #/drafts?session_id=... or ?draft_id=...
+  useEffect(() => {
+    const focusKey = `${focusSessionId}|${focusDraftId}`;
+    if (!focusSessionId && !focusDraftId) {
+      appliedFocusKeyRef.current = "";
+      return;
+    }
+    if (loading) return;
+    if (appliedFocusKeyRef.current === focusKey) return;
+
+    const matchPending =
+      (focusDraftId ? pendingDrafts.find((d) => d.draft_id === focusDraftId) : undefined) ??
+      (focusSessionId ? pendingDrafts.find((d) => d.session_id === focusSessionId) : undefined);
+
+    if (matchPending) {
+      appliedFocusKeyRef.current = focusKey;
+      setStatusTab("pending_review");
+      setActiveDraftId(matchPending.draft_id);
+      return;
+    }
+
+    const matchReviewed =
+      (focusDraftId ? reviewedDrafts.find((d) => d.draft_id === focusDraftId) : undefined) ??
+      (focusSessionId ? reviewedDrafts.find((d) => d.session_id === focusSessionId) : undefined);
+
+    if (matchReviewed) {
+      appliedFocusKeyRef.current = focusKey;
+      setStatusTab("reviewed");
+      setActiveDraftId(matchReviewed.draft_id);
+      return;
+    }
+
+    appliedFocusKeyRef.current = focusKey;
+  }, [focusDraftId, focusSessionId, loading, pendingDrafts, reviewedDrafts]);
+
+  const focusedSessionDraftCount = useMemo(() => {
+    if (!focusSessionId) return 0;
+    return (statusTab === "pending_review" ? pendingDrafts : reviewedDrafts).filter(
+      (d) => d.session_id === focusSessionId,
+    ).length;
+  }, [focusSessionId, pendingDrafts, reviewedDrafts, statusTab]);
+
+  const clearSessionFocus = useCallback(() => {
+    void setQueryParams({ session_id: undefined, draft_id: undefined }, { replace: true });
+  }, [setQueryParams]);
+
   const visibleList = statusTab === "pending_review" ? pendingDrafts : reviewedDrafts;
 
-  // Keep activeDraftId pointing at a valid visible draft.
+  // Keep activeDraftId pointing at a valid visible draft, prioritizing deep-linked session/draft.
   const activeDraft = useMemo(() => {
     const found = visibleList.find((d) => d.draft_id === activeDraftId);
-    return found ?? visibleList[0] ?? null;
-  }, [visibleList, activeDraftId]);
+    if (found) return found;
+    if (focusDraftId) {
+      const byDraft = visibleList.find((d) => d.draft_id === focusDraftId);
+      if (byDraft) return byDraft;
+    }
+    if (focusSessionId) {
+      const bySession = visibleList.find((d) => d.session_id === focusSessionId);
+      if (bySession) return bySession;
+    }
+    return visibleList[0] ?? null;
+  }, [visibleList, activeDraftId, focusDraftId, focusSessionId]);
 
   const prevInspectorDraftIdRef = useRef<string>("");
   useEffect(() => {
@@ -542,6 +625,28 @@ export function DraftsPage() {
             </div>
           </div>
 
+          {focusSessionId ? (
+            <div
+              className="mt-2 flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface-wash)] px-2.5 py-1.5 text-xs text-[var(--color-text-secondary)]"
+              data-testid="drafts-session-focus-banner"
+            >
+              <span className="truncate">
+                {loading
+                  ? "正在定位关联会话草稿…"
+                  : focusedSessionDraftCount > 0
+                    ? `已定位关联会话草稿（${focusedSessionDraftCount} 条）`
+                    : "当前会话暂无更多待审草稿"}
+              </span>
+              <button
+                type="button"
+                onClick={clearSessionFocus}
+                className="shrink-0 border-0 bg-transparent p-0 text-xs font-medium text-[var(--color-text)] underline underline-offset-2 cursor-pointer"
+              >
+                清除定位
+              </button>
+            </div>
+          ) : null}
+
           {statusTab === "pending_review" && pendingDrafts.length > 0 ? (
             <div className="drafts-quick-row">
               {renameGroups.map((group) => (
@@ -624,6 +729,9 @@ export function DraftsPage() {
                   role="button"
                   tabIndex={0}
                   data-active={isActive ? "true" : "false"}
+                  data-focused={
+                    focusSessionId && d.session_id === focusSessionId ? "true" : "false"
+                  }
                   onClick={() => setActiveDraftId(d.draft_id)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
@@ -940,6 +1048,28 @@ export function DraftsPage() {
           ) : null}
         </div>
 
+        {focusSessionId ? (
+          <div
+            className="mb-2.5 flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface-wash)] px-3 py-2 text-xs text-[var(--color-text-secondary)]"
+            data-testid="drafts-session-focus-banner"
+          >
+            <span className="truncate">
+              {loading
+                ? "正在定位关联会话草稿…"
+                : focusedSessionDraftCount > 0
+                  ? `已定位关联会话草稿（${focusedSessionDraftCount} 条）`
+                  : "当前会话暂无更多待审草稿"}
+            </span>
+            <button
+              type="button"
+              onClick={clearSessionFocus}
+              className="shrink-0 border-0 bg-transparent p-0 text-xs font-medium text-[var(--color-text)] underline underline-offset-2 cursor-pointer"
+            >
+              查看全部
+            </button>
+          </div>
+        ) : null}
+
         {loading ? (
           <div className="drafts-empty-box">正在加载草稿…</div>
         ) : visibleList.length === 0 ? (
@@ -959,6 +1089,9 @@ export function DraftsPage() {
               <article
                 key={`mob-${d.draft_id}`}
                 data-selected={checked ? "true" : "false"}
+                data-focused={
+                  focusSessionId && d.session_id === focusSessionId ? "true" : "false"
+                }
                 className="drafts-mob-card"
               >
                 <div className="drafts-mob-card-head">
