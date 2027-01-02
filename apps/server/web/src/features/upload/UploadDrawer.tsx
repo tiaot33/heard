@@ -1,53 +1,74 @@
-import { Upload } from "lucide-react";
-import { Button, Drawer } from "@/components/ui";
-import { notify } from "@/lib/toast";
+import { Plus } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Drawer } from "@/components/ui";
+import { UploadWorkbench } from "./UploadWorkbench";
+import "./upload.css";
 
 export interface UploadDrawerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }
 
+function useIsMobileViewport(): boolean {
+  const [isMobile, setIsMobile] = useState(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia("(max-width: 767px)").matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia("(max-width: 767px)");
+    const onChange = (evt: MediaQueryListEvent) => setIsMobile(evt.matches);
+    setIsMobile(mql.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, []);
+
+  return isMobile;
+}
+
 /**
- * Global Upload Drawer slot mounted inside AppShell.
- * Phase 1 (#133) replaces only the internals of `src/features/upload/` — zero edits to AppShell required.
+ * Global non-blocking multi-file Upload Drawer mounted inside AppShell.
+ * Renders as a 460px right slide-over on desktop and a bottom sheet on mobile (390×844).
  */
 export function UploadDrawer({ open, onOpenChange }: UploadDrawerProps) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const isMobile = useIsMobileViewport();
+
   return (
     <Drawer
       open={open}
       onOpenChange={onOpenChange}
-      side="right"
+      side={isMobile ? "bottom" : "right"}
       title="上传音频到收件箱"
-      description="支持任意页面随时唤起，上传完成后不离开当前阅读位置。"
+      description="支持多文件批量上传，不中断当前阅读 · 浏览器内计算 SHA-256 幂等去重"
       footer={
-        <>
-          <Button variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
-            关闭
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={() => {
-              onOpenChange(false);
-              notify.info("批量音频上传队列将在 Phase 1（#133）接入此抽屉");
-            }}
+        <div className="upload-drawer-foot">
+          <button
+            type="button"
+            className="upload-btn upload-btn-ghost"
+            onClick={() => fileInputRef.current?.click()}
           >
-            知道了
-          </Button>
-        </>
+            <Plus size={12} aria-hidden="true" />
+            <span>继续添入</span>
+          </button>
+          <button
+            type="button"
+            className="upload-btn upload-btn-secondary"
+            onClick={() => onOpenChange(false)}
+          >
+            后台保持
+          </button>
+        </div>
       }
     >
-      <div className="flex flex-col items-center justify-center rounded-[var(--radius-lg)] border border-dashed border-[var(--color-border-strong)] bg-[var(--color-surface-wash)] px-6 py-10 text-center">
-        <span className="mb-3 inline-flex h-11 w-11 items-center justify-center rounded-full bg-[var(--color-rail)] text-[var(--color-text)]">
-          <Upload size={20} />
-        </span>
-        <div className="text-sm font-semibold text-[var(--color-text)]">
-          全局批量上传抽屉槽位已就绪
-        </div>
-        <p className="m-0 mt-1.5 max-w-[300px] text-xs leading-relaxed text-[var(--color-text-secondary)]">
-          Phase 1（#133）将在此接入拖拽多选、来源类型预设、增量 SHA-256 去重与 POST /api/v1/ingest/upload 进度追踪。
-        </p>
-      </div>
+      <UploadWorkbench
+        fileInputRef={fileInputRef}
+        idPrefix="drawer-upload"
+        onNavigateAway={() => onOpenChange(false)}
+      />
     </Drawer>
   );
 }

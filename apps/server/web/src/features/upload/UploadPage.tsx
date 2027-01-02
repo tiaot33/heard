@@ -1,38 +1,51 @@
-import { Upload } from "lucide-react";
-import { FeaturePlaceholder } from "@/app/FeaturePlaceholder";
+import { ArrowUpRight, Upload } from "lucide-react";
 import { useShell } from "@/app/shell-context";
-import { Button } from "@/components/ui";
 import { useRouter } from "@/lib/router";
+import { UploadWorkbench } from "./UploadWorkbench";
+import "./upload.css";
 
 /**
- * Fallback route view when directly visiting `#/upload`.
- * AppShell automatically opens the global UploadDrawer for `#/upload` as well.
+ * Direct route view for `#/upload`.
+ * Shares the exact same external upload queue store with the global UploadDrawer.
  */
 export function UploadPage() {
-  const { state } = useRouter();
+  const { navigate } = useRouter();
   const { openUploadDrawer } = useShell();
 
   return (
-    <FeaturePlaceholder
-      icon={<Upload size={14} />}
-      hash={state.hash}
-      sectionLabel="全局上传入口兼容路由"
-      title="批量上传音频"
-      description="支持通过侧栏/顶栏「上传」按钮在任意页面唤起右侧上传抽屉，同时兼容直接访问 #/upload 路由。"
-      actions={
-        <Button variant="pill" size="sm" onClick={openUploadDrawer}>
-          <Upload size={14} />
-          <span>打开上传抽屉</span>
-        </Button>
-      }
-      rows={[
-        {
-          title: "统一上传槽位",
-          subtitle: "Phase 1 #133 只需替换 src/features/upload/ 内部实现即可全局生效",
-          badge: "Phase 0 就绪",
-          badgeTone: "ok",
-        },
-      ]}
-    />
+    <div className="upload-page-wrap">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="m-0 text-[18px] font-semibold tracking-[-0.025em] text-[#09090b]">
+            批量上传音频
+          </h1>
+          <p className="m-0 mt-0.5 text-[12.5px] text-[#71717a]">
+            支持一次拖入多个音频文件，浏览器本地计算 SHA-256 幂等去重并自动入队。
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            className="upload-btn upload-btn-secondary"
+            onClick={() => void navigate({ route: "ops", opsSubtab: "queue" })}
+          >
+            <span>查看处理队列</span>
+            <ArrowUpRight size={12} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="upload-btn upload-btn-secondary"
+            onClick={openUploadDrawer}
+          >
+            <Upload size={12} aria-hidden="true" />
+            <span>右侧抽屉模式</span>
+          </button>
+        </div>
+      </div>
+
+      <section className="upload-page-surface">
+        <UploadWorkbench idPrefix="page-upload" />
+      </section>
+    </div>
   );
 }

@@ -44,16 +44,17 @@ func (s *Store) ListJobs(ctx context.Context, status string, limit int) ([]Job, 
 		args   []any
 	)
 	sqlBuf.WriteString(`
-		SELECT id, COALESCE(session_id, ''), COALESCE(asset_id, ''), COALESCE(raw_recording_id, ''),
-		       job_type, status, stage, failed_stage,
-		       attempts, max_attempts, lease_until, lease_token, last_error, created_at, updated_at
-		FROM jobs
+		SELECT j.id, COALESCE(j.session_id, ''), COALESCE(s.title, ''), COALESCE(j.asset_id, ''), COALESCE(j.raw_recording_id, ''),
+		       j.job_type, j.status, j.stage, j.failed_stage,
+		       j.attempts, j.max_attempts, j.lease_until, j.lease_token, j.last_error, j.created_at, j.updated_at
+		FROM jobs j
+		LEFT JOIN sessions s ON s.id = j.session_id
 	`)
 	if status != "" {
-		sqlBuf.WriteString(` WHERE status = ?`)
+		sqlBuf.WriteString(` WHERE j.status = ?`)
 		args = append(args, status)
 	}
-	sqlBuf.WriteString(` ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ?`)
+	sqlBuf.WriteString(` ORDER BY j.updated_at DESC, j.created_at DESC, j.id DESC LIMIT ?`)
 	args = append(args, limit)
 
 	rows, err := s.reader.QueryContext(ctx, sqlBuf.String(), args...)
@@ -69,7 +70,7 @@ func (s *Store) ListJobs(ctx context.Context, status string, limit int) ([]Job, 
 			leaseUntil sql.NullString
 		)
 		if err := rows.Scan(
-			&j.ID, &j.SessionID, &j.AssetID, &j.RawRecordingID,
+			&j.ID, &j.SessionID, &j.SessionTitle, &j.AssetID, &j.RawRecordingID,
 			&j.JobType, &j.Status, &j.Stage, &j.FailedStage,
 			&j.Attempts, &j.MaxAttempts, &leaseUntil, &j.LeaseToken, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
 		); err != nil {

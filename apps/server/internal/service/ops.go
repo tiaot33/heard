@@ -631,6 +631,7 @@ func validateArchiveSubPath(storagePath string) (string, error) {
 type JobItem struct {
 	JobID               string `json:"job_id"`
 	SessionID           string `json:"session_id"`
+	SessionTitle        string `json:"session_title,omitempty"`
 	AssetID             string `json:"asset_id"`
 	RawRecordingID      string `json:"raw_recording_id,omitempty"`
 	JobType             string `json:"job_type"`
@@ -671,6 +672,7 @@ func toJobItem(j db.Job) JobItem {
 	return JobItem{
 		JobID:          j.ID,
 		SessionID:      j.SessionID,
+		SessionTitle:   j.SessionTitle,
 		AssetID:        j.AssetID,
 		RawRecordingID: j.RawRecordingID,
 		JobType:        j.JobType,
