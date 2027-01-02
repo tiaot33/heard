@@ -446,4 +446,209 @@ describe("SpeakersPage (Option B Master-Detail Workbench)", () => {
       ).toBe(true);
     });
   });
+
+  it("allows merging duplicates into self speaker and invalidates cached speaker embeddings on cluster bind", async () => {
+    const speakers = createSpeakersFixture();
+    const embeddings = createEmbeddingsFixture();
+    let clusters = createClustersFixture();
+    let zmyEmbFetches = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url === "/api/v1/speakers") {
+          return new Response(JSON.stringify({ speakers }), { status: 200 });
+        }
+        if (url === "/api/v1/voiceprint/clusters") {
+          return new Response(JSON.stringify(clusters), { status: 200 });
+        }
+        if (url === "/api/v1/voiceprint/status") {
+          return new Response(JSON.stringify({ enabled: true, mode: "onnx" }), { status: 200 });
+        }
+        if (url === "/api/v1/hotwords") {
+          return new Response(JSON.stringify({ hotwords: [] }), { status: 200 });
+        }
+        if (url === "/api/v1/sessions/sess-001/speakers/spk_5" && method === "PUT") {
+          embeddings["spk-zmy"] = [
+            ...embeddings["spk-zmy"],
+            {
+              id: "emb-zmy-new",
+              speaker_id: "spk-zmy",
+              session_id: "sess-009",
+              session_title: "新归属的声纹样本会话",
+              speaker_label: "spk_5",
+              source_type: "desktop_macos",
+              model_id: "wespeaker-cnceleb-resnet34-lm-v1",
+              speech_ms: 16400,
+              quality_score: 0.93,
+              verified: true,
+              sample_start_ms: 724000,
+              sample_end_ms: 730000,
+              created_at: "2027-01-02T07:00:00Z",
+            },
+          ];
+          clusters = { ...clusters, clusters: [], multi_session_clusters: 0 };
+          return new Response(
+            JSON.stringify({
+              session_id: "sess-001",
+              speaker_label: "spk_5",
+              speaker_id: "spk-zmy",
+              display_name: "赵明远",
+            }),
+            { status: 200 },
+          );
+        }
+        const embMatch = url.match(/^\/api\/v1\/speakers\/([^/]+)\/embeddings$/);
+        if (embMatch) {
+          const id = decodeURIComponent(embMatch[1]);
+          if (id === "spk-zmy") zmyEmbFetches += 1;
+          return new Response(JSON.stringify({ embeddings: embeddings[id] ?? [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderSpeakers(makeShellValue());
+
+    // 1. Self speaker ("我（杜然）") is selected initially and MUST have "合并重复" button!
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "我（杜然）" })).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "合并重复" })).toBeInTheDocument();
+
+    // 2. View 赵明远 first (caches embeddings), then switch to clusters & bind cluster to 赵明远
+    await user.click(screen.getByRole("button", { name: /赵明远\s*18 场会话/ }));
+    await waitFor(() => {
+      expect(zmyEmbFetches).toBe(1);
+    });
+
+    await user.click(screen.getByRole("tab", { name: /未归属簇/ }));
+    const selectExisting = await screen.findByLabelText("绑定已有说话人");
+    fireEvent.change(selectExisting, { target: { value: "spk-zmy" } });
+    await user.click(screen.getByRole("button", { name: /确认归属/ }));
+
+    // 3. Switch back to 已建档人物 -> 赵明远's embeddings cache was invalidated and reloaded!
+    await user.click(screen.getByRole("tab", { name: /已建档人物/ }));
+    await waitFor(() => {
+      expect(zmyEmbFetches).toBeGreaterThanOrEqual(2);
+      expect(screen.getAllByText("新归属的声纹样本会话").length).toBeGreaterThan(0);
+    });
+  });
+
+  it("exposes all unmatched clusters and manual rename/bind controls alongside semantic suggestions on mobile", async () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    const speakers = createSpeakersFixture();
+    const baseClusters = createClustersFixture();
+    const twoClusters: VoiceprintClustersResponse = {
+      ...baseClusters,
+      multi_session_clusters: 2,
+      clusters: [
+        baseClusters.clusters[0],
+        {
+          cluster_id: "cluster-02",
+          session_count: 2,
+          total_speech_ms: 21000,
+          source_types: { offline_bean: 2 },
+          representative: {
+            embedding_id: "emb-cl-2b",
+            session_id: "sess-010",
+            session_title: "第二个未归属声音会话",
+            speaker_label: "spk_4",
+            source_type: "offline_bean",
+            speech_ms: 12000,
+            quality_score: 0.88,
+            sample_start_ms: 10000,
+            sample_end_ms: 16000,
+            similarity: 1.0,
+          },
+          members: [
+            {
+              embedding_id: "emb-cl-2b",
+              session_id: "sess-010",
+              session_title: "第二个未归属声音会话",
+              speaker_label: "spk_4",
+              source_type: "offline_bean",
+              speech_ms: 12000,
+              quality_score: 0.88,
+              sample_start_ms: 10000,
+              sample_end_ms: 16000,
+              similarity: 1.0,
+            },
+          ],
+        },
+      ],
+    };
+
+    const putCalls: Array<{ url: string; body: unknown }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.method === "PUT") {
+          putCalls.push({ url, body: JSON.parse(String(init.body)) });
+          return new Response(JSON.stringify({ session_id: "sess-001", speaker_label: "spk_5" }), {
+            status: 200,
+          });
+        }
+        if (url === "/api/v1/speakers") {
+          return new Response(JSON.stringify({ speakers }), { status: 200 });
+        }
+        if (url === "/api/v1/voiceprint/clusters") {
+          return new Response(JSON.stringify(twoClusters), { status: 200 });
+        }
+        if (url === "/api/v1/voiceprint/status") {
+          return new Response(JSON.stringify({ enabled: true, mode: "onnx" }), { status: 200 });
+        }
+        if (url === "/api/v1/hotwords") {
+          return new Response(JSON.stringify({ hotwords: [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    try {
+      renderSpeakers(makeShellValue());
+      await waitFor(() => {
+        expect(screen.getByRole("tab", { name: "未归属簇 (2)" })).toBeInTheDocument();
+      });
+      await user.click(screen.getByRole("tab", { name: "未归属簇 (2)" }));
+
+      // Both clusters are rendered on mobile
+      expect(screen.getByText("常出现未命名声音 #1")).toBeInTheDocument();
+      expect(screen.getByText("常出现未命名声音 #2")).toBeInTheDocument();
+
+      // Cluster #1 has semantic suggestion ("周叙言") AND manual correction input simultaneously
+      expect(screen.getByText(/语义推荐：周叙言/)).toBeInTheDocument();
+      const manualInput = screen.getByLabelText("未归属声音 #1 姓名");
+      await user.type(manualInput, "手改姓名");
+      await user.click(screen.getAllByRole("button", { name: "归属" })[0]);
+
+      await waitFor(() => {
+        expect(
+          putCalls.some(
+            (c) =>
+              c.url === "/api/v1/sessions/sess-001/speakers/spk_5" &&
+              (c.body as { display_name?: string }).display_name === "手改姓名",
+          ),
+        ).toBe(true);
+      });
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+  });
 });

@@ -267,7 +267,12 @@ describe("DraftsPage (Option B Master-Detail Workbench)", () => {
         );
       }
       if (url.startsWith("/api/v1/drafts")) {
-        return new Response(JSON.stringify({ drafts, total: drafts.length }), { status: 200 });
+        const qs = new URL(url, "http://localhost").searchParams;
+        const st = qs.get("status");
+        const filtered = st ? drafts.filter((d) => d.status === st) : drafts;
+        return new Response(JSON.stringify({ drafts: filtered, total: filtered.length }), {
+          status: 200,
+        });
       }
       return new Response(JSON.stringify({}), { status: 200 });
     });
@@ -309,5 +314,138 @@ describe("DraftsPage (Option B Master-Detail Workbench)", () => {
         ([u, init]) => String(u) === "/api/v1/drafts/batch-review" && init?.method === "POST",
       ),
     ).toBe(true);
+  });
+
+  it("queries pending drafts independently from reviewed history, warns on empty key_conclusions, and ignores stale refresh/audio loads", async () => {
+    const requestedUrls: string[] = [];
+    const clearingDraft: DraftRecord = {
+      draft_id: "draft-clear",
+      session_id: "sess-clear",
+      session_title: "季度复盘摘要调整",
+      edit_type: "update_summary",
+      source: "external",
+      status: "pending_review",
+      created_at: "2027-01-02T07:00:00Z",
+      diff_preview: "summary: 旧摘要 -> 精简新摘要 (key_conclusions: 0)",
+      reason: "合并重复结论并清空旧结论列表。",
+      payload_json: JSON.stringify({ summary: "精简新摘要", key_conclusions: [] }),
+    };
+    const audioDraft: DraftRecord = createFixtureDrafts()[0];
+
+    let pendingList: DraftRecord[] = [audioDraft, clearingDraft];
+    let resolveStaleAudio!: (resp: Response) => void;
+    let resolveStaleRefresh!: (resp: Response) => void;
+    let pendingListCalls = 0;
+
+    const audioPlaySpy = vi.fn(async () => {});
+    vi.stubGlobal(
+      "Audio",
+      vi.fn(() => ({
+        play: audioPlaySpy,
+        pause: vi.fn(),
+        load: vi.fn(),
+        removeAttribute: vi.fn(),
+      })),
+    );
+    const origCreateObjectURL = URL.createObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:mock-audio");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        requestedUrls.push(url);
+
+        if (url.includes("/audio-preview")) {
+          return new Promise<Response>((resolve) => {
+            resolveStaleAudio = resolve;
+          });
+        }
+        if (url.startsWith("/api/v1/drafts/draft-001/approve") && init?.method === "POST") {
+          pendingList = pendingList.filter((d) => d.draft_id !== "draft-001");
+          return Promise.resolve(
+            new Response(JSON.stringify({ ...audioDraft, status: "approved" }), { status: 200 }),
+          );
+        }
+        if (url.startsWith("/api/v1/drafts/draft-clear/approve") && init?.method === "POST") {
+          pendingList = pendingList.filter((d) => d.draft_id !== "draft-clear");
+          return Promise.resolve(
+            new Response(JSON.stringify({ ...clearingDraft, status: "approved" }), { status: 200 }),
+          );
+        }
+        if (url.startsWith("/api/v1/drafts?")) {
+          const qs = new URL(url, "http://localhost").searchParams;
+          const status = qs.get("status");
+          if (status === "pending_review") {
+            pendingListCalls += 1;
+            if (pendingListCalls === 2) {
+              // Simulate a slow refresh from approving draft-001 that resolves AFTER draft-clear is also approved.
+              const snapshot = [clearingDraft];
+              return new Promise<Response>((resolve) => {
+                resolveStaleRefresh = resolve;
+                void snapshot;
+              });
+            }
+            const total = pendingListCalls === 1 ? 125 : pendingList.length;
+            return Promise.resolve(
+              new Response(JSON.stringify({ drafts: pendingList, total }), { status: 200 }),
+            );
+          }
+          if (status === "approved") {
+            return Promise.resolve(new Response(JSON.stringify({ drafts: [], total: 110 }), { status: 200 }));
+          }
+          if (status === "rejected") {
+            return Promise.resolve(new Response(JSON.stringify({ drafts: [], total: 30 }), { status: 200 }));
+          }
+        }
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+      }),
+    );
+
+    const user = userEvent.setup();
+    try {
+      renderDrafts(makeShellValue());
+
+      await waitFor(() => {
+        expect(screen.getByRole("tab", { name: "待审 125" })).toBeInTheDocument();
+      });
+      expect(screen.getByRole("tab", { name: "已处理 140" })).toBeInTheDocument();
+      expect(screen.getByText(/共 125 条待审/)).toBeInTheDocument();
+      expect(requestedUrls.some((u) => u.includes("status=pending_review"))).toBe(true);
+
+      // Start loading audio for draft-001, then immediately approve-and-next before audio finishes loading.
+      await user.click(screen.getByRole("button", { name: /试听原声片段/ }));
+      await user.click(screen.getByRole("button", { name: /批准并下一条/ }));
+
+      // Now inspecting clearingDraft: verify empty key_conclusions clearing warning is shown!
+      await waitFor(() => {
+        expect(screen.getByText(/同步清空核心结论/)).toBeInTheDocument();
+      });
+
+      // Late audio blob from draft-001 arrives -> must be ignored and NOT play!
+      resolveStaleAudio(
+        new Response(new Blob(["RIFF"], { type: "audio/wav" }), {
+          status: 200,
+          headers: { "content-type": "audio/wav" },
+        }),
+      );
+      await Promise.resolve();
+      expect(audioPlaySpy).not.toHaveBeenCalled();
+
+      // Approve clearingDraft while refresh from draft-001 is still in flight
+      await user.click(screen.getByRole("button", { name: /批准并下一条/ }));
+      await waitFor(() => {
+        expect(screen.getByText("队列已清空，暂无待审草稿。")).toBeInTheDocument();
+      });
+
+      // Now resolve the stale refresh from draft-001 that still contained clearingDraft -> must be ignored!
+      resolveStaleRefresh(
+        new Response(JSON.stringify({ drafts: [clearingDraft], total: 1 }), { status: 200 }),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.getByText("队列已清空，暂无待审草稿。")).toBeInTheDocument();
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+    }
   });
 });

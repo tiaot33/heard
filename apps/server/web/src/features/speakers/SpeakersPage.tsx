@@ -107,6 +107,9 @@ export function SpeakersPage() {
   const [clusterClipIdx, setClusterClipIdx] = useState<Record<string, number>>({});
   const [bindExistingId, setBindExistingId] = useState("");
   const [bindNameInput, setBindNameInput] = useState("");
+  const [mobileClusterBind, setMobileClusterBind] = useState<
+    Record<string, { existingId: string; name: string }>
+  >({});
   const [bindSubmitting, setBindSubmitting] = useState(false);
 
   // Dialog states
@@ -532,6 +535,25 @@ export function SpeakersPage() {
           rep.speaker_label,
           payload,
         );
+
+        // Invalidate cached voiceprint embeddings for the target speaker so newly bound samples appear immediately.
+        const affectedSpeakerIds = new Set<string>();
+        if (res.speaker_id) affectedSpeakerIds.add(res.speaker_id);
+        if (payload.speaker_id) affectedSpeakerIds.add(payload.speaker_id);
+        if (payload.mark_self) {
+          const selfSp = speakers.find((s) => s.is_self);
+          if (selfSp) affectedSpeakerIds.add(selfSp.speaker_id);
+        }
+        if (affectedSpeakerIds.size > 0) {
+          setEmbeddingsBySpeaker((prev) => {
+            const copy = { ...prev };
+            for (const id of affectedSpeakerIds) {
+              delete copy[id];
+            }
+            return copy;
+          });
+        }
+
         const retro = Number(res.retroactive_drafts_created) || 0;
         if (retro > 0) {
           notify.success({
@@ -549,14 +571,36 @@ export function SpeakersPage() {
         }
         setBindExistingId("");
         setBindNameInput("");
-        await Promise.all([loadDirectoryData(), refreshPendingDraftsCount()]);
+        setMobileClusterBind((prev) => {
+          if (!(cluster.cluster_id in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[cluster.cluster_id];
+          return copy;
+        });
+        const reloadTasks: Array<Promise<unknown>> = [
+          loadDirectoryData(),
+          refreshPendingDraftsCount(),
+        ];
+        if (activeSpeaker && affectedSpeakerIds.has(activeSpeaker.speaker_id)) {
+          reloadTasks.push(loadEmbeddingsForSpeaker(activeSpeaker.speaker_id));
+        }
+        await Promise.all(reloadTasks);
       } catch (err) {
         notify.error(err instanceof Error ? err.message : "归属声纹簇失败");
       } finally {
         setBindSubmitting(false);
       }
     },
-    [bindSubmitting, loadDirectoryData, navigate, refreshPendingDraftsCount, stopAudio],
+    [
+      activeSpeaker,
+      bindSubmitting,
+      loadDirectoryData,
+      loadEmbeddingsForSpeaker,
+      navigate,
+      refreshPendingDraftsCount,
+      speakers,
+      stopAudio,
+    ],
   );
 
   const handleClusterBindFormSubmit = useCallback(
@@ -598,9 +642,9 @@ export function SpeakersPage() {
     () => extractUniqueSessionsFromEmbeddings(activeEmbeddings),
     [activeEmbeddings],
   );
+  // Backend allows merging non-self duplicate speakers into any target speaker including is_self.
   const canMergeActiveSpeaker = Boolean(
     activeSpeaker &&
-      !activeSpeaker.is_self &&
       speakers.some((s) => s.speaker_id !== activeSpeaker.speaker_id && !s.is_self),
   );
 
@@ -1200,10 +1244,10 @@ export function SpeakersPage() {
         </>
       ) : (
         /* ==================================================================== */
-        /* Mobile (< 768px): Search + Top Cluster + Clean Speaker Cards         */
+        /* Mobile (< 768px): Search + Directory/Clusters Switch + Full Controls */
         /* ==================================================================== */
         <div className="speakers-mobile-view" aria-label="移动端说话人与声纹">
-          <div className="speakers-search-box mb-3 h-10 bg-[var(--color-rail)] border-[var(--color-separator)]">
+          <div className="speakers-search-box mb-2 h-10 bg-[var(--color-rail)] border-[var(--color-separator)]">
             <Search size={15} className="shrink-0 text-[var(--color-text-muted)]" aria-hidden="true" />
             <input
               type="text"
@@ -1215,24 +1259,79 @@ export function SpeakersPage() {
             />
           </div>
 
-          {/* Highlighted Unmatched Cluster Card */}
-          {allClusters.length > 0 ? (
-            <div className="speakers-mob-cluster-card">
-              {(() => {
-                const top = allClusters[0];
-                const rep = top.representative ?? top.members[0];
-                const playKey = `mob-cl-${top.cluster_id}`;
+          <div className="speakers-dir-seg mb-3 mt-0" role="tablist" aria-label="移动端人物与声纹簇切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={dirTab === "people"}
+              data-active={dirTab === "people" ? "true" : "false"}
+              onClick={() => setDirTab("people")}
+              className="speakers-dir-seg-btn tabular-nums"
+            >
+              已建档人物 ({speakers.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={dirTab === "clusters"}
+              data-active={dirTab === "clusters" ? "true" : "false"}
+              onClick={() => setDirTab("clusters")}
+              className="speakers-dir-seg-btn tabular-nums"
+            >
+              未归属簇 ({allClusters.length})
+            </button>
+          </div>
+
+          {dirTab === "clusters" ? (
+            filteredClusters.length === 0 ? (
+              <div className="speakers-empty-box">
+                {clustersData?.enabled === false
+                  ? "跨场声纹尚未启用。"
+                  : searchQuery.trim()
+                    ? "没有匹配的未归属声纹簇。"
+                    : "暂无未归属声纹簇。"}
+              </div>
+            ) : (
+              filteredClusters.map((cluster, idx) => {
+                const members =
+                  cluster.members.length > 0
+                    ? cluster.members
+                    : cluster.representative
+                      ? [cluster.representative]
+                      : [];
+                const playable = members.filter(
+                  (m) => Number(m.sample_end_ms) > Number(m.sample_start_ms),
+                );
+                const clipPool = playable.length > 0 ? playable : members;
+                const curIdx =
+                  clipPool.length > 0
+                    ? (clusterClipIdx[cluster.cluster_id] ?? 0) % clipPool.length
+                    : 0;
+                const rep = clipPool[curIdx] ?? cluster.representative ?? members[0];
+                const playKey = `mob-cl-${cluster.cluster_id}-${curIdx}`;
                 const isPlaying = playingAudioKey === playKey;
+                const count = cluster.session_count || members.length;
+                const draftBind = mobileClusterBind[cluster.cluster_id] ?? {
+                  existingId: "",
+                  name: "",
+                };
+
                 return (
-                  <>
+                  <article key={`mob-cl-${cluster.cluster_id}`} className="speakers-mob-cluster-card">
                     <div className="mb-2 flex items-center justify-between gap-2">
                       <span className="text-[13.5px] font-semibold text-[var(--color-text)]">
-                        未归属高频声音
+                        {count >= 2 ? `常出现未命名声音 #${idx + 1}` : `零散未命名声音 #${idx + 1}`}
                       </span>
-                      <Badge tone="live">跨 {top.session_count || top.members.length} 场出现</Badge>
+                      <Badge tone={count >= 2 ? "live" : "neutral"}>跨 {count} 场出现</Badge>
                     </div>
+
+                    <div className="mb-2 text-xs text-[var(--color-text-muted)] tabular-nums">
+                      有效语音 {formatSpeechSeconds(cluster.total_speech_ms || rep?.speech_ms)} ·{" "}
+                      {formatClusterSources(cluster.source_types)}
+                    </div>
+
                     {rep ? (
-                      <div className="mb-2 flex flex-wrap items-center gap-2">
+                      <div className="mb-2.5 flex flex-wrap items-center gap-2">
                         <button
                           type="button"
                           data-playing={isPlaying ? "true" : "false"}
@@ -1251,25 +1350,45 @@ export function SpeakersPage() {
                             {isPlaying ? <Pause size={9} /> : <Play size={9} />}
                           </span>
                           <span className="tabular-nums">
-                            {isPlaying ? "暂停试听" : "试听"} ·{" "}
+                            {isPlaying
+                              ? `暂停试听 (${curIdx + 1}/${clipPool.length})`
+                              : `试听 (${curIdx + 1}/${clipPool.length})`}
+                            {" · "}
                             {formatClipRangeMs(rep.sample_start_ms, rep.sample_end_ms)}
                           </span>
                         </button>
+                        {clipPool.length > 1 ? (
+                          <Button
+                            variant="secondary"
+                            size="xs"
+                            onClick={() =>
+                              setClusterClipIdx((prev) => ({
+                                ...prev,
+                                [cluster.cluster_id]: (curIdx + 1) % clipPool.length,
+                              }))
+                            }
+                          >
+                            换一段听
+                          </Button>
+                        ) : null}
                       </div>
                     ) : null}
 
-                    {top.suggested_name?.display_name ? (
-                      <div className="speakers-rec-bar mt-0">
-                        <Badge tone="ok">推荐：{top.suggested_name.display_name}</Badge>
+                    {cluster.suggested_name?.display_name ? (
+                      <div className="speakers-rec-bar mb-2.5 mt-0">
+                        <Badge tone="ok">
+                          语义推荐：{cluster.suggested_name.display_name}（
+                          {cluster.suggested_name.hit_sessions} 场）
+                        </Badge>
                         <Button
                           variant="primary"
                           size="xs"
                           disabled={bindSubmitting}
                           onClick={() =>
                             void handleClusterAssign(
-                              top,
-                              { display_name: top.suggested_name!.display_name },
-                              top.suggested_name!.display_name,
+                              cluster,
+                              { display_name: cluster.suggested_name!.display_name },
+                              cluster.suggested_name!.display_name,
                             )
                           }
                           className="h-8"
@@ -1277,51 +1396,150 @@ export function SpeakersPage() {
                           一键沿用
                         </Button>
                       </div>
-                    ) : (
-                      <form
-                        onSubmit={(e) => handleClusterBindFormSubmit(e, top)}
-                        className="mt-2 flex items-center gap-2"
+                    ) : null}
+
+                    {/* Always keep manual bind / rename / mark-self controls even when a suggestion exists */}
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const trimmed = draftBind.name.trim();
+                        if (draftBind.existingId) {
+                          const existing = speakers.find(
+                            (s) => s.speaker_id === draftBind.existingId,
+                          );
+                          void handleClusterAssign(
+                            cluster,
+                            { speaker_id: draftBind.existingId },
+                            existing?.display_name || trimmed || "已有说话人",
+                          );
+                          return;
+                        }
+                        if (!trimmed) {
+                          notify.warning("请选择已有说话人或输入新人物姓名");
+                          return;
+                        }
+                        void handleClusterAssign(cluster, { display_name: trimmed }, trimmed);
+                      }}
+                      className="space-y-2 border-t border-[var(--color-separator)] pt-2.5"
+                    >
+                      <select
+                        aria-label={`将未命名声音 #${idx + 1} 绑定到已有说话人`}
+                        value={draftBind.existingId}
+                        onChange={(e) => {
+                          const id = e.target.value;
+                          const found = speakers.find((s) => s.speaker_id === id);
+                          setMobileClusterBind((prev) => ({
+                            ...prev,
+                            [cluster.cluster_id]: {
+                              existingId: id,
+                              name: found ? found.display_name : draftBind.name,
+                            },
+                          }));
+                        }}
+                        className="speakers-field-select h-9 text-[13px]"
                       >
+                        <option value="">新建或手动输入姓名…</option>
+                        {speakers.map((sp) => (
+                          <option key={sp.speaker_id} value={sp.speaker_id}>
+                            {sp.display_name}
+                            {sp.is_self ? "（本人）" : ""}
+                          </option>
+                        ))}
+                      </select>
+
+                      <div className="flex items-center gap-2">
                         <input
                           type="text"
-                          value={bindNameInput}
-                          onChange={(e) => setBindNameInput(e.target.value)}
-                          placeholder="输入姓名归属此声音…"
-                          aria-label="未归属声音姓名"
+                          value={draftBind.name}
+                          onChange={(e) =>
+                            setMobileClusterBind((prev) => ({
+                              ...prev,
+                              [cluster.cluster_id]: {
+                                existingId: "",
+                                name: e.target.value,
+                              },
+                            }))
+                          }
+                          placeholder="输入姓名归属或纠正推荐…"
+                          aria-label={`未归属声音 #${idx + 1} 姓名`}
                           className="speakers-field-input h-9 text-[13px]"
                         />
-                        <Button variant="primary" size="sm" type="submit" disabled={bindSubmitting}>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          disabled={bindSubmitting}
+                          onClick={() =>
+                            void handleClusterAssign(cluster, { mark_self: true }, "本人")
+                          }
+                          className="h-9 shrink-0"
+                        >
+                          标为本人
+                        </Button>
+                        <Button
+                          variant="primary"
+                          size="xs"
+                          type="submit"
+                          disabled={bindSubmitting}
+                          className="h-9 shrink-0"
+                        >
                           归属
                         </Button>
-                      </form>
-                    )}
-                  </>
+                      </div>
+                    </form>
+                  </article>
                 );
-              })()}
-            </div>
-          ) : null}
-
-          <div className="mb-2 flex items-center justify-between px-0.5">
-            <span className="text-[13px] font-semibold text-[var(--color-text)]">已建档说话人</span>
-            <span className="tabular-nums text-xs text-[var(--color-text-muted)]">
-              {filteredSpeakers.length} 位
-            </span>
-          </div>
-
-          {loading ? (
-            <div className="speakers-empty-box">正在加载说话人…</div>
-          ) : filteredSpeakers.length === 0 ? (
-            <div className="speakers-empty-box">暂无匹配的说话人。</div>
+              })
+            )
           ) : (
-            filteredSpeakers.map((sp) => {
-              const expanded = mobileExpandedSamples.has(sp.speaker_id);
-              const embs = embeddingsBySpeaker[sp.speaker_id] ?? [];
-              const canMerge =
-                !sp.is_self &&
-                speakers.some((o) => o.speaker_id !== sp.speaker_id && !o.is_self);
+            <>
+              {/* Quick entry banner to all unmatched clusters */}
+              {allClusters.length > 0 ? (
+                <div className="speakers-mob-cluster-card">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[13.5px] font-semibold text-[var(--color-text)]">
+                        未归属高频声音
+                      </div>
+                      <div className="tabular-nums mt-0.5 text-xs text-[var(--color-text-muted)]">
+                        共 {allClusters.length} 个未归属声纹簇待试听认领
+                      </div>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => setDirTab("clusters")}
+                      className="h-8 shrink-0"
+                    >
+                      <span>去认领</span>
+                      <ChevronRight size={13} aria-hidden="true" />
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
 
-              return (
-                <article key={`mob-${sp.speaker_id}`} className="speakers-mob-card">
+              <div className="mb-2 flex items-center justify-between px-0.5">
+                <span className="text-[13px] font-semibold text-[var(--color-text)]">
+                  已建档说话人
+                </span>
+                <span className="tabular-nums text-xs text-[var(--color-text-muted)]">
+                  {filteredSpeakers.length} 位
+                </span>
+              </div>
+
+              {loading ? (
+                <div className="speakers-empty-box">正在加载说话人…</div>
+              ) : filteredSpeakers.length === 0 ? (
+                <div className="speakers-empty-box">暂无匹配的说话人。</div>
+              ) : (
+                filteredSpeakers.map((sp) => {
+                  const expanded = mobileExpandedSamples.has(sp.speaker_id);
+                  const embs = embeddingsBySpeaker[sp.speaker_id] ?? [];
+                  const canMerge = speakers.some(
+                    (o) => o.speaker_id !== sp.speaker_id && !o.is_self,
+                  );
+
+                  return (
+                    <article key={`mob-${sp.speaker_id}`} className="speakers-mob-card">
                   <div className="mb-2 flex items-center justify-between gap-2.5">
                     <div className="flex min-w-0 items-center gap-2.5">
                       <div
@@ -1472,6 +1690,8 @@ export function SpeakersPage() {
                 </article>
               );
             })
+          )}
+            </>
           )}
         </div>
       )}

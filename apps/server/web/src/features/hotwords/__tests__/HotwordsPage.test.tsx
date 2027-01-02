@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Toaster } from "@/components/ui";
@@ -173,6 +173,94 @@ describe("HotwordsPage (Option A Centered Two-Tier Layout + Undo Toast)", () => 
     await waitFor(() => {
       expect(within(screen.getByTestId("hotwords-chip-grid")).getByText("Process Tap")).toBeInTheDocument();
       expect(within(screen.getByTestId("hotwords-chip-grid")).getByText("Ogg Opus")).toBeInTheDocument();
+    });
+  });
+
+  it("serializes rapid consecutive deletes and converts pasted newlines into separate terms", async () => {
+    let hotwords: HotwordItem[] = [
+      { term: "WeSpeaker", created_at: "2027-01-02T10:00:00Z" },
+      { term: "Silero VAD", created_at: "2027-01-01T10:00:00Z" },
+      { term: "CoreAudio", created_at: "2026-12-30T10:00:00Z" },
+    ];
+    let releaseFirstDelete!: () => void;
+    let inFlightDeletes = 0;
+    let maxConcurrentDeletes = 0;
+    const postedTerms: string[][] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url === "/api/v1/hotwords" && method === "GET") {
+          return new Response(JSON.stringify({ hotwords }), { status: 200 });
+        }
+        if (url === "/api/v1/hotwords/suggestions") {
+          return new Response(JSON.stringify({ suggestions: [] }), { status: 200 });
+        }
+        if (url === "/api/v1/hotwords" && method === "DELETE") {
+          const { terms } = JSON.parse(String(init?.body)) as { terms: string[] };
+          inFlightDeletes += 1;
+          maxConcurrentDeletes = Math.max(maxConcurrentDeletes, inFlightDeletes);
+          if (terms[0] === "WeSpeaker") {
+            await new Promise<void>((resolve) => {
+              releaseFirstDelete = resolve;
+            });
+          }
+          hotwords = hotwords.filter((h) => !terms.includes(h.term));
+          inFlightDeletes -= 1;
+          return new Response(
+            JSON.stringify({ deleted: terms.length, total: hotwords.length, hotwords }),
+            { status: 200 },
+          );
+        }
+        if (url === "/api/v1/hotwords" && method === "POST") {
+          const { terms } = JSON.parse(String(init?.body)) as { terms: string[] };
+          postedTerms.push(terms);
+          for (const t of terms) {
+            hotwords = [{ term: t, created_at: "2027-01-02T12:00:00Z" }, ...hotwords];
+          }
+          return new Response(
+            JSON.stringify({ added: terms.length, total: hotwords.length, hotwords }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderHotwords();
+
+    await waitFor(() => {
+      expect(screen.getByText("WeSpeaker")).toBeInTheDocument();
+    });
+
+    // Click two different deletes back-to-back while the first DELETE is still in flight.
+    fireEvent.click(screen.getByRole("button", { name: "删除热词 WeSpeaker" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除热词 Silero VAD" }));
+    await Promise.resolve();
+    releaseFirstDelete();
+
+    await waitFor(() => {
+      const grid = screen.getByTestId("hotwords-chip-grid");
+      expect(within(grid).queryByText("WeSpeaker")).not.toBeInTheDocument();
+      expect(within(grid).queryByText("Silero VAD")).not.toBeInTheDocument();
+      expect(within(grid).getByText("CoreAudio")).toBeInTheDocument();
+    });
+    expect(maxConcurrentDeletes).toBe(1);
+
+    // Paste multiline text into single-line add input -> splits cleanly into distinct terms!
+    const addInput = screen.getByRole("textbox", { name: "新增热词" });
+    fireEvent.paste(addInput, {
+      clipboardData: {
+        getData: () => "FirstTerm\nSecondTerm\nProcess Tap",
+      },
+    });
+    await user.click(screen.getByRole("button", { name: "添加热词" }));
+
+    await waitFor(() => {
+      expect(postedTerms[0]).toEqual(["FirstTerm", "SecondTerm", "Process Tap"]);
     });
   });
 });

@@ -141,15 +141,22 @@ function DraftDiffBlock({ draft }: { draft: DraftRecord }) {
         </span>
         <span>{diff.newText}</span>
       </div>
-      {diff.keyConclusions && diff.keyConclusions.length > 0 ? (
-        <div className="mt-2 border-t border-[var(--color-separator)] pt-2 text-xs text-[var(--color-text-secondary)]">
-          <div className="mb-1 font-medium text-[var(--color-text-muted)]">同步更新核心结论</div>
-          <ul className="m-0 list-disc pl-4 space-y-0.5">
-            {diff.keyConclusions.map((item, idx) => (
-              <li key={idx}>{item}</li>
-            ))}
-          </ul>
-        </div>
+      {diff.keyConclusions !== undefined ? (
+        diff.keyConclusions.length > 0 ? (
+          <div className="mt-2 border-t border-[var(--color-separator)] pt-2 text-xs text-[var(--color-text-secondary)]">
+            <div className="mb-1 font-medium text-[var(--color-text-muted)]">同步更新核心结论</div>
+            <ul className="m-0 list-disc pl-4 space-y-0.5">
+              {diff.keyConclusions.map((item, idx) => (
+                <li key={idx}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        ) : (
+          <div className="drafts-conflict-banner" role="status">
+            <AlertTriangle size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span>同步清空核心结论：批准后将清空该会话原有的全部核心结论。</span>
+          </div>
+        )
       ) : null}
     </div>
   );
@@ -164,7 +171,10 @@ export function DraftsPage() {
   const { refreshPendingDraftsCount } = useShell();
   const isDesktop = useIsDesktop();
 
-  const [drafts, setDrafts] = useState<DraftRecord[]>([]);
+  const [pendingDrafts, setPendingDrafts] = useState<DraftRecord[]>([]);
+  const [pendingTotal, setPendingTotal] = useState(0);
+  const [reviewedDrafts, setReviewedDrafts] = useState<DraftRecord[]>([]);
+  const [reviewedTotal, setReviewedTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState("");
   const [statusTab, setStatusTab] = useState<DraftFilterTab>("pending_review");
@@ -173,6 +183,9 @@ export function DraftsPage() {
   const [expandedTechIds, setExpandedTechIds] = useState<Set<string>>(() => new Set());
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
   const [batchBusy, setBatchBusy] = useState(false);
+
+  // Monotonic generation counter to ignore stale refresh responses during rapid consecutive reviews.
+  const loadReqSeqRef = useRef(0);
 
   // Audio preview state (shared single audio element to guarantee one clip plays at a time).
   const [playingDraftId, setPlayingDraftId] = useState<string | null>(null);
@@ -210,33 +223,60 @@ export function DraftsPage() {
     };
   }, [stopAudioPlayback]);
 
+  // Fetch pending_review and reviewed drafts independently by status so older pending items
+  // are never shadowed by >100 reviewed records (server caps each query at 100).
   const loadAllDrafts = useCallback(async () => {
+    const seq = ++loadReqSeqRef.current;
     setErrorMsg("");
     try {
-      const res = await fetchDrafts({ limit: 200 });
-      const items = Array.isArray(res.drafts) ? res.drafts : [];
-      setDrafts(items);
+      const [pendingRes, approvedRes, rejectedRes] = await Promise.all([
+        fetchDrafts({ status: "pending_review", limit: 100 }),
+        fetchDrafts({ status: "approved", limit: 100 }),
+        fetchDrafts({ status: "rejected", limit: 100 }),
+      ]);
+      if (seq !== loadReqSeqRef.current) return;
+
+      const pendingItems = Array.isArray(pendingRes.drafts)
+        ? pendingRes.drafts.filter((d) => d.status === "pending_review")
+        : [];
+      const approvedItems = Array.isArray(approvedRes.drafts)
+        ? approvedRes.drafts.filter((d) => d.status === "approved")
+        : [];
+      const rejectedItems = Array.isArray(rejectedRes.drafts)
+        ? rejectedRes.drafts.filter((d) => d.status === "rejected")
+        : [];
+
+      const reviewedMerged = [...approvedItems, ...rejectedItems].sort((a, b) =>
+        (b.created_at || "").localeCompare(a.created_at || "") ||
+        b.draft_id.localeCompare(a.draft_id),
+      );
+
+      setPendingDrafts(pendingItems);
+      setPendingTotal(
+        typeof pendingRes.total === "number"
+          ? Math.max(pendingRes.total, pendingItems.length)
+          : pendingItems.length,
+      );
+      setReviewedDrafts(reviewedMerged);
+      setReviewedTotal(
+        (typeof approvedRes.total === "number" ? approvedRes.total : approvedItems.length) +
+          (typeof rejectedRes.total === "number" ? rejectedRes.total : rejectedItems.length),
+      );
     } catch (err) {
+      if (seq !== loadReqSeqRef.current) return;
       const msg = err instanceof Error ? err.message : "加载草稿列表失败";
       setErrorMsg(msg);
       notify.error(msg);
     } finally {
-      setLoading(false);
+      if (seq === loadReqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void loadAllDrafts();
   }, [loadAllDrafts]);
-
-  const pendingDrafts = useMemo(
-    () => drafts.filter((d) => d.status === "pending_review"),
-    [drafts],
-  );
-  const reviewedDrafts = useMemo(
-    () => drafts.filter((d) => d.status !== "pending_review"),
-    [drafts],
-  );
 
   const visibleList = statusTab === "pending_review" ? pendingDrafts : reviewedDrafts;
 
@@ -246,11 +286,17 @@ export function DraftsPage() {
     return found ?? visibleList[0] ?? null;
   }, [visibleList, activeDraftId]);
 
+  const prevInspectorDraftIdRef = useRef<string>("");
   useEffect(() => {
+    const currentId = activeDraft?.draft_id ?? "";
+    if (prevInspectorDraftIdRef.current && prevInspectorDraftIdRef.current !== currentId) {
+      stopAudioPlayback();
+    }
+    prevInspectorDraftIdRef.current = currentId;
     if (activeDraft && activeDraft.draft_id !== activeDraftId) {
       setActiveDraftId(activeDraft.draft_id);
     }
-  }, [activeDraft, activeDraftId]);
+  }, [activeDraft, activeDraftId, stopAudioPlayback]);
 
   const renameGroups = useMemo(() => computeRenameGroups(pendingDrafts), [pendingDrafts]);
 
@@ -345,9 +391,10 @@ export function DraftsPage() {
   const handleSingleReview = useCallback(
     async (draft: DraftRecord, action: "approve" | "reject", advanceNext: boolean) => {
       if (busyIds.has(draft.draft_id)) return;
-      if (playingDraftId === draft.draft_id) {
-        stopAudioPlayback();
-      }
+      // Always cancel any in-flight or playing audio preview before advancing/mutating.
+      stopAudioPlayback();
+      // Invalidate any earlier refresh in flight so stale snapshots cannot resurrect reviewed drafts.
+      loadReqSeqRef.current += 1;
       setBusyIds((prev) => new Set(prev).add(draft.draft_id));
 
       // Compute next pending draft before mutation for seamless "批准并下一条" flow.
@@ -360,6 +407,18 @@ export function DraftsPage() {
           action === "approve"
             ? await approveDraft(draft.draft_id)
             : await rejectDraft(draft.draft_id);
+
+        setPendingDrafts((prev) => prev.filter((d) => d.draft_id !== draft.draft_id));
+        setPendingTotal((prev) => Math.max(0, prev - 1));
+        setReviewedDrafts((prev) => [
+          {
+            ...draft,
+            ...updated,
+            status: action === "approve" ? "approved" : "rejected",
+          },
+          ...prev.filter((d) => d.draft_id !== draft.draft_id),
+        ]);
+        setReviewedTotal((prev) => prev + 1);
 
         setSelectedIds((prev) => {
           const copy = new Set(prev);
@@ -394,7 +453,7 @@ export function DraftsPage() {
         });
       }
     },
-    [busyIds, loadAllDrafts, pendingDrafts, playingDraftId, refreshPendingDraftsCount, stopAudioPlayback],
+    [busyIds, loadAllDrafts, pendingDrafts, refreshPendingDraftsCount, stopAudioPlayback],
   );
 
   const handleBatchReview = useCallback(
@@ -405,6 +464,7 @@ export function DraftsPage() {
       if (targetIds.length === 0 || batchBusy) return;
 
       stopAudioPlayback();
+      loadReqSeqRef.current += 1;
       setBatchBusy(true);
       try {
         const res = await batchReviewDrafts(targetIds, action);
@@ -458,20 +518,26 @@ export function DraftsPage() {
                 role="tab"
                 aria-selected={statusTab === "pending_review"}
                 data-active={statusTab === "pending_review" ? "true" : "false"}
-                onClick={() => setStatusTab("pending_review")}
+                onClick={() => {
+                  stopAudioPlayback();
+                  setStatusTab("pending_review");
+                }}
                 className="drafts-filter-pill tabular-nums"
               >
-                待审 {pendingDrafts.length}
+                待审 {pendingTotal}
               </button>
               <button
                 type="button"
                 role="tab"
                 aria-selected={statusTab === "reviewed"}
                 data-active={statusTab === "reviewed" ? "true" : "false"}
-                onClick={() => setStatusTab("reviewed")}
+                onClick={() => {
+                  stopAudioPlayback();
+                  setStatusTab("reviewed");
+                }}
                 className="drafts-filter-pill tabular-nums"
               >
-                已处理 {reviewedDrafts.length}
+                已处理 {reviewedTotal}
               </button>
             </div>
           </div>
@@ -596,6 +662,11 @@ export function DraftsPage() {
               );
             })
           )}
+          {statusTab === "pending_review" && pendingTotal > pendingDrafts.length ? (
+            <div className="px-2 py-2.5 text-center text-xs text-[var(--color-text-muted)] tabular-nums">
+              当前展示最新 {pendingDrafts.length} 条，共 {pendingTotal} 条待审；审阅后自动补齐下一批。
+            </div>
+          ) : null}
         </div>
       </section>
 
@@ -837,18 +908,24 @@ export function DraftsPage() {
             <button
               type="button"
               data-active={statusTab === "pending_review" ? "true" : "false"}
-              onClick={() => setStatusTab("pending_review")}
+              onClick={() => {
+                stopAudioPlayback();
+                setStatusTab("pending_review");
+              }}
               className="drafts-filter-pill tabular-nums"
             >
-              待审 · {pendingDrafts.length}
+              待审 · {pendingTotal}
             </button>
             <button
               type="button"
               data-active={statusTab === "reviewed" ? "true" : "false"}
-              onClick={() => setStatusTab("reviewed")}
+              onClick={() => {
+                stopAudioPlayback();
+                setStatusTab("reviewed");
+              }}
               className="drafts-filter-pill tabular-nums"
             >
-              已处理 · {reviewedDrafts.length}
+              已处理 · {reviewedTotal}
             </button>
           </div>
 

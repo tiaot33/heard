@@ -1,5 +1,13 @@
 import { ArrowRight, Plus, Search, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type FormEvent,
+} from "react";
 import { Badge, Button } from "@/components/ui";
 import { notify } from "@/lib/toast";
 import type { HotwordItem } from "@/lib/types";
@@ -39,6 +47,15 @@ export function HotwordsPage() {
   const [busyTerms, setBusyTerms] = useState<Set<string>>(() => new Set());
   const [busySuggestions, setBusySuggestions] = useState<Set<string>>(() => new Set());
 
+  // Serialize all hotword mutations (add / delete / undo / accept) so rapid consecutive clicks
+  // never overwrite newer server state with an earlier response snapshot.
+  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const enqueueHotwordWrite = useCallback((task: () => Promise<void>): Promise<void> => {
+    const next = writeQueueRef.current.then(task, task);
+    writeQueueRef.current = next.catch(() => {});
+    return next;
+  }, []);
+
   const loadData = useCallback(async () => {
     try {
       const [hwList, sugList] = await Promise.all([
@@ -63,6 +80,28 @@ export function HotwordsPage() {
     [hotwords, searchQuery, sortMode],
   );
 
+  const handleAddPaste = useCallback(
+    (e: ClipboardEvent<HTMLInputElement>) => {
+      const raw = e.clipboardData?.getData("text") ?? "";
+      if (!/[\r\n]/.test(raw)) return;
+      e.preventDefault();
+      const normalized = raw
+        .split(/[\r\n]+/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .join(", ");
+      const input = e.currentTarget;
+      const start = input.selectionStart ?? addInput.length;
+      const end = input.selectionEnd ?? addInput.length;
+      const prefix = addInput.slice(0, start);
+      const suffix = addInput.slice(end);
+      const sepBefore = prefix && !/[,，;；\s]$/.test(prefix) ? ", " : "";
+      const sepAfter = suffix && !/^[,，;；\s]/.test(suffix) ? ", " : "";
+      setAddInput(`${prefix}${sepBefore}${normalized}${sepAfter}${suffix}`);
+    },
+    [addInput],
+  );
+
   const handleAddSubmit = useCallback(
     async (e: FormEvent) => {
       e.preventDefault();
@@ -70,26 +109,28 @@ export function HotwordsPage() {
       if (terms.length === 0 || adding) return;
 
       setAdding(true);
-      try {
-        const res = await addHotwords(terms);
-        if (Array.isArray(res.hotwords)) {
-          setHotwords(res.hotwords);
-        } else {
-          await loadData();
+      await enqueueHotwordWrite(async () => {
+        try {
+          const res = await addHotwords(terms);
+          if (Array.isArray(res.hotwords)) {
+            setHotwords(res.hotwords);
+          } else {
+            await loadData();
+          }
+          setAddInput("");
+          notify.success(
+            terms.length === 1
+              ? `已添加热词「${terms[0]}」`
+              : `已添加 ${terms.length} 条热词`,
+          );
+        } catch (err) {
+          notify.error(err instanceof Error ? err.message : "添加热词失败");
+        } finally {
+          setAdding(false);
         }
-        setAddInput("");
-        notify.success(
-          terms.length === 1
-            ? `已添加热词「${terms[0]}」`
-            : `已添加 ${terms.length} 条热词`,
-        );
-      } catch (err) {
-        notify.error(err instanceof Error ? err.message : "添加热词失败");
-      } finally {
-        setAdding(false);
-      }
+      });
     },
-    [addInput, adding, loadData],
+    [addInput, adding, enqueueHotwordWrite, loadData],
   );
 
   const handleDeleteHotword = useCallback(
@@ -97,70 +138,76 @@ export function HotwordsPage() {
       if (busyTerms.has(term)) return;
       setBusyTerms((prev) => new Set(prev).add(term));
 
-      try {
-        const res = await deleteHotwords([term]);
-        if (Array.isArray(res.hotwords)) {
-          setHotwords(res.hotwords);
-        } else {
-          setHotwords((prev) => prev.filter((item) => item.term !== term));
-        }
+      await enqueueHotwordWrite(async () => {
+        try {
+          const res = await deleteHotwords([term]);
+          if (Array.isArray(res.hotwords)) {
+            setHotwords(res.hotwords);
+          } else {
+            setHotwords((prev) => prev.filter((item) => item.term !== term));
+          }
 
-        notify.show({
-          title: `已删除热词「${term}」`,
-          duration: 8000,
-          undoLabel: "撤销",
-          onUndo: async () => {
-            try {
-              const restored = await addHotwords([term]);
-              if (Array.isArray(restored.hotwords)) {
-                setHotwords(restored.hotwords);
-              } else {
-                await loadData();
-              }
-              notify.success(`已恢复热词「${term}」`);
-            } catch (err) {
-              notify.error(err instanceof Error ? err.message : `恢复热词「${term}」失败`);
-            }
-          },
-        });
-      } catch (err) {
-        notify.error(err instanceof Error ? err.message : "删除热词失败");
-      } finally {
-        setBusyTerms((prev) => {
-          const copy = new Set(prev);
-          copy.delete(term);
-          return copy;
-        });
-      }
+          notify.show({
+            title: `已删除热词「${term}」`,
+            duration: 8000,
+            undoLabel: "撤销",
+            onUndo: async () => {
+              await enqueueHotwordWrite(async () => {
+                try {
+                  const restored = await addHotwords([term]);
+                  if (Array.isArray(restored.hotwords)) {
+                    setHotwords(restored.hotwords);
+                  } else {
+                    await loadData();
+                  }
+                  notify.success(`已恢复热词「${term}」`);
+                } catch (err) {
+                  notify.error(err instanceof Error ? err.message : `恢复热词「${term}」失败`);
+                }
+              });
+            },
+          });
+        } catch (err) {
+          notify.error(err instanceof Error ? err.message : "删除热词失败");
+        } finally {
+          setBusyTerms((prev) => {
+            const copy = new Set(prev);
+            copy.delete(term);
+            return copy;
+          });
+        }
+      });
     },
-    [busyTerms, loadData],
+    [busyTerms, enqueueHotwordWrite, loadData],
   );
 
   const handleAcceptSuggestion = useCallback(
     async (term: string) => {
       if (busySuggestions.has(term)) return;
       setBusySuggestions((prev) => new Set(prev).add(term));
-      try {
-        const res = await acceptHotwordSuggestion(term);
-        if (Array.isArray(res.hotwords)) {
-          setHotwords(res.hotwords);
-        } else {
-          const refreshed = await fetchHotwords();
-          setHotwords(refreshed);
+      await enqueueHotwordWrite(async () => {
+        try {
+          const res = await acceptHotwordSuggestion(term);
+          if (Array.isArray(res.hotwords)) {
+            setHotwords(res.hotwords);
+          } else {
+            const refreshed = await fetchHotwords();
+            setHotwords(refreshed);
+          }
+          setSuggestions((prev) => prev.filter((s) => s.term !== term));
+          notify.success(`已采纳建议热词「${term}」`);
+        } catch (err) {
+          notify.error(err instanceof Error ? err.message : "采纳建议热词失败");
+        } finally {
+          setBusySuggestions((prev) => {
+            const copy = new Set(prev);
+            copy.delete(term);
+            return copy;
+          });
         }
-        setSuggestions((prev) => prev.filter((s) => s.term !== term));
-        notify.success(`已采纳建议热词「${term}」`);
-      } catch (err) {
-        notify.error(err instanceof Error ? err.message : "采纳建议热词失败");
-      } finally {
-        setBusySuggestions((prev) => {
-          const copy = new Set(prev);
-          copy.delete(term);
-          return copy;
-        });
-      }
+      });
     },
-    [busySuggestions],
+    [busySuggestions, enqueueHotwordWrite],
   );
 
   const handleIgnoreSuggestion = useCallback(
@@ -278,6 +325,7 @@ export function HotwordsPage() {
               type="text"
               value={addInput}
               onChange={(e) => setAddInput(e.target.value)}
+              onPaste={handleAddPaste}
               placeholder="输入专有名词，支持逗号或换行批量添加（如：CrispASR, CoreAudio）"
               aria-label="新增热词"
               className="hw-input-native"
