@@ -2578,6 +2578,7 @@ type updateTagsBase struct {
 type EditDraftItem struct {
 	DraftID                  string                                `json:"draft_id"`
 	SessionID                string                                `json:"session_id"`
+	SessionTitle             string                                `json:"session_title,omitempty"`
 	EditType                 string                                `json:"edit_type"`
 	PayloadJSON              string                                `json:"payload_json"`
 	DiffPreview              string                                `json:"diff_preview"`
@@ -2989,19 +2990,20 @@ func (s *Service) ListDrafts(ctx context.Context, in ListDraftsInput) ([]EditDra
 		args   []any
 	)
 	sqlBuf.WriteString(`
-		SELECT id, session_id, edit_type, payload_json, diff_preview, reason, status, source, created_at, reviewed_at
-		FROM edit_drafts
+		SELECT d.id, d.session_id, COALESCE(s.title, ''), d.edit_type, d.payload_json, d.diff_preview, d.reason, d.status, d.source, d.created_at, d.reviewed_at
+		FROM edit_drafts d
+		LEFT JOIN sessions s ON s.id = d.session_id
 		WHERE 1 = 1
 	`)
 	if sessID := strings.TrimSpace(in.SessionID); sessID != "" {
-		sqlBuf.WriteString(` AND session_id = ?`)
+		sqlBuf.WriteString(` AND d.session_id = ?`)
 		args = append(args, sessID)
 	}
 	if status != "" {
-		sqlBuf.WriteString(` AND status = ?`)
+		sqlBuf.WriteString(` AND d.status = ?`)
 		args = append(args, status)
 	}
-	sqlBuf.WriteString(` ORDER BY created_at DESC, id DESC`)
+	sqlBuf.WriteString(` ORDER BY d.created_at DESC, d.id DESC`)
 	if in.Limit > 0 {
 		sqlBuf.WriteString(` LIMIT ?`)
 		args = append(args, min(in.Limit, MaxDraftsLimit))
@@ -3020,7 +3022,7 @@ func (s *Service) ListDrafts(ctx context.Context, in ListDraftsInput) ([]EditDra
 			reviewedAt sql.NullString
 		)
 		if err := rows.Scan(
-			&item.DraftID, &item.SessionID, &item.EditType, &item.PayloadJSON, &item.DiffPreview,
+			&item.DraftID, &item.SessionID, &item.SessionTitle, &item.EditType, &item.PayloadJSON, &item.DiffPreview,
 			&item.Reason, &item.Status, &item.Source, &item.CreatedAt, &reviewedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan edit draft: %w", err)
