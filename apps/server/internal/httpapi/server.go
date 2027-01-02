@@ -9,6 +9,7 @@ import (
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"mime"
@@ -25,6 +26,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
@@ -244,6 +246,8 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 	h.mux.HandleFunc("POST /api/v1/ingest/upload", h.requireAuth(h.handleUpload))
 	h.mux.HandleFunc("GET /api/v1/jobs/{job_id}", h.requireAuth(h.handleGetJob))
 	h.mux.HandleFunc("GET /api/v1/inbox/failed", h.requireAuth(h.handleListInboxFailed))
+	h.mux.HandleFunc("DELETE /api/v1/inbox/failed/{filename}", h.requireAuth(h.handleDeleteInboxFailed))
+	h.mux.HandleFunc("POST /api/v1/inbox/failed/{filename}/retry", h.requireAuth(h.handleRetryInboxFailed))
 	if h.appSvc != nil {
 		mcpHandler := mcp.NewStreamableHTTPHandler(h.appSvc, logger)
 		h.mux.Handle("/mcp", h.requireAuth(mcpHandler.ServeHTTP))
@@ -1723,13 +1727,35 @@ func (h *Handler) handleResliceRawRecording(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, out)
 }
 
+const maxInboxFailedErrBytes = 16 << 10
+
+var (
+	errInvalidInboxFailedFilename = errors.New("invalid inbox failed filename")
+	errUnsafeInboxFailedTarget    = errors.New("unsafe inbox failed target")
+)
+
 type InboxFailedItem struct {
-	Path       string `json:"path"`
-	Name       string `json:"name"`
-	Subdir     string `json:"subdir,omitempty"`
-	ByteSize   int64  `json:"byte_size"`
-	ModifiedAt string `json:"modified_at"`
-	HasSidecar bool   `json:"has_sidecar,omitzero"`
+	Path         string `json:"path"`
+	Name         string `json:"name"`
+	Subdir       string `json:"subdir,omitempty"`
+	ByteSize     int64  `json:"byte_size"`
+	ModifiedAt   string `json:"modified_at"`
+	HasSidecar   bool   `json:"has_sidecar,omitzero"`
+	ErrorMessage string `json:"error_message,omitempty"`
+}
+
+type InboxFailedDeleteResult struct {
+	Deleted           bool     `json:"deleted"`
+	Filename          string   `json:"filename"`
+	Subdir            string   `json:"subdir,omitempty"`
+	RemovedCompanions []string `json:"removed_companions,omitempty"`
+}
+
+type InboxFailedRetryResult struct {
+	Retried  bool   `json:"retried"`
+	Filename string `json:"filename"`
+	Subdir   string `json:"subdir,omitempty"`
+	DestPath string `json:"dest_path"`
 }
 
 func (h *Handler) handleListInboxFailed(w http.ResponseWriter, _ *http.Request) {
@@ -1744,6 +1770,212 @@ func (h *Handler) handleListInboxFailed(w http.ResponseWriter, _ *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) handleDeleteInboxFailed(w http.ResponseWriter, r *http.Request) {
+	if !validateEmptyActionBody(w, r) {
+		return
+	}
+	filename, subdir, ok := parseInboxFailedTargetParams(w, r)
+	if !ok {
+		return
+	}
+	if h.inboxDir == "" {
+		writeError(w, http.StatusNotFound, "failed inbox file not found")
+		return
+	}
+	res, err := deleteFailedInboxItem(h.inboxDir, subdir, filename)
+	if err != nil {
+		switch {
+		case errors.Is(err, errInvalidInboxFailedFilename), errors.Is(err, errUnsafeInboxFailedTarget):
+			writeError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, os.ErrNotExist):
+			writeError(w, http.StatusNotFound, "failed inbox file not found")
+		default:
+			h.logger.Error("delete inbox/.failed item failed", "filename", filename, "subdir", subdir, "err", err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *Handler) handleRetryInboxFailed(w http.ResponseWriter, r *http.Request) {
+	if !validateEmptyActionBody(w, r) {
+		return
+	}
+	filename, subdir, ok := parseInboxFailedTargetParams(w, r)
+	if !ok {
+		return
+	}
+	if h.inboxDir == "" {
+		writeError(w, http.StatusNotFound, "failed inbox file not found")
+		return
+	}
+	res, err := retryFailedInboxItem(h.inboxDir, subdir, filename)
+	if err != nil {
+		switch {
+		case errors.Is(err, errInvalidInboxFailedFilename), errors.Is(err, errUnsafeInboxFailedTarget):
+			writeError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, os.ErrNotExist):
+			writeError(w, http.StatusNotFound, "failed inbox file not found")
+		default:
+			h.logger.Error("retry inbox/.failed item failed", "filename", filename, "subdir", subdir, "err", err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+		}
+		return
+	}
+	if h.jobsWakeFn != nil {
+		h.jobsWakeFn()
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func parseInboxFailedTargetParams(w http.ResponseWriter, r *http.Request) (filename, subdir string, ok bool) {
+	rawPath := r.URL.RawPath
+	if rawPath != "" {
+		lowerRaw := strings.ToLower(rawPath)
+		if strings.Contains(lowerRaw, "%2f") || strings.Contains(lowerRaw, "%5c") || strings.Contains(lowerRaw, "%00") {
+			writeError(w, http.StatusBadRequest, "invalid filename: path separators and null bytes are not allowed")
+			return "", "", false
+		}
+	}
+
+	filename = r.PathValue("filename")
+	if err := validateInboxFailedFilename(filename); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return "", "", false
+	}
+
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid query string")
+		return "", "", false
+	}
+	subdir = strings.TrimSpace(q.Get("subdir"))
+	if subdir != "" && subdir != "plaud" && subdir != "anker" {
+		writeError(w, http.StatusBadRequest, "invalid subdir (expected empty, plaud, or anker)")
+		return "", "", false
+	}
+	return filename, subdir, true
+}
+
+func validateInboxFailedFilename(name string) error {
+	if name == "" || strings.TrimSpace(name) == "" {
+		return fmt.Errorf("%w: filename is required", errInvalidInboxFailedFilename)
+	}
+	if name == "." || name == ".." || strings.HasPrefix(name, ".") {
+		return fmt.Errorf("%w: hidden or relative filename is not allowed", errInvalidInboxFailedFilename)
+	}
+	if strings.ContainsAny(name, "/\\\x00") || strings.Contains(name, "..") {
+		return fmt.Errorf("%w: path traversal characters are not allowed", errInvalidInboxFailedFilename)
+	}
+	if filepath.Base(name) != name || path.Clean(name) != name {
+		return fmt.Errorf("%w: filename must be a single path segment", errInvalidInboxFailedFilename)
+	}
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, ".err") || strings.HasSuffix(lower, ".meta.json") {
+		return fmt.Errorf("%w: companion .err and .meta.json files cannot be targeted directly", errInvalidInboxFailedFilename)
+	}
+	return nil
+}
+
+func isInboxFailedCompanion(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasSuffix(lower, ".meta.json") || strings.HasSuffix(lower, ".err")
+}
+
+func readInboxFailedErrSummary(dirRoot *os.Root, errName string) string {
+	info, err := dirRoot.Lstat(errName)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return ""
+	}
+	f, err := dirRoot.Open(errName)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxInboxFailedErrBytes))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func scanFailedSubdir(dirRoot *os.Root, subdir string) []InboxFailedItem {
+	f, err := dirRoot.Open(".")
+	if err != nil {
+		return nil
+	}
+	entries, err := f.ReadDir(-1)
+	_ = f.Close()
+	if err != nil {
+		return nil
+	}
+	sidecars := make(map[string]bool)
+	errFiles := make(map[string]bool)
+	type rawEntry struct {
+		name string
+		info os.FileInfo
+	}
+	var regulars []rawEntry
+	var items []InboxFailedItem
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		info, lstatErr := dirRoot.Lstat(name)
+		if lstatErr != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if info.IsDir() && subdir == "" {
+			if subRoot, openErr := dirRoot.OpenRoot(name); openErr == nil {
+				items = append(items, scanFailedSubdir(subRoot, name)...)
+				_ = subRoot.Close()
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		lower := strings.ToLower(name)
+		if strings.HasSuffix(lower, ".meta.json") {
+			sidecars[name] = true
+			continue
+		}
+		if strings.HasSuffix(lower, ".err") {
+			errFiles[name] = true
+			continue
+		}
+		regulars = append(regulars, rawEntry{name: name, info: info})
+	}
+
+	for _, reg := range regulars {
+		stem := strings.TrimSuffix(reg.name, filepath.Ext(reg.name))
+		hasSC := sidecars[reg.name+".meta.json"] || sidecars[stem+".meta.json"]
+		var errMsg string
+		if errFiles[reg.name+".err"] {
+			errMsg = readInboxFailedErrSummary(dirRoot, reg.name+".err")
+		} else if errFiles[stem+".err"] {
+			errMsg = readInboxFailedErrSummary(dirRoot, stem+".err")
+		}
+		itemPath := reg.name
+		if subdir != "" {
+			itemPath = path.Join(subdir, reg.name)
+		}
+		items = append(items, InboxFailedItem{
+			Path:         itemPath,
+			Name:         reg.name,
+			Subdir:       subdir,
+			ByteSize:     reg.info.Size(),
+			ModifiedAt:   reg.info.ModTime().UTC().Format(time.RFC3339),
+			HasSidecar:   hasSC,
+			ErrorMessage: errMsg,
+		})
+	}
+	return items
 }
 
 func listFailedInboxItems(inboxDir string) ([]InboxFailedItem, error) {
@@ -1776,95 +2008,10 @@ func listFailedInboxItems(inboxDir string) ([]InboxFailedItem, error) {
 	}
 	defer failedRoot.Close()
 
-	items := []InboxFailedItem{}
-	scanDir := func(dirRoot *os.Root, subdir string) {
-		f, err := dirRoot.Open(".")
-		if err != nil {
-			return
-		}
-		entries, err := f.ReadDir(-1)
-		_ = f.Close()
-		if err != nil {
-			return
-		}
-		sidecars := make(map[string]bool)
-		type rawEntry struct {
-			name string
-			info os.FileInfo
-		}
-		var regulars []rawEntry
-		for _, entry := range entries {
-			name := entry.Name()
-			if strings.HasPrefix(name, ".") {
-				continue
-			}
-			info, lstatErr := dirRoot.Lstat(name)
-			if lstatErr != nil || info.Mode()&os.ModeSymlink != 0 {
-				continue
-			}
-			if info.IsDir() && subdir == "" {
-				if subRoot, openErr := dirRoot.OpenRoot(name); openErr == nil {
-					subF, subErr := subRoot.Open(".")
-					if subErr == nil {
-						subEntries, _ := subF.ReadDir(-1)
-						_ = subF.Close()
-						subSidecars := make(map[string]bool)
-						var subRegulars []rawEntry
-						for _, se := range subEntries {
-							sName := se.Name()
-							if strings.HasPrefix(sName, ".") {
-								continue
-							}
-							sInfo, sErr := subRoot.Lstat(sName)
-							if sErr != nil || !sInfo.Mode().IsRegular() {
-								continue
-							}
-							if strings.HasSuffix(strings.ToLower(sName), ".meta.json") {
-								subSidecars[sName] = true
-								continue
-							}
-							subRegulars = append(subRegulars, rawEntry{name: sName, info: sInfo})
-						}
-						for _, sr := range subRegulars {
-							stem := strings.TrimSuffix(sr.name, filepath.Ext(sr.name))
-							hasSC := subSidecars[sr.name+".meta.json"] || subSidecars[stem+".meta.json"]
-							items = append(items, InboxFailedItem{
-								Path:       path.Join(name, sr.name),
-								Name:       sr.name,
-								Subdir:     name,
-								ByteSize:   sr.info.Size(),
-								ModifiedAt: sr.info.ModTime().UTC().Format(time.RFC3339),
-								HasSidecar: hasSC,
-							})
-						}
-					}
-					_ = subRoot.Close()
-				}
-				continue
-			}
-			if !info.Mode().IsRegular() {
-				continue
-			}
-			if strings.HasSuffix(strings.ToLower(name), ".meta.json") {
-				sidecars[name] = true
-				continue
-			}
-			regulars = append(regulars, rawEntry{name: name, info: info})
-		}
-		for _, reg := range regulars {
-			stem := strings.TrimSuffix(reg.name, filepath.Ext(reg.name))
-			hasSC := sidecars[reg.name+".meta.json"] || sidecars[stem+".meta.json"]
-			items = append(items, InboxFailedItem{
-				Path:       reg.name,
-				Name:       reg.name,
-				Subdir:     subdir,
-				ByteSize:   reg.info.Size(),
-				ModifiedAt: reg.info.ModTime().UTC().Format(time.RFC3339),
-				HasSidecar: hasSC,
-			})
-		}
+	items := scanFailedSubdir(failedRoot, "")
+	if items == nil {
+		items = []InboxFailedItem{}
 	}
-	scanDir(failedRoot, "")
 
 	slices.SortFunc(items, func(a, b InboxFailedItem) int {
 		if c := cmp.Compare(b.ModifiedAt, a.ModifiedAt); c != 0 {
@@ -1873,6 +2020,315 @@ func listFailedInboxItems(inboxDir string) ([]InboxFailedItem, error) {
 		return cmp.Compare(a.Path, b.Path)
 	})
 	return items, nil
+}
+
+func openFailedInboxTargetDir(inboxDir, subdir string) (root *os.Root, failedRoot *os.Root, dirRoot *os.Root, cleanup func(), err error) {
+	absInbox, err := filepath.Abs(inboxDir)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	root, err = os.OpenRoot(absInbox)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	failedInfo, err := root.Lstat(".failed")
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, nil, nil, err
+	}
+	if failedInfo.Mode()&os.ModeSymlink != 0 || !failedInfo.IsDir() {
+		_ = root.Close()
+		return nil, nil, nil, nil, fmt.Errorf("%w: .failed is not a real directory", errUnsafeInboxFailedTarget)
+	}
+	failedRoot, err = root.OpenRoot(".failed")
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, nil, nil, err
+	}
+	if subdir == "" {
+		return root, failedRoot, failedRoot, func() {
+			_ = failedRoot.Close()
+			_ = root.Close()
+		}, nil
+	}
+	subInfo, err := failedRoot.Lstat(subdir)
+	if err != nil {
+		_ = failedRoot.Close()
+		_ = root.Close()
+		return nil, nil, nil, nil, err
+	}
+	if subInfo.Mode()&os.ModeSymlink != 0 || !subInfo.IsDir() {
+		_ = failedRoot.Close()
+		_ = root.Close()
+		return nil, nil, nil, nil, fmt.Errorf("%w: subdir is not a real directory", errUnsafeInboxFailedTarget)
+	}
+	dirRoot, err = failedRoot.OpenRoot(subdir)
+	if err != nil {
+		_ = failedRoot.Close()
+		_ = root.Close()
+		return nil, nil, nil, nil, err
+	}
+	return root, failedRoot, dirRoot, func() {
+		_ = dirRoot.Close()
+		_ = failedRoot.Close()
+		_ = root.Close()
+	}, nil
+}
+
+func stemHasOtherAudioInDir(dirRoot *os.Root, targetFilename, stem string) bool {
+	f, err := dirRoot.Open(".")
+	if err != nil {
+		return true
+	}
+	entries, err := f.ReadDir(-1)
+	_ = f.Close()
+	if err != nil {
+		return true
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == targetFilename || strings.HasPrefix(name, ".") || isInboxFailedCompanion(name) {
+			continue
+		}
+		otherStem := strings.TrimSuffix(name, filepath.Ext(name))
+		if otherStem == stem {
+			return true
+		}
+	}
+	return false
+}
+
+func removeRegularCompanion(dirRoot *os.Root, name string) bool {
+	info, err := dirRoot.Lstat(name)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false
+	}
+	return dirRoot.Remove(name) == nil
+}
+
+func deleteFailedInboxItem(inboxDir, subdir, filename string) (InboxFailedDeleteResult, error) {
+	if err := validateInboxFailedFilename(filename); err != nil {
+		return InboxFailedDeleteResult{}, err
+	}
+	_, _, dirRoot, cleanup, err := openFailedInboxTargetDir(inboxDir, subdir)
+	if err != nil {
+		return InboxFailedDeleteResult{}, err
+	}
+	defer cleanup()
+
+	info, err := dirRoot.Lstat(filename)
+	if err != nil {
+		return InboxFailedDeleteResult{}, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return InboxFailedDeleteResult{}, fmt.Errorf("%w: target must be a regular non-symlink file", errUnsafeInboxFailedTarget)
+	}
+
+	stem := strings.TrimSuffix(filename, filepath.Ext(filename))
+	sharedStem := stemHasOtherAudioInDir(dirRoot, filename, stem)
+
+	if err := dirRoot.Remove(filename); err != nil {
+		return InboxFailedDeleteResult{}, err
+	}
+
+	var removedCompanions []string
+	for _, directComp := range []string{filename + ".err", filename + ".meta.json"} {
+		if removeRegularCompanion(dirRoot, directComp) {
+			removedCompanions = append(removedCompanions, directComp)
+		}
+	}
+	if !sharedStem {
+		for _, stemComp := range []string{stem + ".err", stem + ".meta.json"} {
+			if stemComp == filename+".err" || stemComp == filename+".meta.json" {
+				continue
+			}
+			if removeRegularCompanion(dirRoot, stemComp) {
+				removedCompanions = append(removedCompanions, stemComp)
+			}
+		}
+	}
+
+	return InboxFailedDeleteResult{
+		Deleted:           true,
+		Filename:          filename,
+		Subdir:            subdir,
+		RemovedCompanions: removedCompanions,
+	}, nil
+}
+
+func retryFailedInboxItem(inboxDir, subdir, filename string) (InboxFailedRetryResult, error) {
+	if err := validateInboxFailedFilename(filename); err != nil {
+		return InboxFailedRetryResult{}, err
+	}
+	root, _, dirRoot, cleanup, err := openFailedInboxTargetDir(inboxDir, subdir)
+	if err != nil {
+		return InboxFailedRetryResult{}, err
+	}
+	defer cleanup()
+
+	info, err := dirRoot.Lstat(filename)
+	if err != nil {
+		return InboxFailedRetryResult{}, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return InboxFailedRetryResult{}, fmt.Errorf("%w: target must be a regular non-symlink file", errUnsafeInboxFailedTarget)
+	}
+
+	if subdir != "" {
+		if subInfo, statErr := root.Lstat(subdir); statErr == nil {
+			if subInfo.Mode()&os.ModeSymlink != 0 || !subInfo.IsDir() {
+				return InboxFailedRetryResult{}, fmt.Errorf("%w: destination subdir is not a real directory", errUnsafeInboxFailedTarget)
+			}
+		} else if errors.Is(statErr, os.ErrNotExist) {
+			if mkErr := root.Mkdir(subdir, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				return InboxFailedRetryResult{}, mkErr
+			}
+		} else {
+			return InboxFailedRetryResult{}, statErr
+		}
+	}
+
+	ext := filepath.Ext(filename)
+	stem := strings.TrimSuffix(filename, ext)
+	// Conservative safeguard: only claim stem-only companions when no other audio in .failed shares the stem.
+	sharedStem := stemHasOtherAudioInDir(dirRoot, filename, stem)
+
+	// Locate optional regular non-symlink sidecar to move alongside audio.
+	var srcSidecarName string
+	var sidecarIsDirect bool
+	if scInfo, scErr := dirRoot.Lstat(filename + ".meta.json"); scErr == nil && scInfo.Mode()&os.ModeSymlink == 0 && scInfo.Mode().IsRegular() {
+		srcSidecarName = filename + ".meta.json"
+		sidecarIsDirect = true
+	} else if !sharedStem {
+		if scInfo, scErr := dirRoot.Lstat(stem + ".meta.json"); scErr == nil && scInfo.Mode()&os.ModeSymlink == 0 && scInfo.Mode().IsRegular() {
+			srcSidecarName = stem + ".meta.json"
+		}
+	}
+
+	// Pick non-colliding destination pair inside inbox (or inbox/<subdir>),
+	// reserving byte budget for companion ".meta.json" within POSIX 255-byte name limits.
+	const posixMaxFilenameBytes = 255
+	const sidecarSuffix = ".meta.json"
+
+	buildRel := func(prefix, name string) string {
+		if prefix == "" {
+			return name
+		}
+		return path.Join(prefix, name)
+	}
+	sidecarForAudio := func(audioName string) string {
+		if srcSidecarName == "" {
+			return ""
+		}
+		if sidecarIsDirect {
+			return audioName + sidecarSuffix
+		}
+		return strings.TrimSuffix(audioName, filepath.Ext(audioName)) + sidecarSuffix
+	}
+	pairAvailable := func(candAudio string) (string, string, bool) {
+		if len(candAudio) == 0 || len(candAudio) > posixMaxFilenameBytes {
+			return "", "", false
+		}
+		candSidecar := sidecarForAudio(candAudio)
+		if candSidecar != "" && len(candSidecar) > posixMaxFilenameBytes {
+			return "", "", false
+		}
+		candAudioRel := buildRel(subdir, candAudio)
+		if _, err := root.Lstat(candAudioRel); !errors.Is(err, os.ErrNotExist) {
+			return "", "", false
+		}
+		candSidecarRel := ""
+		if candSidecar != "" {
+			candSidecarRel = buildRel(subdir, candSidecar)
+			if _, err := root.Lstat(candSidecarRel); !errors.Is(err, os.ErrNotExist) {
+				return "", "", false
+			}
+		}
+		return candAudioRel, candSidecarRel, true
+	}
+
+	srcPrefix := ".failed"
+	if subdir != "" {
+		srcPrefix = path.Join(".failed", subdir)
+	}
+
+	dstRel, dstSidecarRel, foundSlot := pairAvailable(filename)
+	if !foundSlot {
+		ts := time.Now().UTC().UnixMilli()
+		for i := range 100 {
+			suffix := fmt.Sprintf("-retry-%d", ts+int64(i))
+			reserved := len(suffix) + len(ext)
+			if srcSidecarName != "" {
+				if sidecarIsDirect {
+					reserved += len(sidecarSuffix)
+				} else {
+					reserved = len(suffix) + max(len(ext), len(sidecarSuffix))
+				}
+			}
+			maxStemBytes := posixMaxFilenameBytes - reserved
+			if maxStemBytes < 1 {
+				break
+			}
+			trimmedStem := truncateUTF8MaxBytes(stem, maxStemBytes)
+			if trimmedStem == "" {
+				trimmedStem = "audio"
+			}
+			cand := trimmedStem + suffix + ext
+			if aRel, sRel, ok := pairAvailable(cand); ok {
+				dstRel = aRel
+				dstSidecarRel = sRel
+				foundSlot = true
+				break
+			}
+		}
+	}
+	if !foundSlot {
+		return InboxFailedRetryResult{}, fmt.Errorf("%w: destination filename already exists", errUnsafeInboxFailedTarget)
+	}
+
+	srcRel := buildRel(srcPrefix, filename)
+	srcSidecarRel := ""
+	if srcSidecarName != "" {
+		srcSidecarRel = buildRel(srcPrefix, srcSidecarName)
+		// Publish companion sidecar first so the inbox watcher never observes audio without its metadata.
+		if err := root.Rename(srcSidecarRel, dstSidecarRel); err != nil {
+			return InboxFailedRetryResult{}, fmt.Errorf("move companion sidecar: %w", err)
+		}
+	}
+
+	if err := root.Rename(srcRel, dstRel); err != nil {
+		if srcSidecarRel != "" {
+			_ = root.Rename(dstSidecarRel, srcSidecarRel)
+		}
+		return InboxFailedRetryResult{}, err
+	}
+
+	// Safely remove old .err companion file(s) so stale diagnostics never linger.
+	_ = removeRegularCompanion(dirRoot, filename+".err")
+	if !sharedStem && stem+".err" != filename+".err" {
+		_ = removeRegularCompanion(dirRoot, stem+".err")
+	}
+
+	return InboxFailedRetryResult{
+		Retried:  true,
+		Filename: filename,
+		Subdir:   subdir,
+		DestPath: dstRel,
+	}, nil
+}
+
+func truncateUTF8MaxBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func (h *Handler) handleGetStorageBreakdown(w http.ResponseWriter, r *http.Request) {

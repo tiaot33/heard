@@ -242,6 +242,7 @@ func ComputeWallClockRFC3339(sessionStartedAt string, offsetMs int64) string {
 type Job struct {
 	ID                  string  `json:"job_id"`
 	SessionID           string  `json:"session_id"`
+	SessionTitle        string  `json:"session_title,omitempty"`
 	AssetID             string  `json:"asset_id"`
 	RawRecordingID      string  `json:"raw_recording_id,omitempty"`
 	JobType             string  `json:"job_type"`
@@ -267,7 +268,7 @@ func (s *Store) GetJob(ctx context.Context, jobID string) (Job, error) {
 		echoDetectedInt int
 	)
 	err := s.reader.QueryRowContext(ctx, `
-		SELECT j.id, COALESCE(j.session_id, ''), COALESCE(j.asset_id, ''), COALESCE(j.raw_recording_id, ''),
+		SELECT j.id, COALESCE(j.session_id, ''), COALESCE(s.title, ''), COALESCE(j.asset_id, ''), COALESCE(j.raw_recording_id, ''),
 		       j.job_type, j.status, j.stage, j.failed_stage,
 		       j.attempts, j.max_attempts, j.lease_until, j.lease_token, j.last_error,
 		       COALESCE(s.echo_detected, 0), COALESCE(s.echo_segments_removed, 0), COALESCE(s.echo_bleed_ratio, 0),
@@ -276,7 +277,7 @@ func (s *Store) GetJob(ctx context.Context, jobID string) (Job, error) {
 		LEFT JOIN sessions s ON s.id = j.session_id
 		WHERE j.id = ?
 	`, jobID).Scan(
-		&j.ID, &j.SessionID, &j.AssetID, &j.RawRecordingID,
+		&j.ID, &j.SessionID, &j.SessionTitle, &j.AssetID, &j.RawRecordingID,
 		&j.JobType, &j.Status, &j.Stage, &j.FailedStage,
 		&j.Attempts, &j.MaxAttempts, &leaseUntil, &j.LeaseToken, &j.LastError,
 		&echoDetectedInt, &j.EchoSegmentsRemoved, &j.EchoBleedRatio,
