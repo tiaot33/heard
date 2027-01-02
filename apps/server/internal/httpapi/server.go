@@ -26,6 +26,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
@@ -2189,6 +2190,7 @@ func retryFailedInboxItem(inboxDir, subdir, filename string) (InboxFailedRetryRe
 
 	ext := filepath.Ext(filename)
 	stem := strings.TrimSuffix(filename, ext)
+	// Conservative safeguard: only claim stem-only companions when no other audio in .failed shares the stem.
 	sharedStem := stemHasOtherAudioInDir(dirRoot, filename, stem)
 
 	// Locate optional regular non-symlink sidecar to move alongside audio.
@@ -2203,52 +2205,102 @@ func retryFailedInboxItem(inboxDir, subdir, filename string) (InboxFailedRetryRe
 		}
 	}
 
-	// Pick non-colliding destination path inside inbox (or inbox/<subdir>).
+	// Pick non-colliding destination pair inside inbox (or inbox/<subdir>),
+	// reserving byte budget for companion ".meta.json" within POSIX 255-byte name limits.
+	const posixMaxFilenameBytes = 255
+	const sidecarSuffix = ".meta.json"
+
 	buildRel := func(prefix, name string) string {
 		if prefix == "" {
 			return name
 		}
 		return path.Join(prefix, name)
 	}
+	sidecarForAudio := func(audioName string) string {
+		if srcSidecarName == "" {
+			return ""
+		}
+		if sidecarIsDirect {
+			return audioName + sidecarSuffix
+		}
+		return strings.TrimSuffix(audioName, filepath.Ext(audioName)) + sidecarSuffix
+	}
+	pairAvailable := func(candAudio string) (string, string, bool) {
+		if len(candAudio) == 0 || len(candAudio) > posixMaxFilenameBytes {
+			return "", "", false
+		}
+		candSidecar := sidecarForAudio(candAudio)
+		if candSidecar != "" && len(candSidecar) > posixMaxFilenameBytes {
+			return "", "", false
+		}
+		candAudioRel := buildRel(subdir, candAudio)
+		if _, err := root.Lstat(candAudioRel); !errors.Is(err, os.ErrNotExist) {
+			return "", "", false
+		}
+		candSidecarRel := ""
+		if candSidecar != "" {
+			candSidecarRel = buildRel(subdir, candSidecar)
+			if _, err := root.Lstat(candSidecarRel); !errors.Is(err, os.ErrNotExist) {
+				return "", "", false
+			}
+		}
+		return candAudioRel, candSidecarRel, true
+	}
+
 	srcPrefix := ".failed"
 	if subdir != "" {
 		srcPrefix = path.Join(".failed", subdir)
 	}
 
-	dstName := filename
-	dstRel := buildRel(subdir, dstName)
-	if _, statErr := root.Lstat(dstRel); statErr == nil {
+	dstRel, dstSidecarRel, foundSlot := pairAvailable(filename)
+	if !foundSlot {
 		ts := time.Now().UTC().UnixMilli()
-		foundSlot := false
 		for i := range 100 {
-			cand := fmt.Sprintf("%s-retry-%d%s", stem, ts+int64(i), ext)
-			candRel := buildRel(subdir, cand)
-			if _, cErr := root.Lstat(candRel); errors.Is(cErr, os.ErrNotExist) {
-				dstName = cand
-				dstRel = candRel
+			suffix := fmt.Sprintf("-retry-%d", ts+int64(i))
+			reserved := len(suffix) + len(ext)
+			if srcSidecarName != "" {
+				if sidecarIsDirect {
+					reserved += len(sidecarSuffix)
+				} else {
+					reserved = len(suffix) + max(len(ext), len(sidecarSuffix))
+				}
+			}
+			maxStemBytes := posixMaxFilenameBytes - reserved
+			if maxStemBytes < 1 {
+				break
+			}
+			trimmedStem := truncateUTF8MaxBytes(stem, maxStemBytes)
+			if trimmedStem == "" {
+				trimmedStem = "audio"
+			}
+			cand := trimmedStem + suffix + ext
+			if aRel, sRel, ok := pairAvailable(cand); ok {
+				dstRel = aRel
+				dstSidecarRel = sRel
 				foundSlot = true
 				break
 			}
 		}
-		if !foundSlot {
-			return InboxFailedRetryResult{}, fmt.Errorf("%w: destination filename already exists", errUnsafeInboxFailedTarget)
-		}
+	}
+	if !foundSlot {
+		return InboxFailedRetryResult{}, fmt.Errorf("%w: destination filename already exists", errUnsafeInboxFailedTarget)
 	}
 
 	srcRel := buildRel(srcPrefix, filename)
-	if err := root.Rename(srcRel, dstRel); err != nil {
-		return InboxFailedRetryResult{}, err
+	srcSidecarRel := ""
+	if srcSidecarName != "" {
+		srcSidecarRel = buildRel(srcPrefix, srcSidecarName)
+		// Publish companion sidecar first so the inbox watcher never observes audio without its metadata.
+		if err := root.Rename(srcSidecarRel, dstSidecarRel); err != nil {
+			return InboxFailedRetryResult{}, fmt.Errorf("move companion sidecar: %w", err)
+		}
 	}
 
-	if srcSidecarName != "" {
-		var dstSidecarName string
-		if sidecarIsDirect {
-			dstSidecarName = dstName + ".meta.json"
-		} else {
-			dstStem := strings.TrimSuffix(dstName, filepath.Ext(dstName))
-			dstSidecarName = dstStem + ".meta.json"
+	if err := root.Rename(srcRel, dstRel); err != nil {
+		if srcSidecarRel != "" {
+			_ = root.Rename(dstSidecarRel, srcSidecarRel)
 		}
-		_ = root.Rename(buildRel(srcPrefix, srcSidecarName), buildRel(subdir, dstSidecarName))
+		return InboxFailedRetryResult{}, err
 	}
 
 	// Safely remove old .err companion file(s) so stale diagnostics never linger.
@@ -2263,6 +2315,20 @@ func retryFailedInboxItem(inboxDir, subdir, filename string) (InboxFailedRetryRe
 		Subdir:   subdir,
 		DestPath: dstRel,
 	}, nil
+}
+
+func truncateUTF8MaxBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func (h *Handler) handleGetStorageBreakdown(w http.ResponseWriter, r *http.Request) {

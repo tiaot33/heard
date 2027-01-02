@@ -120,12 +120,13 @@ export function SyncTab({ sources, loading, onRefresh, onAskConfirm }: SyncTabPr
       setTokenError("请粘贴 Plaud OAuth Token JSON 或访问令牌内容");
       return;
     }
+    // Scrub sensitive token from React state/DOM immediately before awaiting network I/O
+    // so pending requests and error responses never leave plaintext credentials in the DOM.
+    setTokenInput("");
     setBusyKey("plaud-token");
     setTokenError("");
     try {
       await importPlaudToken(payload);
-      // Immediately scrub sensitive token input from React state and never echo plaintext.
-      setTokenInput("");
       setTokenModalOpen(false);
       notify.success("Plaud OAuth Token 已安全写入（明文已清空）");
       await onRefresh();

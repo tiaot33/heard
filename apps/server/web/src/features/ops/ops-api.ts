@@ -352,8 +352,12 @@ export function unloadLocalInfer(): Promise<LocalInferUnloadResponse> {
   });
 }
 
-export function fetchJobs(limit = 50): Promise<{ jobs: JobItem[] }> {
-  return apiRequest<{ jobs: JobItem[] }>(`/api/v1/jobs?limit=${limit}`);
+export function fetchJobs(limit = 50, status?: string): Promise<{ jobs: JobItem[] }> {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (status && status !== "all") {
+    qs.set("status", status);
+  }
+  return apiRequest<{ jobs: JobItem[] }>(`/api/v1/jobs?${qs.toString()}`);
 }
 
 export function retryJob(jobId: string): Promise<JobItem> {

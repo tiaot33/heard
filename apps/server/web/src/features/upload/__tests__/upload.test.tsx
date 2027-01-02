@@ -130,6 +130,14 @@ describe("UploadDrawer & batch upload (#133)", () => {
 
     await user.upload(fileInput, [f1, f2, f3]);
 
+    // Files stage in editable draft state before starting upload
+    const titleInput = screen.getByLabelText("文件 weekly_sync.wav 的会话标题") as HTMLInputElement;
+    expect(titleInput).toBeEnabled();
+    await user.clear(titleInput);
+    await user.type(titleInput, "自定义周会标题");
+
+    await user.click(screen.getByRole("button", { name: /开始上传 \(3\)/ }));
+
     await waitFor(() => {
       expect(screen.getByText("已入队")).toBeInTheDocument();
       expect(screen.getByText("重复跳过")).toBeInTheDocument();
@@ -137,6 +145,7 @@ describe("UploadDrawer & batch upload (#133)", () => {
     });
 
     expect(uploadedMeta.length).toBe(3);
+    expect(uploadedMeta.some((m) => m.title_hint === "自定义周会标题")).toBe(true);
     for (const meta of uploadedMeta) {
       expect(meta.schema_version).toBe("1.0");
       expect(String(meta.sha256)).toMatch(/^[0-9a-f]{64}$/);
@@ -152,5 +161,78 @@ describe("UploadDrawer & batch upload (#133)", () => {
       expect(screen.getAllByText("已入队")).toHaveLength(2);
     });
     expect(screen.queryByText("上传失败")).not.toBeInTheDocument();
+  });
+
+  it("snapshots batch metadata per item so switching defaults mid-queue never mutates waiting items", async () => {
+    const user = userEvent.setup();
+    const pendingResolvers: Array<(resp: Response) => void> = [];
+    const uploadedMeta: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const fd = init?.body as FormData;
+        uploadedMeta.push(JSON.parse(String(fd.get("meta") ?? "{}")) as Record<string, unknown>);
+        return new Promise<Response>((resolve) => {
+          pendingResolvers.push(resolve);
+        });
+      }),
+    );
+
+    render(
+      <RouterProvider>
+        <UploadDrawer open={true} onOpenChange={() => {}} />
+      </RouterProvider>,
+    );
+
+    // Configure batch 1 metadata
+    await user.selectOptions(screen.getByLabelText("来源类型"), "phone_memo");
+    await user.type(screen.getByLabelText("统一标签"), "第一批");
+
+    const fileInput = screen.getByLabelText("选择要批量上传的音频文件") as HTMLInputElement;
+    await user.upload(fileInput, [
+      makeWavFile("batch1_a.wav", "b1-a"),
+      makeWavFile("batch1_b.wav", "b1-b"),
+      makeWavFile("batch1_c.wav", "b1-c"),
+    ]);
+    await user.click(screen.getByRole("button", { name: /开始上传 \(3\)/ }));
+
+    // Wait for first 2 concurrency slots to hit fetch while 3rd stays pending
+    await waitFor(() => {
+      expect(pendingResolvers.length).toBe(2);
+    });
+
+    // User switches global defaults for a future batch while 3rd file is still waiting
+    await user.selectOptions(screen.getByLabelText("来源类型"), "offline_bean");
+    const tagsInput = screen.getByLabelText("统一标签");
+    await user.clear(tagsInput);
+    await user.type(tagsInput, "第二批");
+
+    // Resolve first 2 uploads -> triggers 3rd file
+    pendingResolvers[0](
+      new Response(JSON.stringify({ session_id: "s1", job_id: "j1", status: "queued" }), { status: 201 }),
+    );
+    pendingResolvers[1](
+      new Response(JSON.stringify({ session_id: "s2", job_id: "j2", status: "queued" }), { status: 201 }),
+    );
+
+    await waitFor(() => {
+      expect(pendingResolvers.length).toBe(3);
+    });
+    pendingResolvers[2](
+      new Response(JSON.stringify({ session_id: "s3", job_id: "j3", status: "queued" }), { status: 201 }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByText("已入队")).toHaveLength(3);
+    });
+
+    // All 3 items from batch 1 must retain batch 1's snapshotted source_type and tags
+    expect(uploadedMeta.map((m) => m.source_type)).toEqual([
+      "phone_memo",
+      "phone_memo",
+      "phone_memo",
+    ]);
+    expect(uploadedMeta.map((m) => m.tags)).toEqual([["第一批"], ["第一批"], ["第一批"]]);
   });
 });

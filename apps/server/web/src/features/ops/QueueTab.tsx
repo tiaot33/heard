@@ -50,17 +50,21 @@ export interface ConfirmRequest {
   onConfirm: () => Promise<void>;
 }
 
+export type JobFilter = "all" | "processing" | "queued" | "failed" | "done";
+
 export interface QueueTabProps {
   opsStatus: OpsStatus | null;
   jobs: JobItem[];
+  jobFilter: JobFilter;
+  failedJobsCount: number;
+  jobsLoading?: boolean;
   failedFiles: InboxFailedItem[];
   rawRecordings: RawRecordingItem[];
   loading: boolean;
+  onJobFilterChange: (next: JobFilter) => void;
   onRefresh: () => Promise<void>;
   onAskConfirm: (req: ConfirmRequest) => void;
 }
-
-type JobFilter = "all" | "processing" | "queued" | "failed" | "done";
 
 function JobStatusDot({ status }: { status: string }) {
   const label = formatJobStatusLabel(status);
@@ -99,28 +103,31 @@ function JobStatusDot({ status }: { status: string }) {
 export function QueueTab({
   opsStatus,
   jobs,
+  jobFilter,
+  failedJobsCount,
+  jobsLoading = false,
   failedFiles,
   rawRecordings,
   loading,
+  onJobFilterChange,
   onRefresh,
   onAskConfirm,
 }: QueueTabProps) {
   const { navigate } = useRouter();
-  const [jobFilter, setJobFilter] = useState<JobFilter>("all");
   const [expandedFailed, setExpandedFailed] = useState<Record<string, boolean>>({});
   const [busyKey, setBusyKey] = useState<string>("");
 
   const li = opsStatus?.local_infer;
-  const failedJobsCount = jobs.filter((j) => j.status === "failed").length;
-  const filteredJobs =
-    jobFilter === "all" ? jobs : jobs.filter((j) => j.status === jobFilter);
+  const displayedJobs = jobs;
 
-  const counts: Record<JobFilter, number> = {
-    all: jobs.length,
-    processing: jobs.filter((j) => j.status === "processing").length,
-    queued: jobs.filter((j) => j.status === "queued").length,
-    failed: failedJobsCount,
-    done: jobs.filter((j) => j.status === "done").length,
+  const filterBadgeCount = (key: JobFilter): number | null => {
+    if (key === "failed") return failedJobsCount;
+    if (jobFilter === "all") {
+      if (key === "all") return jobs.length;
+      return jobs.filter((j) => j.status === key).length;
+    }
+    if (jobFilter === key) return jobs.length;
+    return null;
   };
 
   async function runAction(key: string, fn: () => Promise<void>) {
@@ -443,31 +450,34 @@ export function QueueTab({
                 ["failed", "失败"],
                 ["done", "已完成"],
               ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                role="tab"
-                aria-selected={jobFilter === key}
-                className={cn(
-                  "ops-linear-filter-btn tabular-nums",
-                  jobFilter === key && "is-active",
-                )}
-                onClick={() => setJobFilter(key)}
-              >
-                <span>{label}</span>
-                <span className="ops-filter-cnt">{counts[key]}</span>
-              </button>
-            ))}
+            ).map(([key, label]) => {
+              const cnt = filterBadgeCount(key);
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  role="tab"
+                  aria-selected={jobFilter === key}
+                  className={cn(
+                    "ops-linear-filter-btn tabular-nums",
+                    jobFilter === key && "is-active",
+                  )}
+                  onClick={() => onJobFilterChange(key)}
+                >
+                  <span>{label}</span>
+                  {cnt !== null ? <span className="ops-filter-cnt">{cnt}</span> : null}
+                </button>
+              );
+            })}
           </div>
           <span className="ops-toolbar-meta tabular-nums">
-            显示 {filteredJobs.length} / {jobs.length} 条
+            {jobsLoading ? "正在筛选…" : `显示 ${displayedJobs.length} 条`}
           </span>
         </div>
 
-        {loading && jobs.length === 0 ? (
+        {(loading || jobsLoading) && displayedJobs.length === 0 ? (
           <div className="ops-empty-box">正在加载处理队列…</div>
-        ) : filteredJobs.length === 0 ? (
+        ) : displayedJobs.length === 0 ? (
           <div className="ops-empty-box">当前筛选条件下暂无队列任务。</div>
         ) : (
           <>
@@ -486,7 +496,7 @@ export function QueueTab({
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredJobs.map((job) => {
+                  {displayedJobs.map((job) => {
                     const displayTitle =
                       job.session_title ||
                       (job.raw_recording_id
@@ -543,7 +553,7 @@ export function QueueTab({
 
             {/* Mobile Cardified Rows */}
             <div className="ops-mob-list">
-              {filteredJobs.map((job) => {
+              {displayedJobs.map((job) => {
                 const displayTitle =
                   job.session_title ||
                   (job.raw_recording_id

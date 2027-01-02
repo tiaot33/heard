@@ -354,6 +354,18 @@
   transition: background-color 140ms, border-color 140ms, color 140ms;
 }
 
+.upload-btn-primary {
+  border: 1px solid #18181b;
+  background: #18181b;
+  color: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.upload-btn-primary:hover:not(:disabled) {
+  background: #27272a;
+  border-color: #27272a;
+}
+
 .upload-btn-secondary {
   border: 1px solid rgba(0, 0, 0, 0.095);
   background: #ffffff;

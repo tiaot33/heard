@@ -37,6 +37,7 @@ const EXT_TO_CODEC: Record<string, string> = {
 const MAX_CONCURRENT_UPLOADS = 2;
 
 export type UploadItemStatus =
+  | "draft"
   | "pending"
   | "hashing"
   | "uploading"
@@ -57,6 +58,9 @@ export interface UploadFileItem {
   sizeBytes: number;
   codec: string;
   title: string;
+  sourceType: string;
+  channelLayout: string;
+  tags: string[];
   sha256?: string;
   status: UploadItemStatus;
   progress: number;
@@ -131,11 +135,35 @@ export function resetUploadStore(): void {
   emit();
 }
 
+function parseTagsText(raw: string): string[] {
+  return raw
+    .split(/[,，]/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+}
+
 export function updateUploadDefaults(patch: Partial<UploadDefaults>): void {
-  setState((prev) => ({
-    ...prev,
-    defaults: { ...prev.defaults, ...patch },
-  }));
+  setState((prev) => {
+    const nextDefaults = { ...prev.defaults, ...patch };
+    const nextTags = parseTagsText(nextDefaults.tagsText);
+    // Sync metadata edits onto unstarted draft items only; already-queued/uploading/failed
+    // items keep their immutable batch metadata snapshot.
+    const nextItems = prev.items.map((item) =>
+      item.status === "draft"
+        ? {
+            ...item,
+            sourceType: nextDefaults.sourceType,
+            channelLayout: nextDefaults.channelLayout,
+            tags: nextTags,
+          }
+        : item,
+    );
+    return {
+      ...prev,
+      defaults: nextDefaults,
+      items: nextItems,
+    };
+  });
 }
 
 export function updateUploadItemTitle(id: string, title: string): void {
@@ -186,6 +214,9 @@ export function enqueueUploadFiles(files: FileList | File[]): number {
   const list = Array.from(files);
   if (list.length === 0) return 0;
 
+  const { defaults } = snapshot;
+  const snapTags = parseTagsText(defaults.tagsText);
+
   const additions: UploadFileItem[] = list.map((file) => {
     const ext = getFileExtension(file.name);
     const codec = EXT_TO_CODEC[ext] ?? "";
@@ -198,6 +229,9 @@ export function enqueueUploadFiles(files: FileList | File[]): number {
         sizeBytes: file.size,
         codec: "",
         title: defaultTitleFromFilename(file.name),
+        sourceType: defaults.sourceType || "manual_import",
+        channelLayout: defaults.channelLayout || "mono_mixed",
+        tags: snapTags,
         status: "failed",
         progress: 0,
         note: "不支持的音频格式",
@@ -211,9 +245,12 @@ export function enqueueUploadFiles(files: FileList | File[]): number {
       sizeBytes: file.size,
       codec,
       title: defaultTitleFromFilename(file.name),
-      status: "pending",
+      sourceType: defaults.sourceType || "manual_import",
+      channelLayout: defaults.channelLayout || "mono_mixed",
+      tags: snapTags,
+      status: "draft",
       progress: 0,
-      note: "等待计算校验和…",
+      note: "可编辑自定义标题与元数据，点击「开始上传」入队",
     };
   });
 
@@ -222,8 +259,28 @@ export function enqueueUploadFiles(files: FileList | File[]): number {
     items: [...additions, ...prev.items],
   }));
 
-  pumpUploadQueue();
   return additions.length;
+}
+
+export function startDraftUploads(): number {
+  let started = 0;
+  setState((prev) => ({
+    ...prev,
+    items: prev.items.map((it) => {
+      if (it.status !== "draft") return it;
+      started += 1;
+      return {
+        ...it,
+        status: "pending",
+        progress: 0,
+        note: "排队等待计算校验和…",
+      };
+    }),
+  }));
+  if (started > 0) {
+    pumpUploadQueue();
+  }
+  return started;
 }
 
 export function retryUploadItem(id: string): void {
@@ -337,12 +394,6 @@ async function processSingleItem(id: string): Promise<void> {
   const current = snapshot.items.find((it) => it.id === id);
   if (!current) return;
 
-  const { defaults } = snapshot;
-  const tags = defaults.tagsText
-    .split(/[,，]/)
-    .map((t) => t.trim())
-    .filter(Boolean);
-
   try {
     let sha256 = current.sha256;
     if (!sha256) {
@@ -360,7 +411,7 @@ async function processSingleItem(id: string): Promise<void> {
       patchItem(id, { sha256, progress: 36 });
     }
 
-    // Read latest editable title right before submitting multipart payload.
+    // Use the item's own snapshotted metadata & title so later batch default edits never mutate this item.
     const latest = snapshot.items.find((it) => it.id === id);
     if (!latest) return;
 
@@ -371,8 +422,8 @@ async function processSingleItem(id: string): Promise<void> {
 
     const meta: Record<string, unknown> = {
       schema_version: "1.0",
-      source_type: defaults.sourceType || "manual_import",
-      channel_layout: defaults.channelLayout || "mono_mixed",
+      source_type: latest.sourceType || "manual_import",
+      channel_layout: latest.channelLayout || "mono_mixed",
       codec: latest.codec,
       started_at: new Date(refMs).toISOString(),
       sha256,
@@ -381,8 +432,8 @@ async function processSingleItem(id: string): Promise<void> {
     if (trimmedTitle) {
       meta.title_hint = trimmedTitle;
     }
-    if (tags.length > 0) {
-      meta.tags = tags;
+    if (latest.tags.length > 0) {
+      meta.tags = latest.tags;
     }
 
     const formData = new FormData();

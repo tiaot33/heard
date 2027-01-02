@@ -1,4 +1,4 @@
-import { ArrowUpRight, ChevronDown, RotateCw, Upload } from "lucide-react";
+import { ArrowUpRight, ChevronDown, RotateCw, Upload, X } from "lucide-react";
 import {
   useRef,
   useState,
@@ -17,7 +17,9 @@ import {
   enqueueUploadFiles,
   formatUploadBytes,
   getUploadStoreSnapshot,
+  removeUploadItem,
   retryUploadItem,
+  startDraftUploads,
   subscribeUploadStore,
   updateUploadDefaults,
   updateUploadItemTitle,
@@ -47,6 +49,7 @@ export function UploadWorkbench({
   );
   const [dragging, setDragging] = useState(false);
 
+  const draftCount = items.filter((it) => it.status === "draft").length;
   const activeCount = items.filter(
     (it) => it.status === "pending" || it.status === "hashing" || it.status === "uploading",
   ).length;
@@ -94,6 +97,14 @@ export function UploadWorkbench({
   }
 
   function renderStatusBadge(item: UploadFileItem) {
+    if (item.status === "draft") {
+      return (
+        <span className="upload-status-inline is-muted">
+          <span className="upload-dot upload-dot-muted" />
+          <span>待上传</span>
+        </span>
+      );
+    }
     if (item.status === "pending") {
       return (
         <span className="upload-status-inline is-muted">
@@ -135,6 +146,7 @@ export function UploadWorkbench({
   }
 
   const summaryParts: string[] = [];
+  if (draftCount > 0) summaryParts.push(`${draftCount} 待上传`);
   if (activeCount > 0) summaryParts.push(`${activeCount} 进行中`);
   if (queuedCount > 0) summaryParts.push(`${queuedCount} 已入队`);
   if (dupCount > 0) summaryParts.push(`${dupCount} 重复`);
@@ -251,6 +263,16 @@ export function UploadWorkbench({
                 {summaryParts.join(" · ")}
               </span>
             ) : null}
+            {draftCount > 0 ? (
+              <button
+                type="button"
+                className="upload-btn upload-btn-primary"
+                onClick={() => startDraftUploads()}
+              >
+                <Upload size={11} aria-hidden="true" />
+                <span>开始上传 ({draftCount})</span>
+              </button>
+            ) : null}
             {queuedCount + dupCount > 0 ? (
               <button
                 type="button"
@@ -265,12 +287,12 @@ export function UploadWorkbench({
 
         {items.length === 0 ? (
           <div className="upload-empty-hint">
-            尚未添加文件。可一次选择或拖入多个录音文件，浏览器将自动计算 SHA-256 幂等去重并并发上传。
+            尚未添加文件。可一次选择或拖入多个录音文件，编辑标题与元数据后点击「开始上传」。
           </div>
         ) : (
           <div className="upload-list-box">
             {items.map((item) => {
-              const titleEditable = item.status === "pending" || item.status === "failed";
+              const titleEditable = item.status === "draft" || item.status === "failed";
               const showProgress =
                 item.status === "hashing" ||
                 item.status === "uploading" ||
@@ -338,7 +360,17 @@ export function UploadWorkbench({
                       {item.error || item.note}
                     </span>
 
-                    {item.status === "queued" ? (
+                    {item.status === "draft" ? (
+                      <button
+                        type="button"
+                        className="upload-btn upload-btn-ghost upload-btn-link"
+                        aria-label={`移除待上传文件 ${item.filename}`}
+                        onClick={() => removeUploadItem(item.id)}
+                      >
+                        <X size={11} aria-hidden="true" />
+                        <span>移除</span>
+                      </button>
+                    ) : item.status === "queued" ? (
                       item.sessionId ? (
                         <button
                           type="button"

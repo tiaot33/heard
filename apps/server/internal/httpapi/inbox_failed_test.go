@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -433,5 +434,112 @@ func TestInboxFailedPathTraversalAndSecurityGuards(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(failedDir, "sample.wav.err")); err != nil {
 		t.Fatalf("sample.wav.err should still exist: %v", err)
+	}
+}
+
+func TestInboxFailedRetryPreservesDestinationSidecar(t *testing.T) {
+	ts, _, inboxDir, token, _ := setupInboxFailedTest(t)
+	failedDir := filepath.Join(inboxDir, ".failed")
+
+	// Existing pending recording + stem sidecar in inbox
+	if err := os.WriteFile(filepath.Join(inboxDir, "meeting.mp3"), []byte("pending-mp3"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const originalMeta = `{"schema_version":"1.0","title_hint":"original inbox metadata"}`
+	if err := os.WriteFile(filepath.Join(inboxDir, "meeting.meta.json"), []byte(originalMeta), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Failed WAV with its own stem sidecar in .failed
+	if err := os.WriteFile(filepath.Join(failedDir, "meeting.wav"), []byte("failed-wav"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const failedMeta = `{"schema_version":"1.0","title_hint":"failed recording metadata"}`
+	if err := os.WriteFile(filepath.Join(failedDir, "meeting.meta.json"), []byte(failedMeta), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &http.Client{Transport: bearerRoundTripper{token: token}}
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/inbox/failed/meeting.wav/retry", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST retry: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST retry status=%d body=%s", resp.StatusCode, body)
+	}
+	var out InboxFailedRetryResult
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("unmarshal retry res: %v", err)
+	}
+	if out.DestPath == "meeting.wav" {
+		t.Fatalf("expected non-colliding retry filename when stem sidecar collides, got %q", out.DestPath)
+	}
+
+	// Original inbox sidecar must NOT be overwritten
+	gotOrigMeta, err := os.ReadFile(filepath.Join(inboxDir, "meeting.meta.json"))
+	if err != nil || string(gotOrigMeta) != originalMeta {
+		t.Fatalf("original inbox sidecar corrupted: err=%v got=%q", err, string(gotOrigMeta))
+	}
+
+	// Retried audio and its paired sidecar must both land cleanly in inbox
+	dstAudio := filepath.Join(inboxDir, out.DestPath)
+	if _, err := os.Stat(dstAudio); err != nil {
+		t.Fatalf("expected retried audio at %s: %v", dstAudio, err)
+	}
+	dstStem := strings.TrimSuffix(out.DestPath, filepath.Ext(out.DestPath))
+	gotFailedMeta, err := os.ReadFile(filepath.Join(inboxDir, dstStem+".meta.json"))
+	if err != nil || string(gotFailedMeta) != failedMeta {
+		t.Fatalf("retried sidecar missing or wrong: err=%v got=%q", err, string(gotFailedMeta))
+	}
+}
+
+func TestInboxFailedRetryLongFilenameKeepsSidecar(t *testing.T) {
+	ts, _, inboxDir, token, _ := setupInboxFailedTest(t)
+	failedDir := filepath.Join(inboxDir, ".failed")
+
+	// 228 + 4 (.wav) = 232 bytes; direct sidecar = 242 bytes (both valid <= 255)
+	longName := strings.Repeat("a", 228) + ".wav"
+	// Existing file in inbox forces retry suffix allocation
+	if err := os.WriteFile(filepath.Join(inboxDir, longName), []byte("existing"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(failedDir, longName), []byte("failed-long"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const longMeta = `{"schema_version":"1.0","title_hint":"long recording"}`
+	if err := os.WriteFile(filepath.Join(failedDir, longName+".meta.json"), []byte(longMeta), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &http.Client{Transport: bearerRoundTripper{token: token}}
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/inbox/failed/"+longName+"/retry", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST retry long filename: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST retry long filename status=%d body=%s", resp.StatusCode, body)
+	}
+	var out InboxFailedRetryResult
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(out.DestPath) > 255 || len(out.DestPath+".meta.json") > 255 {
+		t.Fatalf("dest path + sidecar exceeds 255 bytes: %q (%d)", out.DestPath, len(out.DestPath))
+	}
+	if _, err := os.Stat(filepath.Join(inboxDir, out.DestPath)); err != nil {
+		t.Fatalf("missing retried long audio: %v", err)
+	}
+	gotMeta, err := os.ReadFile(filepath.Join(inboxDir, out.DestPath+".meta.json"))
+	if err != nil || string(gotMeta) != longMeta {
+		t.Fatalf("missing or wrong retried long sidecar: err=%v got=%q", err, string(gotMeta))
+	}
+	if _, err := os.Stat(filepath.Join(failedDir, longName+".meta.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected source sidecar moved out of .failed")
 	}
 }

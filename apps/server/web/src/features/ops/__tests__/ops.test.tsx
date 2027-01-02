@@ -461,4 +461,189 @@ describe("OpsPage (#133)", () => {
     )) as HTMLTextAreaElement;
     expect(reopened.value).toBe("");
   });
+
+  it("clears Plaud Token immediately before network await and keeps it scrubbed on 400 error", async () => {
+    const user = userEvent.setup();
+    const { fetchMock } = createOpsMockFetch();
+    let rejectOrResolveToken!: (resp: Response) => void;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/v1/pullsync/plaud/token" && (init?.method ?? "GET").toUpperCase() === "POST") {
+          return new Promise<Response>((resolve) => {
+            rejectOrResolveToken = resolve;
+          });
+        }
+        return fetchMock(input, init);
+      }),
+    );
+
+    renderOps("sync");
+    await screen.findByText("Plaud 录音豆");
+    await user.click(screen.getByRole("button", { name: "配置 Token" }));
+    const textarea = (await screen.findByLabelText(
+      "Plaud OAuth Token JSON",
+    )) as HTMLTextAreaElement;
+
+    const secret = '{"access_token":"secret-while-pending-400"}';
+    fireEvent.change(textarea, { target: { value: secret } });
+    await user.click(screen.getByText("导入并清空"));
+
+    // While request is still in-flight, textarea must already be cleared and secret absent from DOM
+    await waitFor(() => {
+      expect(textarea.value).toBe("");
+    });
+    expect(document.body.textContent).not.toContain("secret-while-pending-400");
+
+    // Simulate HTTP 400 validation failure
+    rejectOrResolveToken(
+      new Response(JSON.stringify({ error: "invalid plaud token format" }), { status: 400 }),
+    );
+    await screen.findByText(/invalid plaud token format/);
+    expect(textarea.value).toBe("");
+    expect(document.body.textContent).not.toContain("secret-while-pending-400");
+  });
+
+  it("surfaces historical failed jobs beyond the latest 50 via server status filter", async () => {
+    const user = userEvent.setup();
+    const { fetchMock } = createOpsMockFetch();
+    const requestedJobUrls: string[] = [];
+
+    const fiftyDoneJobs = Array.from({ length: 50 }, (_, i) => ({
+      job_id: `done-${i}`,
+      session_id: `sess-done-${i}`,
+      session_title: `已完成会话 ${i + 1}`,
+      asset_id: `asset-done-${i}`,
+      job_type: "transcribe",
+      status: "done",
+      stage: "done",
+      attempts: 1,
+      max_attempts: 3,
+      created_at: "2026-12-20T14:00:00Z",
+      updated_at: "2026-12-20T14:00:00Z",
+    }));
+    const olderFailedJob = {
+      job_id: "older-failed-1",
+      session_id: "sess-older-failed",
+      session_title: "历史失败会议（第 51 条）",
+      asset_id: "asset-older-failed",
+      job_type: "transcribe",
+      status: "failed",
+      stage: "failed",
+      failed_stage: "asr",
+      attempts: 3,
+      max_attempts: 3,
+      last_error: "历史 ASR 超时",
+      created_at: "2026-12-10T10:00:00Z",
+      updated_at: "2026-12-10T10:05:00Z",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith("/api/v1/jobs")) {
+          requestedJobUrls.push(url);
+          if (url.includes("status=failed")) {
+            return new Response(JSON.stringify({ jobs: [olderFailedJob] }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ jobs: fiftyDoneJobs }), { status: 200 });
+        }
+        return fetchMock(input, init);
+      }),
+    );
+
+    renderOps("queue");
+    await screen.findAllByText("已完成会话 1");
+
+    // Bulk retry button must reflect real failed count (1), NOT 0 from recent 50 slice
+    const retryAllBtn = screen.getByRole("button", { name: /重试全部失败 \(1\)/ });
+    expect(retryAllBtn).toBeEnabled();
+
+    // Clicking "失败" filter queries server with status=failed and reveals the historical failed job
+    const filterList = screen.getByRole("tablist", { name: "队列状态筛选" });
+    await user.click(within(filterList).getByRole("tab", { name: /失败/ }));
+
+    await screen.findAllByText("历史失败会议（第 51 条）");
+    expect(requestedJobUrls.some((u) => u.includes("status=failed"))).toBe(true);
+  });
+
+  it("ignores stale refresh from an old tab action after switching to another subtab", async () => {
+    const user = userEvent.setup();
+    const { fetchMock } = createOpsMockFetch();
+    let resolveRetry!: (resp: Response) => void;
+    let resolveStorage!: (resp: Response) => void;
+    const postSwitchUrls: string[] = [];
+    let switchedToStorage = false;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (switchedToStorage) {
+          postSwitchUrls.push(`${method} ${url}`);
+        }
+        if (url === "/api/v1/jobs/job-2/retry" && method === "POST") {
+          return new Promise<Response>((resolve) => {
+            resolveRetry = resolve;
+          });
+        }
+        if (url === "/api/v1/ops/storage") {
+          return new Promise<Response>((resolve) => {
+            resolveStorage = resolve;
+          });
+        }
+        return fetchMock(input, init);
+      }),
+    );
+
+    const { rerender } = renderOps("queue");
+    await screen.findAllByText("客户访谈：法务团队离线归档需求");
+
+    // Start retry on queue tab (stays pending)
+    const retryBtns = screen.getAllByRole("button", { name: "重试" });
+    await user.click(retryBtns[0]);
+
+    // Switch to storage tab while retry is still in flight
+    switchedToStorage = true;
+    rerender(
+      <RouterProvider>
+        <OpsPage subtab="storage" />
+        <Toaster />
+      </RouterProvider>,
+    );
+
+    await waitFor(() => {
+      expect(typeof resolveStorage).toBe("function");
+    });
+
+    // Old queue retry completes now -> must NOT refresh queue or cancel storage load
+    resolveRetry(new Response(JSON.stringify({ job_id: "job-2", status: "queued" }), { status: 200 }));
+    await waitFor(() => {
+      expect(postSwitchUrls.some((u) => u.includes("/api/v1/jobs"))).toBe(false);
+    });
+
+    // Now storage resolves and must render intact (not blank/discarded)
+    resolveStorage(
+      new Response(
+        JSON.stringify({
+          total_files: 6,
+          total_bytes: 1_048_576,
+          pruned_sessions: 1,
+          categories: {
+            normal: { sessions: 6, files: 6, bytes: 1_048_576 },
+            media_or_noise: { sessions: 0, files: 0, bytes: 0 },
+            folded_duplicate: { sessions: 0, files: 0, bytes: 0 },
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+
+    await screen.findByText(/1\.0 MB · 6 文件/);
+    expect(postSwitchUrls.some((u) => u.includes("/api/v1/jobs"))).toBe(false);
+  });
 });
