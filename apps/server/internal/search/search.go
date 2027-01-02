@@ -1257,8 +1257,12 @@ func appendSessionWhere(sqlBuf *strings.Builder, args *[]any, f compiledFilter) 
 		*args = append(*args, f.sourceType)
 	}
 	if f.sourceApp != "" {
-		sqlBuf.WriteString(` AND s.source_app = ?`)
-		*args = append(*args, f.sourceApp)
+		if strings.EqualFold(f.sourceApp, "unknown") {
+			sqlBuf.WriteString(` AND (TRIM(s.source_app) = '' OR LOWER(TRIM(s.source_app)) = 'unknown')`)
+		} else {
+			sqlBuf.WriteString(` AND s.source_app = ?`)
+			*args = append(*args, f.sourceApp)
+		}
 	}
 	if f.kind != "" {
 		sqlBuf.WriteString(` AND s.kind = ?`)
@@ -1283,8 +1287,8 @@ func appendSegmentSpeakerWhere(sqlBuf *strings.Builder, args *[]any, f compiledF
 		sqlBuf.WriteString(` AND (ts.speaker_label = ? OR EXISTS(SELECT 1 FROM speakers spk WHERE spk.id = ss.speaker_id AND spk.is_self = 1))`)
 		*args = append(*args, stats.SelfSpeakerLabel)
 	default:
-		sqlBuf.WriteString(` AND (ts.speaker_label = ? OR ss.display_name = ?)`)
-		*args = append(*args, f.speaker, f.speaker)
+		sqlBuf.WriteString(` AND (ts.speaker_label = ? OR ss.display_name = ? OR ss.speaker_id = ? OR EXISTS(SELECT 1 FROM speakers spk WHERE spk.id = ss.speaker_id AND spk.display_name = ?))`)
+		*args = append(*args, f.speaker, f.speaker, f.speaker, f.speaker)
 	}
 }
 
@@ -1297,8 +1301,8 @@ func appendSessionSpeakerWhere(sqlBuf *strings.Builder, args *[]any, f compiledF
 		sqlBuf.WriteString(` AND (EXISTS(SELECT 1 FROM session_speakers ss LEFT JOIN speakers spk ON spk.id = ss.speaker_id WHERE ss.session_id = s.id AND (ss.speaker_label = ? OR spk.is_self = 1)) OR EXISTS(SELECT 1 FROM transcript_segments ts WHERE ts.session_id = s.id AND ts.speaker_label = ?))`)
 		*args = append(*args, stats.SelfSpeakerLabel, stats.SelfSpeakerLabel)
 	default:
-		sqlBuf.WriteString(` AND (EXISTS(SELECT 1 FROM session_speakers ss WHERE ss.session_id = s.id AND (ss.speaker_label = ? OR ss.display_name = ?)) OR EXISTS(SELECT 1 FROM transcript_segments ts WHERE ts.session_id = s.id AND ts.speaker_label = ?))`)
-		*args = append(*args, f.speaker, f.speaker, f.speaker)
+		sqlBuf.WriteString(` AND (EXISTS(SELECT 1 FROM session_speakers ss LEFT JOIN speakers spk ON spk.id = ss.speaker_id WHERE ss.session_id = s.id AND (ss.speaker_label = ? OR ss.display_name = ? OR ss.speaker_id = ? OR spk.display_name = ?)) OR EXISTS(SELECT 1 FROM transcript_segments ts WHERE ts.session_id = s.id AND ts.speaker_label = ?))`)
+		*args = append(*args, f.speaker, f.speaker, f.speaker, f.speaker, f.speaker)
 	}
 }
 

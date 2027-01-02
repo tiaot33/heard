@@ -43,6 +43,7 @@ type cachedSession struct {
 	sourceType           string
 	sourceApp            string
 	displayNames         map[string]string
+	speakerIDs           map[string]string
 	selfLabels           map[string]bool
 }
 
@@ -319,7 +320,7 @@ func loadSessionMeta(ctx context.Context, q queryRower) ([]cachedSession, map[st
 	}
 
 	spRows, err := q.QueryContext(ctx, `
-		SELECT ss.session_id, ss.speaker_label, ss.display_name, COALESCE(spk.is_self, 0)
+		SELECT ss.session_id, ss.speaker_label, ss.display_name, COALESCE(ss.speaker_id, ''), COALESCE(spk.display_name, ''), COALESCE(spk.is_self, 0)
 		FROM session_speakers ss
 		LEFT JOIN speakers spk ON spk.id = ss.speaker_id
 	`)
@@ -330,10 +331,10 @@ func loadSessionMeta(ctx context.Context, q queryRower) ([]cachedSession, map[st
 
 	for spRows.Next() {
 		var (
-			sessID, label, displayName string
-			isSelf                     int
+			sessID, label, displayName, speakerID, spkDisplayName string
+			isSelf                                                int
 		)
-		if err := spRows.Scan(&sessID, &label, &displayName, &isSelf); err != nil {
+		if err := spRows.Scan(&sessID, &label, &displayName, &speakerID, &spkDisplayName, &isSelf); err != nil {
 			return nil, nil, fmt.Errorf("scan session speaker meta: %w", err)
 		}
 		sIdx, ok := byID[sessID]
@@ -341,11 +342,18 @@ func loadSessionMeta(ctx context.Context, q queryRower) ([]cachedSession, map[st
 			continue
 		}
 		cs := &sessions[sIdx]
-		if displayName != "" {
+		resolvedName := cmp.Or(displayName, spkDisplayName)
+		if resolvedName != "" {
 			if cs.displayNames == nil {
 				cs.displayNames = make(map[string]string)
 			}
-			cs.displayNames[label] = displayName
+			cs.displayNames[label] = resolvedName
+		}
+		if speakerID != "" {
+			if cs.speakerIDs == nil {
+				cs.speakerIDs = make(map[string]string)
+			}
+			cs.speakerIDs[label] = speakerID
 		}
 		if label == stats.SelfSpeakerLabel || isSelf != 0 {
 			if cs.selfLabels == nil {
@@ -525,8 +533,15 @@ func sessionMatchesNonFoldFilters(cs *cachedSession, f compiledFilter) bool {
 	if f.sourceType != "" && cs.sourceType != f.sourceType {
 		return false
 	}
-	if f.sourceApp != "" && cs.sourceApp != f.sourceApp {
-		return false
+	if f.sourceApp != "" {
+		if strings.EqualFold(f.sourceApp, "unknown") {
+			trimmed := strings.TrimSpace(cs.sourceApp)
+			if trimmed != "" && !strings.EqualFold(trimmed, "unknown") {
+				return false
+			}
+		} else if cs.sourceApp != f.sourceApp {
+			return false
+		}
 	}
 	return true
 }
@@ -785,6 +800,9 @@ func speakerLabelMatchesQuery(cs *cachedSession, lbl, want string) bool {
 		return true
 	}
 	if cs != nil && cs.displayNames != nil && cs.displayNames[lbl] == want {
+		return true
+	}
+	if cs != nil && cs.speakerIDs != nil && cs.speakerIDs[lbl] == want {
 		return true
 	}
 	return false

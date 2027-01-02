@@ -338,7 +338,8 @@ type ListSessionsInput struct {
 	From                   string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp filter"`
 	To                     string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp filter"`
 	SourceType             string `json:"source_type,omitempty" jsonschema:"Optional source type filter"`
-	SourceApp              string `json:"source_app,omitempty" jsonschema:"Optional app filter"`
+	SourceApp              string `json:"source_app,omitempty" jsonschema:"Optional app filter (use 'unknown' to match sessions with empty or unknown source_app)"`
+	Speaker                string `json:"speaker,omitempty" jsonschema:"Optional speaker label, speaker_id, or confirmed display name filter (supports '[我]' and '我')"`
 	Kind                   string `json:"kind,omitempty" jsonschema:"Optional session kind filter (meeting, conversation, voice_note, media_or_noise)"`
 	IncludeNoise           bool   `json:"include_noise,omitzero" jsonschema:"Include media_or_noise sessions when kind is omitted (folded by default)"`
 	IncludeDuplicates      bool   `json:"include_duplicates,omitzero" jsonschema:"Include folded duplicate sessions (folded by default)"`
@@ -519,8 +520,22 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 		baseArgs = append(baseArgs, st)
 	}
 	if app := strings.TrimSpace(in.SourceApp); app != "" {
-		baseWhere.WriteString(` AND source_app = ?`)
-		baseArgs = append(baseArgs, app)
+		if strings.EqualFold(app, "unknown") {
+			baseWhere.WriteString(` AND (TRIM(source_app) = '' OR LOWER(TRIM(source_app)) = 'unknown')`)
+		} else {
+			baseWhere.WriteString(` AND source_app = ?`)
+			baseArgs = append(baseArgs, app)
+		}
+	}
+	if speaker := strings.TrimSpace(in.Speaker); speaker != "" {
+		switch speaker {
+		case stats.SelfSpeakerLabel, stats.SelfDisplayName:
+			baseWhere.WriteString(` AND (EXISTS(SELECT 1 FROM session_speakers ss LEFT JOIN speakers spk ON spk.id = ss.speaker_id WHERE ss.session_id = sessions.id AND (ss.speaker_label = ? OR spk.is_self = 1)) OR EXISTS(SELECT 1 FROM transcript_segments ts WHERE ts.session_id = sessions.id AND ts.speaker_label = ?))`)
+			baseArgs = append(baseArgs, stats.SelfSpeakerLabel, stats.SelfSpeakerLabel)
+		default:
+			baseWhere.WriteString(` AND (EXISTS(SELECT 1 FROM session_speakers ss LEFT JOIN speakers spk ON spk.id = ss.speaker_id WHERE ss.session_id = sessions.id AND (ss.speaker_label = ? OR ss.display_name = ? OR ss.speaker_id = ? OR spk.display_name = ?)) OR EXISTS(SELECT 1 FROM transcript_segments ts WHERE ts.session_id = sessions.id AND ts.speaker_label = ?))`)
+			baseArgs = append(baseArgs, speaker, speaker, speaker, speaker, speaker)
+		}
 	}
 	if tag := strings.TrimSpace(in.Tag); tag != "" {
 		baseWhere.WriteString(` AND EXISTS(SELECT 1 FROM json_each(tags_json) WHERE type = 'text' AND trim(value, ' ' || char(9) || char(10) || char(13)) = ?)`)

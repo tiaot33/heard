@@ -166,8 +166,18 @@ describe("Stats helpers (granularity, drilldown routes, trend buckets)", () => {
     expect(parseGranularity("30d")).toBe("30d");
     expect(parseGranularity("invalid")).toBe("7d");
 
-    expect(buildHash(buildDrilldownTarget("source_app", "腾讯会议", "7d"))).toBe(
-      "#/sessions?granularity=7d&source_app=%E8%85%BE%E8%AE%AF%E4%BC%9A%E8%AE%AE",
+    expect(
+      buildHash(
+        buildDrilldownTarget("source_app", "腾讯会议", "7d", {
+          from: "2026-12-26T00:00:00+08:00",
+          to: "2027-01-02T20:00:00+08:00",
+        }),
+      ),
+    ).toBe(
+      "#/sessions?from=2026-12-26T00%3A00%3A00%2B08%3A00&granularity=7d&source_app=%E8%85%BE%E8%AE%AF%E4%BC%9A%E8%AE%AE&to=2027-01-02T20%3A00%3A00%2B08%3A00",
+    );
+    expect(buildHash(buildDrilldownTarget("source_app", "", "7d"))).toBe(
+      "#/sessions?granularity=7d&source_app=unknown",
     );
     expect(buildHash(buildDrilldownTarget("source_type", "desktop_macos", "30d"))).toBe(
       "#/sessions?granularity=30d&source_type=desktop_macos",
@@ -263,8 +273,16 @@ describe("StatsPage (Option B trend chart, URL persistence, full drilldowns, & g
     expect(await screen.findByText("腾讯会议")).toBeInTheDocument();
     expect(screen.getByText("未标注应用")).toBeInTheDocument();
     expect(screen.queryByText("unknown")).not.toBeInTheDocument();
-    // P2-8: placeholder unknown app row is read-only, never a dead-end drilldown button
-    expect(screen.queryByRole("button", { name: /未标注应用/ })).not.toBeInTheDocument();
+
+    // Unknown app row is now drillable to source_app=unknown with full rolling window params
+    await user.click(screen.getByRole("button", { name: /未标注应用/ }));
+    await waitFor(() => {
+      const hash = screen.getByTestId("route-hash").textContent ?? "";
+      expect(hash).toContain("source_app=unknown");
+      expect(hash).toContain("granularity=7d");
+      expect(hash).toContain("from=2026-12-26T00%3A00%3A00%2B08%3A00");
+      expect(hash).toContain("to=2027-01-02T20%3A00%3A00%2B08%3A00");
+    });
 
     // Switch to 来源类型 tab -> must show localized Chinese labels, never desktop_macos/offline_bean
     await user.click(screen.getByRole("tab", { name: "来源类型" }));
@@ -273,28 +291,30 @@ describe("StatsPage (Option B trend chart, URL persistence, full drilldowns, & g
     expect(screen.queryByText("desktop_macos")).not.toBeInTheDocument();
     expect(screen.queryByText("offline_bean")).not.toBeInTheDocument();
 
-    // Click source_type row -> drills down with source_type=desktop_macos
+    // Click source_type row -> drills down with source_type=desktop_macos and stats window
     await user.click(screen.getByRole("button", { name: /macOS 电脑内录/ }));
     await waitFor(() => {
-      expect(screen.getByTestId("route-hash")).toHaveTextContent(
-        "#/sessions?granularity=7d&source_type=desktop_macos",
-      );
+      const hash = screen.getByTestId("route-hash").textContent ?? "";
+      expect(hash).toContain("source_type=desktop_macos");
+      expect(hash).toContain("granularity=7d");
+      expect(hash).toContain("from=");
+      expect(hash).toContain("to=");
     });
 
     // Click kind quick card -> drills down with kind=meeting
     await user.click(screen.getByRole("button", { name: /会议.*60\.5%/ }));
     await waitFor(() => {
-      expect(screen.getByTestId("route-hash")).toHaveTextContent(
-        "#/sessions?granularity=7d&kind=meeting",
-      );
+      const hash = screen.getByTestId("route-hash").textContent ?? "";
+      expect(hash).toContain("kind=meeting");
+      expect(hash).toContain("granularity=7d");
     });
 
     // Click tag cloud pill -> drills down with tag=架构评审
     await user.click(screen.getByRole("button", { name: /#架构评审/ }));
     await waitFor(() => {
-      expect(screen.getByTestId("route-hash")).toHaveTextContent(
-        "#/sessions?granularity=7d&tag=%E6%9E%B6%E6%9E%84%E8%AF%84%E5%AE%A1",
-      );
+      const hash = screen.getByTestId("route-hash").textContent ?? "";
+      expect(hash).toContain("tag=%E6%9E%B6%E6%9E%84%E8%AF%84%E5%AE%A1");
+      expect(hash).toContain("granularity=7d");
     });
 
     // Click pending drafts card -> navigates to #/drafts
@@ -454,5 +474,109 @@ describe("StatsPage (Option B trend chart, URL persistence, full drilldowns, & g
     expect(await screen.findByTestId("stats-trend-error")).toHaveTextContent("趋势明细加载失败");
     expect(screen.getByRole("button", { name: "重试趋势" })).toBeInTheDocument();
     expect(screen.getByText("28 场")).toBeInTheDocument();
+  });
+
+  it("keeps drilldown granularity aligned with loaded stats response during period switch and respects server capabilities timezone (Codex P2-4 & Note 1)", async () => {
+    window.location.hash = "#/stats?granularity=7d";
+    let resolve30d!: (resp: Response) => void;
+    const statsUrls: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith("/api/v1/stats")) {
+          statsUrls.push(url);
+          const qs = new URLSearchParams(url.split("?")[1] || "");
+          if (qs.get("granularity") === "30d") {
+            return new Promise<Response>((resolve) => {
+              resolve30d = resolve;
+            });
+          }
+          return Promise.resolve(new Response(JSON.stringify(SAMPLE_STATS), { status: 200 }));
+        }
+        if (url.startsWith("/api/v1/sessions")) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ sessions: SAMPLE_SESSIONS, has_more: false }), {
+              status: 200,
+            }),
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+      }),
+    );
+
+    const shellValue: ShellContextValue = {
+      capabilities: {
+        version: "0.1.7",
+        max_upload_bytes: 500_000_000,
+        timezone: "Asia/Shanghai",
+        asr_configured: true,
+        asr_backend: "seed_asr",
+        local_infer_active: false,
+        local_infer_online: false,
+        llm_configured: true,
+        correction_enabled: true,
+        embedding_configured: false,
+        voiceprint_enabled: true,
+      },
+      refreshCapabilities: vi.fn(async () => {}),
+      pendingDraftsCount: 0,
+      refreshPendingDraftsCount: vi.fn(async () => {}),
+      railTab: "digests",
+      setRailTab: vi.fn(),
+      railCollapsed: false,
+      setRailCollapsed: vi.fn(),
+      toggleRail: vi.fn(),
+      railSearch: "",
+      setRailSearch: vi.fn(),
+      railFilterOpen: false,
+      setRailFilterOpen: vi.fn(),
+      uploadOpen: false,
+      openUploadDrawer: vi.fn(),
+      closeUploadDrawer: vi.fn(),
+      disconnect: vi.fn(async () => {}),
+    };
+
+    function RouteEcho() {
+      const { state } = useRouter();
+      return <div data-testid="route-hash">{state.hash}</div>;
+    }
+
+    const user = userEvent.setup();
+    render(
+      <RouterProvider>
+        <ShellProvider value={shellValue}>
+          <RailSlotProvider>
+            <RouteEcho />
+            <StatsPage />
+            <Toaster />
+          </RailSlotProvider>
+        </ShellProvider>
+      </RouterProvider>,
+    );
+
+    // Wait for initial 7d stats & verify server capabilities timezone (Asia/Shanghai) is honored
+    expect(await screen.findByText("腾讯会议")).toBeInTheDocument();
+    expect(screen.getByTestId("stats-timezone")).toHaveTextContent("Asia/Shanghai (UTC+8)");
+    expect(statsUrls[0]).toContain("timezone=Asia%2FShanghai");
+
+    // Click 近 30 天 (response intentionally delayed), then immediately drill down on loaded 7d row
+    await user.click(screen.getByRole("button", { name: "近 30 天" }));
+    await waitFor(() => {
+      expect(typeof resolve30d).toBe("function");
+    });
+
+    await user.click(screen.getByRole("button", { name: /腾讯会议/ }));
+    await waitFor(() => {
+      const hash = screen.getByTestId("route-hash").textContent ?? "";
+      expect(hash).toContain("granularity=7d");
+      expect(hash).toContain("from=2026-12-26T00%3A00%3A00%2B08%3A00");
+      expect(hash).not.toContain("granularity=30d");
+    });
+
+    resolve30d(
+      new Response(JSON.stringify({ ...SAMPLE_STATS, period: "30d" }), { status: 200 }),
+    );
   });
 });

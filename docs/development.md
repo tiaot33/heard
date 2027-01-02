@@ -15,9 +15,10 @@
 | --- | --- | --- | --- |
 | **Rust（`rustup`）** | `1.97+`（`apps/desktop` 需 `edition = "2024"`） | `apps/recorder`、`apps/desktop` | 需安装 `clippy`；在 macOS/Linux 做 Windows 交叉检查需 `rustup target add x86_64-pc-windows-gnu` |
 | **Go** | `1.27.3+` | `apps/server` | 代码依赖 Go 1.27 标准库特性（`encoding/json/v2`、`uuid`、`errors.AsType`、`os.OpenRoot` 等）；默认 `CGO_ENABLED=0` |
+| **Node.js & npm** | `22+` | `apps/server/web` | 构建、类型检查与测试内嵌 Web 管理台（React 19 + Vite 8 + `@ui-sdk/react`），产物写入 `apps/server/internal/web/dist/` |
 | **`ffmpeg` / `ffprobe`** | 任意现行稳定版 | `apps/server`、`apps/local-infer`、`tools/onnx-helper` | 用于双轨拆声道、压缩音频解码、容器时间探测与静音回退 |
 | **Python 3 + `uv`** | Python `3.11+` | `apps/local-infer`、`apps/desktop/scripts/check-licenses.py`、`apps/server/tools/onnx-helper` | Apple Silicon MLX 本地推理服务、许可证红线审计、ONNX Helper 单测与阶段 0 声纹标定脚本 |
-| **Docker（可选）** | 支持多阶段构建与 Compose v2 | `apps/server` | 构建低配 VPS 统一 Debian 镜像（`apps/server/Dockerfile`） |
+| **Docker（可选）** | 支持多阶段构建与 Compose v2 | `apps/server` | 三阶段构建低配 VPS 统一 Debian 镜像（`apps/server/Dockerfile`：`node:22-slim` → `golang` → `debian:bookworm-slim`） |
 
 > **Windows 目标编译栈大小**：无论是 Windows 本机编译还是 macOS/Linux 交叉检查 `apps/desktop`，都必须设置 `RUST_MIN_STACK=268435456`（256 MiB），否则 `nsh-platform-windows` / `windows` crate 类型检查会栈溢出。
 
@@ -37,7 +38,7 @@ heard/
 └── apps/
     ├── recorder/              # 独立 Rust crate（heard-recorder CLI + heard_recorder 库）
     ├── desktop/               # 独立 Rust workspace（单向依赖 ../recorder + nsh =0.9.0）
-    ├── server/                # 独立 Go module（CGO_ENABLED=0）+ tools/onnx-helper（独立 Python 工程）
+    ├── server/                # 独立 Go module（CGO_ENABLED=0）+ web/（React+Vite 前端）+ tools/onnx-helper（Python）
     └── local-infer/           # 独立 Python uv 工程（Apple Silicon MLX，零业务依赖，仅遵守 OpenAI 兼容协议）
 ```
 
@@ -61,13 +62,16 @@ cargo clippy --manifest-path apps/desktop/Cargo.toml --locked --all-targets -- -
 RUST_MIN_STACK=268435456 cargo clippy --manifest-path apps/desktop/Cargo.toml --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 python3 apps/desktop/scripts/check-licenses.py
 
-# 3. apps/server（Go vet、全量测试与竞态检测、纯 Go 静态编译）
+# 3. apps/server/web（前端类型检查、Vitest 单测与生产构建 -> internal/web/dist/）
+(cd apps/server/web && npm ci && npm run typecheck && npm run test && npm run build)
+
+# 4. apps/server（Go vet、全量测试与竞态检测、纯 Go 静态编译）
 (cd apps/server && go vet ./... && go test -race ./... && make build)
 
-# 4. apps/server/tools/onnx-helper（Python 声纹与 VAD Helper 单测）
+# 5. apps/server/tools/onnx-helper（Python 声纹与 VAD Helper 单测）
 (cd apps/server/tools/onnx-helper && uv run pytest)
 
-# 5. apps/local-infer（Python MLX 单测、HTTP 集成测试、Go 兼容契约测试）
+# 6. apps/local-infer（Python MLX 单测、HTTP 集成测试、Go 兼容契约测试）
 (cd apps/local-infer && uv sync --extra dev --locked && uv run ruff check heard_local_infer tests && uv run pytest -v)
 ```
 
@@ -86,6 +90,8 @@ python3 apps/desktop/scripts/check-licenses.py
 ### 终端 2：启动 Go 服务端（同机自动探测本机 `local-infer`，或显式设 `HEARD_LOCAL_INFER_URL`）
 
 ```bash
+# 首次运行或改动前端后先构建一次嵌入产物
+(cd apps/server/web && npm ci && npm run build)
 mkdir -p /tmp/heard-e2e/server-data
 (
   cd apps/server
@@ -95,6 +101,8 @@ mkdir -p /tmp/heard-e2e/server-data
     go run ./cmd/heard
 )
 ```
+
+> **前端热更新联调（可选）**：开发 Web 管理台界面时，可在另一终端执行 `(cd apps/server/web && npm run dev)`，通过 `http://127.0.0.1:5173/` 联调（`vite.config.ts` 自动代理 `/api` 与 `/healthz` 到 `127.0.0.1:4327`）。
 
 ### 终端 3：用隔离数据目录启动桌面端（或无头 `daemon`）
 
@@ -120,7 +128,7 @@ cargo run --manifest-path apps/desktop/Cargo.toml -- \
 
 | 变更点 | 必须同步核对的组件与文件 |
 | --- | --- |
-| **修改音频上报元数据（`ingest-meta.schema.json`）** | `contracts/ingest-meta.schema.json` → `apps/recorder/src/meta.rs` → `apps/server/internal/ingest/`（校验与解析）→ `apps/server/internal/web/`（手动上传前端） |
+| **修改音频上报元数据（`ingest-meta.schema.json`）** | `contracts/ingest-meta.schema.json` → `apps/recorder/src/meta.rs` → `apps/server/internal/ingest/`（校验与解析）→ `apps/server/web/src/features/upload/`（批量上传前端） |
 | **修改 `RecorderConfig` 字段或校验规则** | `apps/recorder/src/cli.rs` & `runtime.rs` → `apps/desktop/src/model.rs` & `main.rs` & `i18n.rs` → `apps/recorder/docs/configuration.md` & `apps/desktop/docs/configuration.md` |
 | **修改 MCP 工具参数或返回结构** | `apps/server/internal/service/` & `internal/mcp/` → `contracts/mcp-tools.md` → `packages/skill/SKILL.md` → `apps/server/docs/configuration.md` |
 | **修改 OpenAI 兼容 ASR 协议或 `model` 路由规则** | `apps/server/internal/provider/openai_asr.go` → `apps/local-infer/heard_local_infer/server.py` & `tests/test_go_compat.py` → `docs/configuration.md` & `docs/local-infer-architecture.md` |

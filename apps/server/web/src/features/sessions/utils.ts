@@ -75,6 +75,9 @@ export const DEFAULT_FILTERS: SessionFilters = {
   speaker: "",
   tag: "",
   date: "",
+  from: "",
+  to: "",
+  granularity: "",
   include_noise: false,
   include_duplicates: false,
   include_not_participated: false,
@@ -92,7 +95,14 @@ export function labelSourceType(sourceType?: string): string {
 
 export function labelSourceApp(sourceApp?: string): string {
   const trimmed = (sourceApp ?? "").trim();
-  if (!trimmed || trimmed === "unknown") return "";
+  if (!trimmed || trimmed.toLowerCase() === "unknown") return "";
+  return SOURCE_APP_LABELS[trimmed] ?? trimmed;
+}
+
+export function labelSourceAppFilter(sourceApp?: string): string {
+  const trimmed = (sourceApp ?? "").trim();
+  if (!trimmed) return "";
+  if (trimmed.toLowerCase() === "unknown") return "未标注应用";
   return SOURCE_APP_LABELS[trimmed] ?? trimmed;
 }
 
@@ -103,8 +113,9 @@ export function labelStatus(status?: string): string {
 
 export function labelCorrectionMode(mode?: string): string {
   const trimmed = (mode ?? "").trim();
-  if (!trimmed) return "";
-  return CORRECTION_MODE_LABELS[trimmed] ?? "已精校";
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === "off" || lower === "disabled" || lower === "none") return "";
+  return CORRECTION_MODE_LABELS[lower] ?? "已精校";
 }
 
 export function labelMatchType(matchType?: string): string {
@@ -223,7 +234,51 @@ export function formatUtteranceClock(
   return formatMMSS(offsetMs);
 }
 
+export function resolveRollingWindowFromGranularity(
+  granularity?: string,
+  now = new Date(),
+): { from: string; to: string } | null {
+  const g = (granularity ?? "").trim().toLowerCase();
+  if (g === "24h") {
+    const fromDate = new Date(now.getTime() - 24 * 3_600_000);
+    return { from: fromDate.toISOString(), to: now.toISOString() };
+  }
+  if (g === "7d" || g === "30d") {
+    const days = g === "30d" ? 30 : 7;
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1), 0, 0, 0, 0);
+    return { from: start.toISOString(), to: now.toISOString() };
+  }
+  return null;
+}
+
+export function formatRangeFilterLabel(filters: Pick<SessionFilters, "from" | "to" | "granularity">): string {
+  const g = (filters.granularity ?? "").trim().toLowerCase();
+  if (g === "24h") return "近 24 小时";
+  if (g === "7d") return "近 7 天";
+  if (g === "30d") return "近 30 天";
+  const fmt = (iso: string): string => {
+    const trimmed = iso.trim();
+    if (!trimmed) return "";
+    const d = new Date(trimmed);
+    if (Number.isNaN(d.getTime())) return trimmed.slice(0, 10);
+    return getLocalDateKey(d);
+  };
+  const fromLabel = fmt(filters.from);
+  const toLabel = fmt(filters.to);
+  if (fromLabel && toLabel) {
+    return fromLabel === toLabel ? fromLabel : `${fromLabel} ~ ${toLabel}`;
+  }
+  if (fromLabel) return `自 ${fromLabel}`;
+  if (toLabel) return `至 ${toLabel}`;
+  return "";
+}
+
 export function parseFiltersFromQuery(query: Record<string, string>): SessionFilters {
+  const rawGran = (query.granularity ?? "").trim().toLowerCase();
+  const granularity = rawGran === "24h" || rawGran === "7d" || rawGran === "30d" ? rawGran : "";
+  const date = (query.date ?? "").trim();
+  const from = date ? "" : (query.from ?? "").trim();
+  const to = date ? "" : (query.to ?? "").trim();
   return {
     q: (query.q ?? "").trim(),
     kind: (query.kind ?? "").trim(),
@@ -231,7 +286,10 @@ export function parseFiltersFromQuery(query: Record<string, string>): SessionFil
     source_app: (query.source_app ?? "").trim(),
     speaker: (query.speaker ?? "").trim(),
     tag: (query.tag ?? "").trim(),
-    date: (query.date ?? "").trim(),
+    date,
+    from,
+    to,
+    granularity: date ? "" : granularity,
     include_noise: query.include_noise === "true" || query.include_noise === "1",
     include_duplicates: query.include_duplicates === "true" || query.include_duplicates === "1",
     include_not_participated:
@@ -242,6 +300,7 @@ export function parseFiltersFromQuery(query: Record<string, string>): SessionFil
 export function filtersToQueryParams(
   filters: SessionFilters,
 ): Record<string, string | undefined> {
+  const hasDate = Boolean(filters.date);
   return {
     q: filters.q.trim() || undefined,
     kind: filters.kind || undefined,
@@ -250,6 +309,9 @@ export function filtersToQueryParams(
     speaker: filters.speaker || undefined,
     tag: filters.tag || undefined,
     date: filters.date || undefined,
+    from: hasDate ? undefined : filters.from || undefined,
+    to: hasDate ? undefined : filters.to || undefined,
+    granularity: hasDate ? undefined : filters.granularity || undefined,
     include_noise: filters.include_noise ? "true" : undefined,
     include_duplicates: filters.include_duplicates ? "true" : undefined,
     include_not_participated: filters.include_not_participated ? "true" : undefined,
@@ -264,9 +326,9 @@ export function countActiveFilters(
   if (filters.kind) count += 1;
   if (filters.source_type) count += 1;
   if (filters.source_app) count += 1;
-  if (searchMode && filters.speaker) count += 1;
+  if (filters.speaker) count += 1;
   if (!searchMode && filters.tag) count += 1;
-  if (filters.date) count += 1;
+  if (filters.date || filters.from || filters.to || filters.granularity) count += 1;
   if (filters.include_noise) count += 1;
   if (filters.include_duplicates) count += 1;
   if (!searchMode && filters.include_not_participated) count += 1;
@@ -282,6 +344,9 @@ export function filtersEqual(a: SessionFilters, b: SessionFilters): boolean {
     a.speaker === b.speaker &&
     a.tag === b.tag &&
     a.date === b.date &&
+    a.from === b.from &&
+    a.to === b.to &&
+    a.granularity === b.granularity &&
     a.include_noise === b.include_noise &&
     a.include_duplicates === b.include_duplicates &&
     a.include_not_participated === b.include_not_participated

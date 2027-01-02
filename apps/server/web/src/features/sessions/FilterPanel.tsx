@@ -7,7 +7,7 @@ import type { FoldCounts, SessionFilters } from "./types";
 import {
   getTodayDateKey,
   getYesterdayDateKey,
-  labelSourceApp,
+  labelSourceAppFilter,
 } from "./utils";
 
 const KIND_OPTIONS = [
@@ -33,6 +33,7 @@ const APP_OPTIONS = [
   "teams",
   "wechat",
   "browser",
+  "unknown",
 ] as const;
 
 export interface FilterPanelProps {
@@ -64,10 +65,15 @@ function FilterBody({
   const mergedApps = Array.from(
     new Set([
       ...APP_OPTIONS,
-      ...availableApps.filter((a) => Boolean(a) && a !== "unknown"),
+      ...availableApps.filter((a) => Boolean(a)),
       ...(filters.source_app ? [filters.source_app] : []),
     ]),
   );
+
+  const matchedSpeakerById = speakers.find((s) => s.speaker_id === filters.speaker);
+  const effectiveSpeakerSelectValue = matchedSpeakerById
+    ? matchedSpeakerById.display_name || matchedSpeakerById.speaker_id
+    : filters.speaker;
 
   const mergedTags = Array.from(
     new Set([...availableTags, ...(filters.tag ? [filters.tag] : [])]),
@@ -136,7 +142,7 @@ function FilterBody({
             <option value="">全部应用</option>
             {mergedApps.map((app) => (
               <option key={app} value={app}>
-                {labelSourceApp(app) || app}
+                {labelSourceAppFilter(app) || app}
               </option>
             ))}
           </select>
@@ -147,16 +153,15 @@ function FilterBody({
             htmlFor="sess-filter-speaker"
             className="mb-1 block text-[11.5px] font-semibold text-[var(--color-text-muted)]"
           >
-            参与说话人{!searchMode ? "（仅搜索）" : ""}
+            参与说话人
           </label>
           <select
             id="sess-filter-speaker"
-            disabled={!searchMode}
-            value={filters.speaker}
+            value={effectiveSpeakerSelectValue}
             onChange={(e) => onChangeFilters({ speaker: e.target.value })}
-            className="sess-field-select disabled:cursor-not-allowed disabled:bg-[var(--color-rail)] disabled:opacity-60"
+            className="sess-field-select"
           >
-            <option value="">{searchMode ? "全部说话人" : "输入搜索词后可用"}</option>
+            <option value="">全部说话人</option>
             {speakers.map((sp) => {
               const name = sp.display_name || sp.speaker_id;
               return (
@@ -166,9 +171,9 @@ function FilterBody({
                 </option>
               );
             })}
-            {filters.speaker &&
-            !speakers.some((s) => (s.display_name || s.speaker_id) === filters.speaker) ? (
-              <option value={filters.speaker}>{filters.speaker}</option>
+            {effectiveSpeakerSelectValue &&
+            !speakers.some((s) => (s.display_name || s.speaker_id) === effectiveSpeakerSelectValue) ? (
+              <option value={effectiveSpeakerSelectValue}>{effectiveSpeakerSelectValue}</option>
             ) : null}
           </select>
         </div>
@@ -209,28 +214,41 @@ function FilterBody({
             id="sess-filter-date"
             type="date"
             value={filters.date}
-            onChange={(e) => onChangeFilters({ date: e.target.value })}
+            onChange={(e) =>
+              onChangeFilters({
+                date: e.target.value,
+                from: "",
+                to: "",
+                granularity: "",
+              })
+            }
             className="sess-field-input tabular-nums"
           />
           <div className="mt-1 flex items-center gap-2 text-[11px] text-[var(--color-text-muted)]">
             <button
               type="button"
-              onClick={() => onChangeFilters({ date: today })}
+              onClick={() =>
+                onChangeFilters({ date: today, from: "", to: "", granularity: "" })
+              }
               className="sess-link-btn text-[11px]"
             >
               今天
             </button>
             <button
               type="button"
-              onClick={() => onChangeFilters({ date: yesterday })}
+              onClick={() =>
+                onChangeFilters({ date: yesterday, from: "", to: "", granularity: "" })
+              }
               className="sess-link-btn text-[11px]"
             >
               昨天
             </button>
-            {filters.date ? (
+            {filters.date || filters.from || filters.to || filters.granularity ? (
               <button
                 type="button"
-                onClick={() => onChangeFilters({ date: "" })}
+                onClick={() =>
+                  onChangeFilters({ date: "", from: "", to: "", granularity: "" })
+                }
                 className="sess-link-btn text-[11px]"
               >
                 清除

@@ -41,10 +41,16 @@ import "./stats.css";
  */
 export function StatsPage() {
   const { state, navigate, setQueryParams } = useRouter();
-  const { pendingDraftsCount, openUploadDrawer } = useShell();
+  const { capabilities, pendingDraftsCount, openUploadDrawer } = useShell();
 
   const granularity: StatsGranularity = parseGranularity(state.query.granularity);
-  const requestTimezone = useMemo(() => resolveBrowserTimezone(), []);
+  const requestTimezone = useMemo(() => {
+    const serverTz = (capabilities?.timezone ?? "").trim();
+    if (serverTz && serverTz.toLowerCase() !== "local") {
+      return serverTz;
+    }
+    return resolveBrowserTimezone();
+  }, [capabilities?.timezone]);
   const [dimTab, setDimTab] = useState<StatsDimensionTab>("source_app");
   const [stats, setStats] = useState<VoiceStatsOutput | null>(null);
   const [windowSessions, setWindowSessions] = useState<SessionSummary[]>([]);
@@ -138,11 +144,16 @@ export function StatsPage() {
   // Display the exact timezone used for GET /api/v1/stats aggregation.
   const tzReadable = formatTimezoneReadable(requestTimezone);
   const granLabel = getGranularityLabel(granularity);
+  // Keep drilldowns and trend buckets atomically tied to the currently loaded `stats`
+  // response so switching periods never pairs a new granularity with an older [from, to].
+  const loadedGranularity: StatsGranularity = stats
+    ? parseGranularity(stats.period)
+    : granularity;
 
   const trendBuckets = useMemo(() => {
     if (!stats) return [];
-    return buildTrendBuckets(granularity, stats.from, stats.to, windowSessions);
-  }, [granularity, stats, windowSessions]);
+    return buildTrendBuckets(loadedGranularity, stats.from, stats.to, windowSessions);
+  }, [loadedGranularity, stats, windowSessions]);
 
   const trendSummary = useMemo(() => {
     if (trendBuckets.length === 0) {
@@ -664,7 +675,10 @@ export function StatsPage() {
                         className="st-dim-row"
                         onClick={() =>
                           void navigate(
-                            buildDrilldownTarget(row.param, row.rawKey, granularity),
+                            buildDrilldownTarget(row.param, row.rawKey, loadedGranularity, {
+                              from: stats.from,
+                              to: stats.to,
+                            }),
                           )
                         }
                       >
@@ -692,7 +706,12 @@ export function StatsPage() {
                       type="button"
                       className="st-kind-card"
                       onClick={() =>
-                        void navigate(buildDrilldownTarget("kind", kindKey, granularity))
+                        void navigate(
+                          buildDrilldownTarget("kind", kindKey, loadedGranularity, {
+                            from: stats.from,
+                            to: stats.to,
+                          }),
+                        )
                       }
                     >
                       <div className="st-kind-label">{formatKindLabel(kindKey)}</div>
@@ -720,7 +739,12 @@ export function StatsPage() {
                       type="button"
                       className="st-tag-btn"
                       onClick={() =>
-                        void navigate(buildDrilldownTarget("tag", t.tag, granularity))
+                        void navigate(
+                          buildDrilldownTarget("tag", t.tag, loadedGranularity, {
+                            from: stats.from,
+                            to: stats.to,
+                          }),
+                        )
                       }
                     >
                       <span>#{t.tag}</span>

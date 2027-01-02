@@ -384,6 +384,7 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		To:                     q.Get("to"),
 		SourceType:             q.Get("source_type"),
 		SourceApp:              q.Get("source_app"),
+		Speaker:                q.Get("speaker"),
 		Kind:                   q.Get("kind"),
 		IncludeNoise:           includeNoise,
 		IncludeDuplicates:      includeDuplicates,

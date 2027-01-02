@@ -334,11 +334,7 @@ export function AppShell({ children }: AppShellProps) {
                 title="筛选条件"
                 aria-label="筛选条件"
                 aria-pressed={railFilterOpen}
-                onClick={() => {
-                  const next = !railFilterOpen;
-                  setRailFilterOpen(next);
-                  notify.info(next ? "已展开筛选条件（Phase 1 将提供日期/来源/标签筛选）" : "已收起筛选条件");
-                }}
+                onClick={() => setRailFilterOpen(!railFilterOpen)}
                 className={cn(
                   "inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-[6px] border-0 transition-colors duration-150 cursor-pointer",
                   railFilterOpen
@@ -637,6 +633,16 @@ export function AppShell({ children }: AppShellProps) {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            {railCollapsed ? (
+              <button
+                type="button"
+                onClick={openUploadDrawer}
+                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-full border-0 bg-[var(--color-accent)] px-3 text-xs font-medium text-white transition-colors duration-150 hover:bg-[var(--color-accent-hover)] cursor-pointer"
+              >
+                <Upload size={12} aria-hidden="true" />
+                <span>上传音频</span>
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => setCmdOpen(true)}

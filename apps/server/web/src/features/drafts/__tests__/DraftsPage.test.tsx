@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RailSlotProvider, ShellProvider, type ShellContextValue } from "@/app/shell-context";
@@ -447,5 +447,110 @@ describe("DraftsPage (Option B Master-Detail Workbench)", () => {
     } finally {
       URL.createObjectURL = origCreateObjectURL;
     }
+  });
+
+  it("ignores stale targeted session failure and focuses switched off-page session after response arrives (Codex P2-1 & P2-2)", async () => {
+    const baseDraft: DraftRecord = {
+      draft_id: "draft-other",
+      session_id: "s-other",
+      session_title: "会话 s-other",
+      edit_type: "update_title",
+      payload_json: JSON.stringify({ title: "新标题" }),
+      diff_preview: "旧标题 -> 新标题",
+      reason: "默认首屏草稿",
+      status: "pending_review",
+      source: "llm",
+      created_at: "2027-01-02T09:00:00+08:00",
+    };
+    const draftA: DraftRecord = {
+      ...baseDraft,
+      draft_id: "draft-a",
+      session_id: "s-a",
+      session_title: "会话 s-a",
+      reason: "定位会话 A 的草稿",
+    };
+    const draftB: DraftRecord = {
+      ...baseDraft,
+      draft_id: "draft-b",
+      session_id: "s-b",
+      session_title: "会话 s-b",
+      reason: "定位会话 B 的草稿",
+    };
+
+    let rejectOldTargetedA!: (err: Error) => void;
+    let resolveTargetedB!: (resp: Response) => void;
+    let targetedACalls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith("/api/v1/drafts?")) {
+          const qs = new URL(url, "http://localhost").searchParams;
+          const status = qs.get("status");
+          const sid = qs.get("session_id");
+          if (status === "pending_review" && sid === "s-a") {
+            targetedACalls += 1;
+            if (targetedACalls === 1) {
+              return new Promise<Response>((_, reject) => {
+                rejectOldTargetedA = reject;
+              });
+            }
+            return Promise.resolve(
+              new Response(JSON.stringify({ drafts: [draftA], total: 1 }), { status: 200 }),
+            );
+          }
+          if (status === "pending_review" && sid === "s-b") {
+            return new Promise<Response>((resolve) => {
+              resolveTargetedB = resolve;
+            });
+          }
+          if (status === "pending_review") {
+            return Promise.resolve(
+              new Response(JSON.stringify({ drafts: [baseDraft], total: 101 }), { status: 200 }),
+            );
+          }
+          return Promise.resolve(
+            new Response(JSON.stringify({ drafts: [], total: 0 }), { status: 200 }),
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+      }),
+    );
+
+    window.location.hash = "#/drafts?session_id=s-a";
+    renderDrafts(makeShellValue());
+
+    await waitFor(() => {
+      expect(typeof rejectOldTargetedA).toBe("function");
+    });
+
+    // Switch to s-b inside the same DraftsPage instance while s-a's targeted fetch is still pending.
+    act(() => {
+      window.location.hash = "#/drafts?session_id=s-b";
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+
+    await waitFor(() => {
+      expect(typeof resolveTargetedB).toBe("function");
+    });
+
+    expect(screen.getByTestId("drafts-session-focus-banner")).toHaveTextContent(
+      "正在定位关联会话草稿…",
+    );
+
+    // Resolve s-b first -> inspector must focus draft-b!
+    resolveTargetedB(new Response(JSON.stringify({ drafts: [draftB], total: 1 }), { status: 200 }));
+    await waitFor(() => {
+      expect(screen.getByText("定位会话 B 的草稿")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("drafts-session-focus-banner")).toHaveTextContent(
+      "已定位关联会话草稿（1 条）",
+    );
+
+    // Now the stale targeted request for s-a fails -> must NOT overwrite s-b with stale baseDraft!
+    rejectOldTargetedA(new Error("stale network failure"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByText("定位会话 B 的草稿")).toBeInTheDocument();
   });
 });

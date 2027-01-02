@@ -320,7 +320,7 @@ CREATE TABLE IF NOT EXISTS voiceprint_attempts (
 
 ### 3.9 配置、HTTP API 与 Web 管理台集成（无服务端 CLI）
 
-因服务端保持纯启停进程（无服务端查询/运维 CLI），声纹的日常审阅、聚类认领、底库治理与换模型回填全部收口在静态配置 + HTTP API + 内嵌 Web 管理台（[index.html](../apps/server/internal/web/static/index.html) / [app.js](../apps/server/internal/web/static/app.js)）：
+因服务端保持纯启停进程（无服务端查询/运维 CLI），声纹的日常审阅、聚类认领、底库治理与换模型回填全部收口在静态配置 + HTTP API + 内嵌 Web 管理台（[apps/server/web/src/features/speakers/](../apps/server/web/src/features/speakers/) 与 [apps/server/web/src/features/drafts/](../apps/server/web/src/features/drafts/)）：
 
 * **静态配置（`config.yaml`）**：统一本地 `onnx`（`bin`、`vad_model`、`speaker_model`、`threads`，留空自动探测 `/usr/local/bin/heard-onnx-helper` / `PATH` 与 `/models`）与 `voiceprint` 配置段（`mode: auto|cli|http|disabled`、`endpoint`、`model_id`、`high_threshold`、`low_threshold`、`margin`、`auto_bind_self`、`max_samples_per_speaker`、`timeout`）。
 * **核心 HTTP API**：

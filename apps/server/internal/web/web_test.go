@@ -1405,3 +1405,98 @@ func TestHandleGetStatsTimezoneAndRollingWindows(t *testing.T) {
 		t.Fatalf("unexpected legacy calendar month stats: %+v", outCalMonth)
 	}
 }
+
+func TestListSessionsSpeakerAndUnknownSourceAppFilters(t *testing.T) {
+	fx := newTestFixture(t)
+	ctx := t.Context()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	st := now.Add(-2 * time.Hour).Format(time.RFC3339)
+	et := now.Add(-time.Hour).Format(time.RFC3339)
+
+	// Seed a speaker profile & bind it to sess-1 (display_name) and sess-2 (empty source_app),
+	// plus a third session with literal 'unknown' source_app and a self-marked single-track speaker.
+	if _, err := fx.store.Writer().ExecContext(ctx, `
+		INSERT INTO speakers (id, display_name, is_self, created_at, updated_at)
+		VALUES
+			('spk-profile-self', '本人测试', 1, ?, ?),
+			('spk-profile-lin', '林致远', 0, ?, ?)
+	`, st, st, st, st); err != nil {
+		t.Fatalf("seed speakers: %v", err)
+	}
+	if _, err := fx.store.Writer().ExecContext(ctx, `
+		UPDATE session_speakers SET speaker_id = 'spk-profile-lin', display_name = '林致远'
+		WHERE session_id = 'sess-1' AND speaker_label = 'spk_1'
+	`); err != nil {
+		t.Fatalf("bind speaker on sess-1: %v", err)
+	}
+	if _, err := fx.store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, summary, key_conclusions_json, tags_json, created_at, updated_at)
+		VALUES ('sess-3', '未标注应用访谈', 'offline_bean', 'unknown', ?, ?, 1800000, 'done', '录音豆访谈。', '[]', '[]', ?, ?)
+	`, st, et, st, st); err != nil {
+		t.Fatalf("seed sess-3: %v", err)
+	}
+	if _, err := fx.store.Writer().ExecContext(ctx, `
+		INSERT INTO session_speakers (session_id, speaker_label, speaker_id, display_name, talk_duration_ms, turn_count, talk_ratio, updated_at)
+		VALUES ('sess-3', 'spk_0', 'spk-profile-self', '本人测试', 900000, 3, 1.0, ?)
+	`, st); err != nil {
+		t.Fatalf("seed sess-3 self speaker: %v", err)
+	}
+
+	doList := func(query string) service.ListSessionsOutput {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fx.ts.URL+"/api/v1/sessions?"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+fx.token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/v1/sessions?%s: %v", query, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/v1/sessions?%s status = %d: %s", query, resp.StatusCode, raw)
+		}
+		var out service.ListSessionsOutput
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal sessions: %v", err)
+		}
+		return out
+	}
+
+	// 1. source_app=unknown matches both empty source_app (sess-2) and literal 'unknown' (sess-3), excluding feishu (sess-1).
+	unknownOut := doList("source_app=unknown")
+	if len(unknownOut.Sessions) != 2 {
+		t.Fatalf("source_app=unknown got %d sessions (%+v), want 2", len(unknownOut.Sessions), unknownOut.Sessions)
+	}
+	for _, s := range unknownOut.Sessions {
+		if s.SessionID == "sess-1" {
+			t.Fatalf("source_app=unknown unexpectedly returned feishu sess-1")
+		}
+	}
+
+	// 2. speaker filter by display_name, speaker_id, and speaker_label all match sess-1.
+	for _, q := range []string{
+		"speaker=" + url.QueryEscape("林致远"),
+		"speaker=spk-profile-lin",
+		"speaker=spk_1",
+	} {
+		out := doList(q)
+		if len(out.Sessions) != 1 || out.Sessions[0].SessionID != "sess-1" {
+			t.Fatalf("GET /api/v1/sessions?%s = %+v, want [sess-1]", q, out.Sessions)
+		}
+	}
+
+	// 3. speaker=我 and speaker=[我] match both dual-track [我] (sess-1) and single-track is_self=1 (sess-3).
+	for _, selfQ := range []string{"speaker=" + url.QueryEscape("我"), "speaker=" + url.QueryEscape("[我]")} {
+		out := doList(selfQ)
+		if len(out.Sessions) != 2 {
+			t.Fatalf("GET /api/v1/sessions?%s got %d sessions (%+v), want 2 (sess-1, sess-3)", selfQ, len(out.Sessions), out.Sessions)
+		}
+	}
+
+	// 4. Combining from/to window with source_app=unknown isolates sess-3 only.
+	fromToOut := doList("source_app=unknown&from=" + url.QueryEscape(st) + "&to=" + url.QueryEscape(et))
+	if len(fromToOut.Sessions) != 1 || fromToOut.Sessions[0].SessionID != "sess-3" {
+		t.Fatalf("from/to + source_app=unknown = %+v, want [sess-3]", fromToOut.Sessions)
+	}
+}

@@ -136,6 +136,8 @@ function AuthenticatedWorkspace({
       {
         authenticated: true,
         route: state.route,
+        sessionId: state.sessionId,
+        query: state.query,
         hash: state.hash,
         railTab,
         railCollapsed,
@@ -149,7 +151,17 @@ function AuthenticatedWorkspace({
       },
       navigate,
     );
-  }, [capabilities, navigate, pendingDraftsCount, railCollapsed, railTab, state.hash, state.route]);
+  }, [
+    capabilities,
+    navigate,
+    pendingDraftsCount,
+    railCollapsed,
+    railTab,
+    state.hash,
+    state.query,
+    state.route,
+    state.sessionId,
+  ]);
 
   const shellValue = useMemo<ShellContextValue>(
     () => ({
@@ -288,6 +300,8 @@ function AppRoot() {
       {
         authenticated: false,
         route: state.route,
+        sessionId: state.sessionId,
+        query: state.query,
         hash: state.hash,
         railTab: "memories",
         railCollapsed: false,
@@ -299,7 +313,7 @@ function AppRoot() {
       },
       navigate,
     );
-  }, [authStatus, navigate, state.hash, state.route]);
+  }, [authStatus, navigate, state.hash, state.query, state.route, state.sessionId]);
 
   if (authStatus === "checking") {
     return (

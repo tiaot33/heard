@@ -134,6 +134,9 @@ export interface SessionFilters {
   speaker: string;
   tag: string;
   date: string;
+  from: string;
+  to: string;
+  granularity: string;
   include_noise: boolean;
   include_duplicates: boolean;
   include_not_participated: boolean;

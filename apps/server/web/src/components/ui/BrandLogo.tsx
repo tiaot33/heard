@@ -8,7 +8,7 @@ export interface BrandLogoProps {
 
 /**
  * Official heard application emblem (cassette deck + REC crimson dot),
- * matching apps/server/internal/web/static/favicon.svg.
+ * matching apps/server/web/public/favicon.svg.
  */
 export function BrandLogo({ size = 24, className }: BrandLogoProps) {
   const uid = useId().replace(/:/g, "");

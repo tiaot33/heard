@@ -522,6 +522,7 @@ export function SettingsPage() {
                       <input
                         id="settings-seed-key"
                         data-testid="input-seed-api-key"
+                        data-agent-secret=""
                         className="settings-input font-mono-code"
                         type="password"
                         autoComplete="new-password"
@@ -655,6 +656,7 @@ export function SettingsPage() {
                       <input
                         id="settings-local-key"
                         data-testid="input-local-infer-api-key"
+                        data-agent-secret=""
                         className="settings-input font-mono-code"
                         type="password"
                         autoComplete="new-password"
@@ -876,6 +878,7 @@ export function SettingsPage() {
               <input
                 id="settings-llm-key"
                 data-testid="input-llm-api-key"
+                data-agent-secret=""
                 className="settings-input font-mono-code"
                 type="password"
                 autoComplete="new-password"
@@ -1218,6 +1221,7 @@ export function SettingsPage() {
                       <input
                         id="settings-corr-key"
                         data-testid="input-correction-api-key"
+                        data-agent-secret=""
                         className="settings-input font-mono-code"
                         type="password"
                         autoComplete="new-password"

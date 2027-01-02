@@ -5,6 +5,7 @@ import { Toaster } from "@/components/ui";
 import { clearStoredToken, saveStoredToken } from "@/lib/api";
 import { RouterProvider } from "@/lib/router";
 import type { OpsSubtab } from "@/lib/types";
+import { formatJobType } from "../ops-format";
 import { OpsPage } from "../OpsPage";
 
 interface FetchRecord {
@@ -645,5 +646,13 @@ describe("OpsPage (#133)", () => {
 
     await screen.findByText(/1\.0 MB · 6 文件/);
     expect(postSwitchUrls.some((u) => u.includes("/api/v1/jobs"))).toBe(false);
+  });
+
+  it("localizes recorrect and stage rerun job types to Chinese without leaking raw English enum", () => {
+    expect(formatJobType("recorrect")).toBe("重跑精校");
+    expect(formatJobType("rerun_correct")).toBe("重跑精校");
+    expect(formatJobType("resummarize")).toBe("重算纪要");
+    expect(formatJobType("reembed")).toBe("向量索引");
+    expect(formatJobType("transcribe")).toBe("转写与纪要");
   });
 });

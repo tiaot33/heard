@@ -157,9 +157,15 @@ export function SessionsPage({ sessionId }: SessionsPageProps) {
   const updateFilters = useCallback(
     (patch: Partial<SessionFilters>) => {
       setFilters((prev) => {
-        const next: SessionFilters = { ...prev, ...patch };
-        if (patch.q !== undefined && patch.q !== railSearch) {
-          setRailSearch(patch.q);
+        const normalizedPatch: Partial<SessionFilters> = { ...patch };
+        if (normalizedPatch.date) {
+          if (normalizedPatch.from === undefined) normalizedPatch.from = "";
+          if (normalizedPatch.to === undefined) normalizedPatch.to = "";
+          if (normalizedPatch.granularity === undefined) normalizedPatch.granularity = "";
+        }
+        const next: SessionFilters = { ...prev, ...normalizedPatch };
+        if (normalizedPatch.q !== undefined && normalizedPatch.q !== railSearch) {
+          setRailSearch(normalizedPatch.q);
         }
         void setQueryParams(filtersToQueryParams(next), { replace: true });
         return next;
@@ -1186,6 +1192,7 @@ export function SessionsPage({ sessionId }: SessionsPageProps) {
         selectedSessionId={activeSessionId}
         highlightSeq={highlightSeq}
         filters={filters}
+        speakers={speakersDirectory}
         filterOpen={railFilterOpen}
         activeDetail={detail}
         railOpsOpen={railOpsOpen}
@@ -1215,6 +1222,7 @@ export function SessionsPage({ sessionId }: SessionsPageProps) {
       activeSessionId,
       highlightSeq,
       filters,
+      speakersDirectory,
       railFilterOpen,
       detail,
       railOpsOpen,
@@ -1335,6 +1343,7 @@ export function SessionsPage({ sessionId }: SessionsPageProps) {
             loadingMore={loadingMore}
             hasMore={hasMore}
             filters={filters}
+            speakers={speakersDirectory}
             onOpenFilterDrawer={() => setRailFilterOpen(true)}
             onChangeFilters={updateFilters}
             onResetFilters={resetFilters}
@@ -1370,7 +1379,9 @@ export function SessionsPage({ sessionId }: SessionsPageProps) {
                 query: filtersToQueryParams(filters),
               })
             }
-            onOpenDrafts={() => void navigate({ route: "drafts" })}
+            onOpenDrafts={() =>
+              void navigate({ route: "drafts", query: { session_id: detail.session_id } })
+            }
             onRefresh={() => void reloadActiveSession()}
             onRerunCorrect={() => setRerunCorrectConfirmOpen(true)}
             onRerunSummarize={() => void handleRerunSummarize()}
@@ -1411,7 +1422,9 @@ export function SessionsPage({ sessionId }: SessionsPageProps) {
               <SessionHeader
                 detail={detail}
                 onEdit={() => setEditDialogOpen(true)}
-                onOpenDrafts={() => void navigate({ route: "drafts" })}
+                onOpenDrafts={() =>
+              void navigate({ route: "drafts", query: { session_id: detail.session_id } })
+            }
                 onRefresh={() => void reloadActiveSession()}
                 onRerunCorrect={() => setRerunCorrectConfirmOpen(true)}
                 onRerunSummarize={() => void handleRerunSummarize()}
