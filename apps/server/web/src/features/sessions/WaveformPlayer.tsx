@@ -121,7 +121,17 @@ export function WaveformPlayer({
     const controller = new AbortController();
     setDecoding(true);
 
-    void decodeAudioWaveformPeaks(audioUrl, { signal: controller.signal })
+    void decodeAudioWaveformPeaks(audioUrl, {
+      signal: controller.signal,
+      durationMs: selectedAsset?.duration_ms,
+      sampleRateHz: selectedAsset?.sample_rate_hz,
+      channels:
+        selectedAsset?.channel_layout === "dual_me_remote" ||
+        selectedAsset?.channel_layout === "stereo_mixed" ||
+        dualTrack
+          ? 2
+          : 1,
+    })
       .then((peaks) => {
         if (!controller.signal.aborted) {
           setDecodedPeaks(peaks);

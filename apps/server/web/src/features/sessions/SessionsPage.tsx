@@ -424,9 +424,12 @@ export function SessionsPage({ sessionId }: SessionsPageProps) {
 
     const detailGen = ++detailGenRef.current;
     const transcriptGen = ++transcriptGenRef.current;
-    const controller = new AbortController();
-    detailAbortRef.current = controller;
-    transcriptAbortRef.current = controller;
+    // Keep separate AbortControllers so locating a search hit only cancels the
+    // initial transcript fetch and never aborts the session detail request.
+    const detailController = new AbortController();
+    const transcriptController = new AbortController();
+    detailAbortRef.current = detailController;
+    transcriptAbortRef.current = transcriptController;
 
     // Immediately clear stale session state so failed loads can never edit the previous session.
     setDetail(null);
@@ -465,17 +468,14 @@ export function SessionsPage({ sessionId }: SessionsPageProps) {
 
     const transcriptReq = pendingTarget
       ? pendingTarget.seq !== null
-        ? { fromSeq: pendingTarget.seq, includeRawSources: true, signal: controller.signal }
-        : { fromMs: pendingTarget.startMs, includeRawSources: true, signal: controller.signal }
-      : { page: 1, includeRawSources: true, signal: controller.signal };
+        ? { fromSeq: pendingTarget.seq, includeRawSources: true, signal: transcriptController.signal }
+        : { fromMs: pendingTarget.startMs, includeRawSources: true, signal: transcriptController.signal }
+      : { page: 1, includeRawSources: true, signal: transcriptController.signal };
 
-    void Promise.all([
-      fetchSessionDetail(activeSessionId, controller.signal),
-      fetchTranscriptPage(activeSessionId, transcriptReq),
-    ])
-      .then(([detailRes, transcriptRes]) => {
+    void fetchSessionDetail(activeSessionId, detailController.signal)
+      .then((detailRes) => {
         if (
-          controller.signal.aborted ||
+          detailController.signal.aborted ||
           detailGen !== detailGenRef.current ||
           activeSessionIdRef.current !== activeSessionId
         ) {
@@ -483,17 +483,65 @@ export function SessionsPage({ sessionId }: SessionsPageProps) {
         }
         setDetail(detailRes);
         setDetailError("");
+        setTranscriptStartedAt((prev) => prev || detailRes.started_at || "");
+        setTranscriptTotalPages((prev) =>
+          Math.max(prev, detailRes.transcript_total_pages || 1),
+        );
         const tl = buildAudioAssetTimeline(detailRes);
+        if (pendingTarget) {
+          const targetChunk = findAudioAssetForSessionMs(tl, pendingTarget.startMs) ?? tl[0] ?? null;
+          if (targetChunk) {
+            setSelectedAssetId(targetChunk.assetId);
+            pendingSeekRef.current = {
+              assetId: targetChunk.assetId,
+              localSec: sessionMsToAssetLocalSec(targetChunk, pendingTarget.startMs),
+              sessionMs: pendingTarget.startMs,
+              autoplay: false,
+            };
+          }
+        } else {
+          const firstChunk = tl[0] ?? null;
+          setSelectedAssetId((prev) => prev || firstChunk?.assetId || "");
+        }
+        if (isJobActive(detailRes)) {
+          setPollingSessionId(activeSessionId);
+        }
+        setLoadingDetail(false);
+      })
+      .catch((err) => {
+        if (
+          (err instanceof DOMException && err.name === "AbortError") ||
+          detailGen !== detailGenRef.current
+        ) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : "加载会话详情失败";
+        setDetail(null);
+        setEntries([]);
+        setDetailError(msg);
+        setLoadingDetail(false);
+        notify.error(msg);
+      });
+
+    void fetchTranscriptPage(activeSessionId, transcriptReq)
+      .then((transcriptRes) => {
+        if (
+          transcriptController.signal.aborted ||
+          transcriptGen !== transcriptGenRef.current ||
+          activeSessionIdRef.current !== activeSessionId
+        ) {
+          return;
+        }
         const loadedEntries = transcriptRes.entries ?? [];
         setEntries(loadedEntries);
         setKeyPointAnchorEntries(loadedEntries);
         setRawSources(transcriptRes.raw_sources ?? {});
         setTranscriptVersion(transcriptRes.transcript_version ?? "");
-        setTranscriptStartedAt(transcriptRes.started_at || detailRes.started_at || "");
+        if (transcriptRes.started_at) {
+          setTranscriptStartedAt(transcriptRes.started_at);
+        }
         setTranscriptPage(transcriptRes.page || 1);
-        setTranscriptTotalPages(
-          Math.max(1, transcriptRes.total_pages || detailRes.transcript_total_pages || 1),
-        );
+        setTranscriptTotalPages(Math.max(1, transcriptRes.total_pages || 1));
 
         if (pendingTarget) {
           const targetEntry =
@@ -515,49 +563,29 @@ export function SessionsPage({ sessionId }: SessionsPageProps) {
             setHighlightSeq(pendingTarget.seq);
             setLocateNonce((n) => n + 1);
           }
-          const targetChunk = findAudioAssetForSessionMs(tl, resolvedMs) ?? tl[0] ?? null;
-          if (targetChunk) {
-            setSelectedAssetId(targetChunk.assetId);
-            pendingSeekRef.current = {
-              assetId: targetChunk.assetId,
-              localSec: sessionMsToAssetLocalSec(targetChunk, resolvedMs),
-              sessionMs: resolvedMs,
-              autoplay: false,
-            };
-          }
-        } else {
-          const firstChunk = tl[0] ?? null;
-          setSelectedAssetId(firstChunk?.assetId ?? "");
-          if (loadedEntries.length > 0) {
-            setHighlightSeq(loadedEntries[0].seq);
-          }
-        }
-
-        if (isJobActive(detailRes)) {
-          setPollingSessionId(activeSessionId);
-        }
-        setLoadingDetail(false);
-        if (transcriptGen === transcriptGenRef.current) {
-          setLoadingTranscript(false);
+        } else if (loadedEntries.length > 0) {
+          setHighlightSeq((prev) => (prev === null ? loadedEntries[0].seq : prev));
         }
       })
       .catch((err) => {
         if (
           (err instanceof DOMException && err.name === "AbortError") ||
-          detailGen !== detailGenRef.current
+          transcriptGen !== transcriptGenRef.current
         ) {
           return;
         }
-        const msg = err instanceof Error ? err.message : "加载会话详情失败";
-        setDetail(null);
-        setEntries([]);
-        setDetailError(msg);
-        setLoadingDetail(false);
-        setLoadingTranscript(false);
-        notify.error(msg);
+        notify.error(err instanceof Error ? err.message : "加载逐字稿失败");
+      })
+      .finally(() => {
+        if (transcriptGen === transcriptGenRef.current) {
+          setLoadingTranscript(false);
+        }
       });
 
-    return () => controller.abort();
+    return () => {
+      detailController.abort();
+      transcriptController.abort();
+    };
   }, [activeSessionId, detailRetryTick]);
 
   // Reload active session with strict generation + sessionId + AbortController protection.
@@ -568,24 +596,26 @@ export function SessionsPage({ sessionId }: SessionsPageProps) {
 
       detailAbortRef.current?.abort();
       transcriptAbortRef.current?.abort();
-      const controller = new AbortController();
-      detailAbortRef.current = controller;
-      transcriptAbortRef.current = controller;
+      const detailController = new AbortController();
+      const transcriptController = new AbortController();
+      detailAbortRef.current = detailController;
+      transcriptAbortRef.current = transcriptController;
       const detailGen = ++detailGenRef.current;
       const transcriptGen = ++transcriptGenRef.current;
 
+      setLoadingTranscript(true);
       try {
         const targetPage = pageOverride ?? transcriptPage;
         const [detailRes, transcriptRes] = await Promise.all([
-          fetchSessionDetail(targetId, controller.signal),
+          fetchSessionDetail(targetId, detailController.signal),
           fetchTranscriptPage(targetId, {
             page: targetPage,
             includeRawSources: true,
-            signal: controller.signal,
+            signal: transcriptController.signal,
           }),
         ]);
         if (
-          controller.signal.aborted ||
+          detailController.signal.aborted ||
           detailGen !== detailGenRef.current ||
           activeSessionIdRef.current !== targetId
         ) {
@@ -594,7 +624,10 @@ export function SessionsPage({ sessionId }: SessionsPageProps) {
         setDetail(detailRes);
         setDetailError("");
         const nextEntries = transcriptRes.entries ?? [];
-        if (transcriptGen === transcriptGenRef.current) {
+        if (
+          !transcriptController.signal.aborted &&
+          transcriptGen === transcriptGenRef.current
+        ) {
           setEntries(nextEntries);
           if ((transcriptRes.page || 1) === 1) {
             setKeyPointAnchorEntries(nextEntries);
@@ -622,6 +655,10 @@ export function SessionsPage({ sessionId }: SessionsPageProps) {
           return;
         }
         notify.error(err instanceof Error ? err.message : "刷新会话详情失败");
+      } finally {
+        if (transcriptGen === transcriptGenRef.current) {
+          setLoadingTranscript(false);
+        }
       }
     },
     [transcriptPage, refreshPendingDraftsCount],

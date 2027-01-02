@@ -24,6 +24,9 @@ export function EditSessionDialog({
   const [conclusionsText, setConclusionsText] = useState("");
   const [saving, setSaving] = useState(false);
 
+  // Initialize form draft only when opening the dialog or switching session_id,
+  // so 3s background polling refreshing `detail` never wipes unsaved user edits.
+  const detailSessionId = detail?.session_id ?? "";
   useEffect(() => {
     if (!open || !detail) return;
     setTitle(detail.title || "");
@@ -31,7 +34,7 @@ export function EditSessionDialog({
     setTagsText((detail.tags ?? []).join(", "));
     setSummary(detail.summary || "");
     setConclusionsText((detail.key_conclusions ?? []).join("\n"));
-  }, [open, detail]);
+  }, [open, detailSessionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function handleSave() {
     if (!detail || saving) return;

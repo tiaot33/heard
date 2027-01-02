@@ -579,7 +579,7 @@ describe("sessions pure helpers (filters, highlights, diffs, split, keypoints)",
       ),
     ).toBe(false);
 
-    // Short 24s 8kHz stereo WAV (~1.5MB PCM) is safe to decode
+    // Short 24s 8kHz stereo WAV (~9.2MB at 48kHz Float32) is safe to decode
     expect(
       shouldDecodeAudioAsset(
         {
@@ -599,6 +599,27 @@ describe("sessions pure helpers (filters, highlights, diffs, split, keypoints)",
         true,
       ),
     ).toBe(true);
+
+    // 10-minute 16kHz mono WAV (~19.2MB file -> ~115.2MB Float32 at 48kHz AudioContext) MUST skip decode
+    expect(
+      shouldDecodeAudioAsset(
+        {
+          asset_id: "long-16k-wav",
+          chunk_index: 0,
+          role: "primary",
+          source_type: "offline_bean",
+          channel_layout: "mono_mixed",
+          sample_rate_hz: 16000,
+          codec: "wav",
+          started_at: "",
+          ended_at: "",
+          duration_ms: 600_000,
+          byte_size: 19_200_000,
+          original_filename: "ten-min-16k.wav",
+        },
+        false,
+      ),
+    ).toBe(false);
   });
 
   it("counts only mode-supported filters honestly", () => {
@@ -1145,5 +1166,148 @@ describe("SessionsPage Option D workbench interactions", () => {
       expect(timeline).not.toHaveTextContent("过期分页会话");
       expect(screen.queryByRole("button", { name: "加载更多会话" })).not.toBeInTheDocument();
     });
+  });
+
+  it("does not abort in-flight initial detail when clicking a search hit before detail resolves", async () => {
+    window.location.hash = `#/sessions/${DUAL_SESSION_ID}?q=${encodeURIComponent("声纹")}`;
+    let resolveDetail: ((r: Response) => void) | null = null;
+    let detailAborted = false;
+
+    installSessionsMock();
+    const baseFetch = globalThis.fetch as typeof fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === `/api/v1/sessions/${DUAL_SESSION_ID}`) {
+          return new Promise<Response>((resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              detailAborted = true;
+              reject(new DOMException("Aborted", "AbortError"));
+            });
+            resolveDetail = resolve;
+          });
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Search hits arrive while detail request is still pending
+    const searchBox = await screen.findByTestId("rail-search-results");
+    await waitFor(() => {
+      expect(searchBox).toHaveTextContent("命中 1 条");
+      expect(resolveDetail).not.toBeNull();
+    });
+
+    // Click the first search hit before initial detail completes
+    await user.click(within(searchBox).getByRole("button", { name: /声纹阈值/ }));
+    expect(detailAborted).toBe(false);
+
+    // Resolve initial detail -> workbench MUST render cleanly (not stuck loading)
+    resolveDetail!(new Response(JSON.stringify(DUAL_DETAIL), { status: 200 }));
+    expect(await screen.findByTestId("desktop-session-workbench")).toBeInTheDocument();
+  });
+
+  it("clears loadingTranscript when manual refresh supersedes an in-flight transcript page request", async () => {
+    let page2Aborted = false;
+    const multiPage1: TranscriptPageFull = {
+      ...DUAL_TRANSCRIPT,
+      page: 1,
+      total_pages: 2,
+      has_more: true,
+    };
+
+    installSessionsMock();
+    const baseFetch = globalThis.fetch as typeof fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith(`/api/v1/sessions/${DUAL_SESSION_ID}/transcript?`)) {
+          if (url.includes("page=2")) {
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => {
+                page2Aborted = true;
+                reject(new DOMException("Aborted", "AbortError"));
+              });
+            });
+          }
+          return Promise.resolve(new Response(JSON.stringify(multiPage1), { status: 200 }));
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    const pagination = await screen.findByTestId("transcript-pagination");
+    const nextBtn = within(pagination).getByRole("button", { name: /下一页/ });
+    await user.click(nextBtn);
+    expect(nextBtn).toBeDisabled();
+
+    // Trigger manual refresh via overflow menu while page=2 is in-flight
+    await user.click(screen.getByRole("button", { name: "更多操作" }));
+    const refreshItem = await screen.findByText(/刷新详情与逐字稿/);
+    fireEvent.click(refreshItem);
+
+    await waitFor(() => {
+      expect(page2Aborted).toBe(true);
+      expect(within(screen.getByTestId("transcript-pagination")).getByRole("button", { name: /下一页/ })).not.toBeDisabled();
+    });
+  });
+
+  it("preserves unsaved EditSessionDialog inputs when background polling refreshes detail", async () => {
+    let detailCalls = 0;
+    installSessionsMock();
+    const baseFetch = globalThis.fetch as typeof fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === `/api/v1/sessions/${DUAL_SESSION_ID}`) {
+          detailCalls += 1;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                ...DUAL_DETAIL,
+                status: "processing",
+                job: {
+                  job_id: "job-1",
+                  job_type: "rerun_summarize",
+                  status: "processing",
+                  stage: "summarize",
+                  attempts: 1,
+                  max_attempts: 3,
+                },
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByTestId("desktop-session-workbench")).toBeInTheDocument();
+
+    // Open EditSessionDialog and type an unsaved title
+    await user.click(screen.getByRole("button", { name: "编辑" }));
+    const titleInput = (await screen.findByLabelText("标题")) as HTMLInputElement;
+    fireEvent.change(titleInput, { target: { value: "用户正在编辑的新标题" } });
+    expect(titleInput.value).toBe("用户正在编辑的新标题");
+
+    // Wait for at least one 3s background poll cycle to refresh `detail`
+    await waitFor(
+      () => {
+        expect(detailCalls).toBeGreaterThanOrEqual(2);
+      },
+      { timeout: 5000 },
+    );
+    expect(titleInput.value).toBe("用户正在编辑的新标题");
   });
 });

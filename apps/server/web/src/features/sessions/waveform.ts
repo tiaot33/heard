@@ -21,19 +21,28 @@ export const MAX_DECODED_PCM_BYTES = 64 * 1024 * 1024;
 const UNKNOWN_DURATION_MAX_RAW_BYTES = 8 * 1024 * 1024;
 const DEFAULT_PEAK_BINS = 320;
 
+export const DEFAULT_CONTEXT_SAMPLE_RATE = 48_000;
+
 export function estimateDecodedPcmBytes(params: {
   durationMs?: number;
   sampleRateHz?: number;
+  contextSampleRateHz?: number;
   channels?: number;
   codec?: string;
   byteSize?: number;
 }): number {
   const durationMs = Number(params.durationMs) || 0;
   const channels = Math.max(1, Number(params.channels) || 1);
-  const sampleRate =
-    Number(params.sampleRateHz) > 0 ? Math.max(8000, Number(params.sampleRateHz)) : 48_000;
+  // Web Audio `decodeAudioData` resamples low-rate inputs (e.g. 8kHz/16kHz WAV)
+  // up to the hardware `AudioContext.sampleRate` (typically 48kHz).
+  const decodeRate = Math.max(
+    Number(params.contextSampleRateHz) > 0
+      ? Number(params.contextSampleRateHz)
+      : DEFAULT_CONTEXT_SAMPLE_RATE,
+    Number(params.sampleRateHz) || 0,
+  );
   if (durationMs > 0) {
-    return Math.ceil((durationMs / 1000) * sampleRate * channels * 4);
+    return Math.ceil((durationMs / 1000) * decodeRate * channels * 4);
   }
   const codec = (params.codec || "").toLowerCase();
   const isCompressed =
@@ -43,8 +52,12 @@ export function estimateDecodedPcmBytes(params: {
   if (isCompressed || byteSize > UNKNOWN_DURATION_MAX_RAW_BYTES || byteSize === 0) {
     return Number.POSITIVE_INFINITY;
   }
-  // Uncompressed 16-bit PCM WAV expands 2x to Float32.
-  return byteSize * 2;
+  // Low-rate 16-bit PCM WAV (e.g. 16kHz) expands up to 6x when resampled to 48kHz Float32.
+  const rateScale = Math.max(
+    1,
+    decodeRate / Math.max(8000, Number(params.sampleRateHz) || 16_000),
+  );
+  return Math.ceil(byteSize * 2 * rateScale);
 }
 
 export function shouldDecodeAudioAsset(
@@ -209,6 +222,9 @@ export async function decodeAudioWaveformPeaks(
     signal?: AbortSignal;
     bins?: number;
     maxBytes?: number;
+    durationMs?: number;
+    channels?: number;
+    sampleRateHz?: number;
   } = {},
 ): Promise<DecodedWaveformPeaks | null> {
   const AudioCtx =
@@ -239,6 +255,17 @@ export async function decodeAudioWaveformPeaks(
 
   const ctx = new AudioCtx();
   try {
+    if (options.durationMs && options.durationMs > 0) {
+      const actualEst = estimateDecodedPcmBytes({
+        durationMs: options.durationMs,
+        sampleRateHz: options.sampleRateHz,
+        contextSampleRateHz: ctx.sampleRate || DEFAULT_CONTEXT_SAMPLE_RATE,
+        channels: options.channels || 1,
+      });
+      if (actualEst > MAX_DECODED_PCM_BYTES) {
+        return null;
+      }
+    }
     const audioBuffer = await ctx.decodeAudioData(buffer.slice(0));
     if (options.signal?.aborted) return null;
     const bins = options.bins ?? DEFAULT_PEAK_BINS;
