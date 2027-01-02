@@ -141,25 +141,44 @@ export function EditorialBento({
             <ol className="sess-points-list">
               {keyPoints.map((kp) => {
                 const isActive = kp.index === activeKeyPointIndex;
+                const hasAnchor = kp.ms !== null;
                 return (
                   <li key={kp.num} className="sess-point-wrap">
-                    <button
-                      type="button"
-                      data-active={isActive ? "true" : "false"}
-                      data-testid={`bento-kp-${kp.num}`}
-                      title="点击跳播至该关键点"
-                      onClick={() => onSelectKeyPoint(kp)}
-                      className="sess-point-item"
-                    >
-                      <span className="sess-point-num tabular-nums">{kp.num}</span>
-                      <span className="min-w-0">
-                        {kp.lead ? (
-                          <span className="font-semibold text-[var(--color-text)]">{kp.lead}</span>
-                        ) : null}
-                        {kp.body}
-                      </span>
-                      <span className="sess-point-time tabular-nums">{formatMMSS(kp.ms)}</span>
-                    </button>
+                    {hasAnchor ? (
+                      <button
+                        type="button"
+                        data-active={isActive ? "true" : "false"}
+                        data-testid={`bento-kp-${kp.num}`}
+                        title="点击跳播至该关键点"
+                        onClick={() => onSelectKeyPoint(kp)}
+                        className="sess-point-item"
+                      >
+                        <span className="sess-point-num tabular-nums">{kp.num}</span>
+                        <span className="min-w-0">
+                          {kp.lead ? (
+                            <span className="font-semibold text-[var(--color-text)]">{kp.lead}</span>
+                          ) : null}
+                          {kp.body}
+                        </span>
+                        <span className="sess-point-time tabular-nums">
+                          {formatMMSS(kp.ms ?? 0)}
+                        </span>
+                      </button>
+                    ) : (
+                      <div
+                        data-testid={`bento-kp-${kp.num}`}
+                        className="sess-point-item cursor-default hover:bg-transparent"
+                      >
+                        <span className="sess-point-num tabular-nums">{kp.num}</span>
+                        <span className="min-w-0">
+                          {kp.lead ? (
+                            <span className="font-semibold text-[var(--color-text)]">{kp.lead}</span>
+                          ) : null}
+                          {kp.body}
+                        </span>
+                        <span className="sess-point-time" />
+                      </div>
+                    )}
                   </li>
                 );
               })}

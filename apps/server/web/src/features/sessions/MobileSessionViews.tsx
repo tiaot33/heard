@@ -76,8 +76,8 @@ export function MobileListView({
 }: MobileListViewProps) {
   const today = getTodayDateKey();
   const yesterday = getYesterdayDateKey();
-  const activeCount = countActiveFilters(filters);
-  const chips = buildActiveFilterChips(filters);
+  const activeCount = countActiveFilters(filters, searchMode);
+  const chips = buildActiveFilterChips(filters, searchMode);
 
   const grouped: Array<{ label: string; items: SessionSummary[] }> = [];
   for (const s of sessions) {
@@ -316,6 +316,7 @@ export interface MobileDetailViewProps {
   showAllDiffs: boolean;
   onBack: () => void;
   onOpenDrafts: () => void;
+  onRefresh: () => void;
   onRerunCorrect: () => void;
   onRerunSummarize: () => void;
   onRestoreRaw: () => void;
@@ -353,6 +354,7 @@ export function MobileDetailView({
   showAllDiffs,
   onBack,
   onOpenDrafts,
+  onRefresh,
   onRerunCorrect,
   onRerunSummarize,
   onRestoreRaw,
@@ -370,6 +372,7 @@ export function MobileDetailView({
   const [summaryOpen, setSummaryOpen] = useState(true);
   const [opsOpen, setOpsOpen] = useState(false);
   const scrubRef = useRef<HTMLDivElement | null>(null);
+  const draggingRef = useRef(false);
 
   const safeDur = Math.max(1, durationMs || detail.duration_ms || 1);
   const pct = Math.max(0, Math.min(100, (currentMs / safeDur) * 100));
@@ -382,6 +385,7 @@ export function MobileDetailView({
   const hasOps = refTotal > 0 || echoCount > 0 || dups.length > 0;
 
   const menuItems = buildOverflowMenuItems(detail, {
+    onRefresh,
     onRerunCorrect,
     onRerunSummarize,
     onRestoreRaw,
@@ -637,7 +641,44 @@ export function MobileDetailView({
                   aria-valuemin={0}
                   aria-valuemax={safeDur}
                   aria-valuenow={Math.round(currentMs)}
-                  onPointerDown={(e) => handleScrubPointer(e.clientX)}
+                  data-testid="mobile-scrub-bar"
+                  onPointerDown={(e) => {
+                    draggingRef.current = true;
+                    if (e.currentTarget.setPointerCapture) {
+                      try {
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                      } catch {
+                        // Synthetic events may lack active pointer capture state.
+                      }
+                    }
+                    handleScrubPointer(e.clientX);
+                  }}
+                  onPointerMove={(e) => {
+                    if (!draggingRef.current) return;
+                    handleScrubPointer(e.clientX);
+                  }}
+                  onPointerUp={(e) => {
+                    draggingRef.current = false;
+                    if (e.currentTarget.releasePointerCapture) {
+                      try {
+                        e.currentTarget.releasePointerCapture(e.pointerId);
+                      } catch {
+                        // Ignore capture release mismatch.
+                      }
+                    }
+                  }}
+                  onPointerCancel={() => {
+                    draggingRef.current = false;
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowLeft") {
+                      e.preventDefault();
+                      onSkipSeconds(-5);
+                    } else if (e.key === "ArrowRight") {
+                      e.preventDefault();
+                      onSkipSeconds(5);
+                    }
+                  }}
                   className="sess-mob-scrub-track"
                 >
                   <div className="sess-mob-scrub-rail">
@@ -657,6 +698,54 @@ export function MobileDetailView({
           </div>
         </>
       ) : null}
+    </div>
+  );
+}
+
+export function MobileDetailStatusView({
+  loading,
+  error,
+  onBack,
+  onRetry,
+}: {
+  loading: boolean;
+  error: string;
+  onBack: () => void;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="sess-mob-detail-shell md:hidden" data-testid="mobile-detail-status">
+      <header className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-[var(--color-separator)] bg-[var(--color-canvas)] px-2.5">
+        <button
+          type="button"
+          onClick={onBack}
+          data-testid="mobile-back-btn"
+          className="inline-flex h-9 items-center gap-0.5 rounded-[var(--radius-sm)] border-0 bg-transparent px-1.5 text-[14px] font-medium text-[var(--color-text)] hover:bg-[var(--color-surface-hover)] cursor-pointer"
+        >
+          <ChevronLeft size={18} aria-hidden="true" />
+          <span>记忆</span>
+        </button>
+      </header>
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+        {loading ? (
+          <div className="text-sm text-[var(--color-text-muted)]">正在加载会话详情…</div>
+        ) : (
+          <>
+            <div className="text-sm font-medium text-[var(--color-text)]">无法加载该会话</div>
+            <div className="text-xs leading-relaxed text-[var(--color-text-secondary)]">
+              {error || "会话可能已被删除或网络暂时不可用。"}
+            </div>
+            <div className="mt-1 flex items-center gap-2">
+              <Button variant="secondary" size="sm" onClick={onBack}>
+                返回列表
+              </Button>
+              <Button variant="primary" size="sm" onClick={onRetry}>
+                重试
+              </Button>
+            </div>
+          </>
+        )}
+      </div>
     </div>
   );
 }

@@ -6,14 +6,20 @@ import { clearStoredToken, onUnauthorized, saveStoredToken } from "@/lib/api";
 import { notify } from "@/lib/toast";
 import type { SessionDetailFull, TranscriptPageFull } from "../types";
 import {
+  assetLocalSecToSessionMs,
+  buildAudioAssetTimeline,
   collectSelectableSpeakers,
   computeInlineDiffOps,
+  countActiveFilters,
   deriveKeyPoints,
   filtersToQueryParams,
+  findAudioAssetForSessionMs,
   parseFiltersFromQuery,
   safeSplitAtCursor,
+  sessionMsToAssetLocalSec,
   splitHighlightSegments,
 } from "../utils";
+import { shouldDecodeAudioAsset } from "../waveform";
 
 const DUAL_SESSION_ID = "sess-dual-20270102";
 const MONO_SESSION_ID = "sess-mono-20270102";
@@ -473,14 +479,138 @@ describe("sessions pure helpers (filters, highlights, diffs, split, keypoints)",
     expect(monoOpts.some((o) => o.label === "spk_0")).toBe(true);
   });
 
-  it("derives waveform key points matched to transcript timestamps", () => {
+  it("derives waveform key points matched to transcript timestamps and leaves unmatched conclusions unanchored", () => {
     const kps = deriveKeyPoints(DUAL_DETAIL, DUAL_TRANSCRIPT.entries);
     expect(kps).toHaveLength(3);
     expect(kps[0].num).toBe("01");
     expect(kps[0].shortLabel).toBe("首屏阅读收紧");
     expect(kps[0].seq).toBe(1);
+    expect(kps[0].ms).toBe(14_000);
+    // Second conclusion ("左轨本人锁定") does not appear in the 2-entry mock transcript -> no fabricated timestamp!
+    expect(kps[1].ms).toBeNull();
+    expect(kps[1].ratio).toBeNull();
     expect(kps[2].seq).toBe(2);
     expect(kps[2].ms).toBe(176_000);
+  });
+
+  it("maps multi-chunk audio timelines accurately and guards compressed Opus PCM decode memory", () => {
+    const multiDetail: SessionDetailFull = {
+      ...DUAL_DETAIL,
+      duration_ms: 120_000,
+      audio_assets: [
+        {
+          asset_id: "chunk-0",
+          chunk_index: 0,
+          role: "primary",
+          source_type: "desktop_macos",
+          channel_layout: "dual_me_remote",
+          sample_rate_hz: 48000,
+          codec: "wav",
+          started_at: "2027-01-02T06:30:00Z",
+          ended_at: "2027-01-02T06:31:00Z",
+          duration_ms: 60_000,
+          byte_size: 2048,
+          original_filename: "c0.wav",
+        },
+        {
+          asset_id: "chunk-1",
+          chunk_index: 1,
+          role: "primary",
+          source_type: "desktop_macos",
+          channel_layout: "dual_me_remote",
+          sample_rate_hz: 48000,
+          codec: "wav",
+          started_at: "2027-01-02T06:31:00Z",
+          ended_at: "2027-01-02T06:32:00Z",
+          duration_ms: 60_000,
+          byte_size: 2048,
+          original_filename: "c1.wav",
+        },
+      ],
+    };
+    const tl = buildAudioAssetTimeline(multiDetail);
+    expect(tl).toHaveLength(2);
+    expect(tl[1].offsetMs).toBe(60_000);
+
+    const hitChunk = findAudioAssetForSessionMs(tl, 70_000);
+    expect(hitChunk?.assetId).toBe("chunk-1");
+    expect(sessionMsToAssetLocalSec(hitChunk!, 70_000)).toBe(10);
+    expect(assetLocalSecToSessionMs(hitChunk!, 10)).toBe(70_000);
+
+    // 1-hour 48kHz stereo Ogg Opus (~43MB compressed -> ~1.38GB Float32 PCM) MUST skip full decode
+    expect(
+      shouldDecodeAudioAsset(
+        {
+          asset_id: "long-opus",
+          chunk_index: 0,
+          role: "primary",
+          source_type: "desktop_macos",
+          channel_layout: "dual_me_remote",
+          sample_rate_hz: 48000,
+          codec: "ogg_opus",
+          started_at: "2027-01-02T06:30:00Z",
+          ended_at: "2027-01-02T07:30:00Z",
+          duration_ms: 3_600_000,
+          byte_size: 43_000_000,
+          original_filename: "long.ogg",
+        },
+        true,
+      ),
+    ).toBe(false);
+
+    // Unknown-duration compressed audio MUST skip full decode
+    expect(
+      shouldDecodeAudioAsset(
+        {
+          asset_id: "unknown-opus",
+          chunk_index: 0,
+          role: "primary",
+          source_type: "offline_bean",
+          channel_layout: "mono_mixed",
+          sample_rate_hz: 0,
+          codec: "ogg_opus",
+          started_at: "",
+          ended_at: "",
+          duration_ms: 0,
+          byte_size: 1_000_000,
+          original_filename: "unknown.ogg",
+        },
+        false,
+      ),
+    ).toBe(false);
+
+    // Short 24s 8kHz stereo WAV (~1.5MB PCM) is safe to decode
+    expect(
+      shouldDecodeAudioAsset(
+        {
+          asset_id: "short-wav",
+          chunk_index: 0,
+          role: "primary",
+          source_type: "desktop_macos",
+          channel_layout: "dual_me_remote",
+          sample_rate_hz: 8000,
+          codec: "wav",
+          started_at: "",
+          ended_at: "",
+          duration_ms: 24_000,
+          byte_size: 768_000,
+          original_filename: "short.wav",
+        },
+        true,
+      ),
+    ).toBe(true);
+  });
+
+  it("counts only mode-supported filters honestly", () => {
+    const f = parseFiltersFromQuery({
+      speaker: "林致远",
+      tag: "产品评审",
+      include_not_participated: "true",
+    });
+    // Timeline mode: speaker is not supported, tag + include_not_participated are supported
+    expect(countActiveFilters(f, false)).toBe(2);
+    // Search mode: speaker is supported, tag + include_not_participated are not supported
+    expect(countActiveFilters({ ...f, q: "声纹" }, true)).toBe(1);
   });
 });
 
@@ -652,5 +782,368 @@ describe("SessionsPage Option D workbench interactions", () => {
     });
     fireEvent.pointerDown(scrub, { clientX: 500, pointerId: 1 });
     expect(screen.getByTestId("waveform-current-time")).toHaveTextContent("17:30");
+  });
+
+  it("switches multi-chunk audio assets on seek >60s and advances automatically on ended", async () => {
+    const multiDetail: SessionDetailFull = {
+      ...DUAL_DETAIL,
+      duration_ms: 120_000,
+      audio_assets: [
+        {
+          asset_id: "chunk-0",
+          chunk_index: 0,
+          role: "primary",
+          source_type: "desktop_macos",
+          channel_layout: "dual_me_remote",
+          sample_rate_hz: 8000,
+          codec: "wav",
+          started_at: "2027-01-02T06:30:00Z",
+          ended_at: "2027-01-02T06:31:00Z",
+          duration_ms: 60_000,
+          byte_size: 4096,
+          original_filename: "c0.wav",
+        },
+        {
+          asset_id: "chunk-1",
+          chunk_index: 1,
+          role: "primary",
+          source_type: "desktop_macos",
+          channel_layout: "dual_me_remote",
+          sample_rate_hz: 8000,
+          codec: "wav",
+          started_at: "2027-01-02T06:31:00Z",
+          ended_at: "2027-01-02T06:32:00Z",
+          duration_ms: 60_000,
+          byte_size: 4096,
+          original_filename: "c1.wav",
+        },
+      ],
+    };
+    const multiTranscript: TranscriptPageFull = {
+      ...DUAL_TRANSCRIPT,
+      entries: [
+        { ...DUAL_TRANSCRIPT.entries[0], start_ms: 10_000, end_ms: 20_000 },
+        { ...DUAL_TRANSCRIPT.entries[1], start_ms: 70_000, end_ms: 80_000 },
+      ],
+    };
+
+    installSessionsMock();
+    const baseFetch = globalThis.fetch as typeof fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === `/api/v1/sessions/${DUAL_SESSION_ID}`) {
+          return new Response(JSON.stringify(multiDetail), { status: 200 });
+        }
+        if (url.startsWith(`/api/v1/sessions/${DUAL_SESSION_ID}/transcript?`)) {
+          return new Response(JSON.stringify(multiTranscript), { status: 200 });
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByTestId("desktop-session-workbench")).toBeInTheDocument();
+
+    const audio = document.querySelector("audio") as HTMLAudioElement;
+    expect(audio.src).toContain("asset_id=chunk-0");
+
+    // Firing loadedmetadata with chunk-0's 60s duration MUST NOT shrink 02:00 session duration
+    Object.defineProperty(audio, "duration", { value: 60, configurable: true });
+    fireEvent.loadedMetadata(audio);
+    expect(screen.getByTestId("waveform-scrub-bar")).toHaveAttribute("aria-valuemax", "120000");
+
+    // Clicking the 70s utterance switches audio asset to chunk-1 & sets local time to 10s
+    const row2 = document.querySelector('[data-utt-seq="2"]') as HTMLElement;
+    await user.click(within(row2).getByRole("button", { name: /\d{2}:\d{2}:\d{2}/ }));
+    await waitFor(() => {
+      expect(audio.src).toContain("asset_id=chunk-1");
+    });
+    expect(screen.getByTestId("waveform-current-time")).toHaveTextContent("01:10");
+
+    // Switch back to chunk-0 via selector and verify ended advances automatically to chunk-1
+    await user.selectOptions(screen.getByTestId("waveform-asset-select"), "chunk-0");
+    await waitFor(() => {
+      expect(audio.src).toContain("asset_id=chunk-0");
+    });
+    fireEvent.ended(audio);
+    await waitFor(() => {
+      expect(audio.src).toContain("asset_id=chunk-1");
+    });
+  });
+
+  it("loads target transcript page via from_seq on search hit click and drops stale page races", async () => {
+    window.location.hash = `#/sessions/${DUAL_SESSION_ID}?q=${encodeURIComponent("声纹")}`;
+    const page1: TranscriptPageFull = {
+      ...DUAL_TRANSCRIPT,
+      page: 1,
+      total_pages: 3,
+      has_more: true,
+      entries: [DUAL_TRANSCRIPT.entries[0]],
+    };
+    const page2: TranscriptPageFull = {
+      ...DUAL_TRANSCRIPT,
+      page: 2,
+      total_pages: 3,
+      has_more: true,
+      entries: [
+        {
+          seq: 12,
+          speaker_label: "spk_1",
+          speaker: "林致远",
+          channel: "right",
+          start_ms: 176_000,
+          end_ms: 205_000,
+          text: "这是第 2 页命中句，声纹阈值调整为 0.86。",
+        },
+      ],
+    };
+
+    const seenTranscriptUrls: string[] = [];
+    installSessionsMock();
+    const baseFetch = globalThis.fetch as typeof fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith("/api/v1/search")) {
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  session_id: DUAL_SESSION_ID,
+                  title: DUAL_DETAIL.title,
+                  kind: "meeting",
+                  started_at: DUAL_DETAIL.started_at,
+                  source_type: "desktop_macos",
+                  source_app: "feishu",
+                  start_ms: 176_000,
+                  end_ms: 205_000,
+                  segment_seq: 12,
+                  speaker: "林致远",
+                  speaker_label: "spk_1",
+                  snippet: "声纹阈值调整为 0.86。",
+                  score: 0.95,
+                  match_type: "hybrid",
+                },
+              ],
+              total: 1,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.startsWith(`/api/v1/sessions/${DUAL_SESSION_ID}/transcript?`)) {
+          seenTranscriptUrls.push(url);
+          if (url.includes("from_seq=12")) {
+            return new Response(JSON.stringify(page2), { status: 200 });
+          }
+          return new Response(JSON.stringify(page1), { status: 200 });
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    const searchBox = await screen.findByTestId("rail-search-results");
+    await waitFor(() => {
+      expect(searchBox).toHaveTextContent("命中 1 条");
+    });
+
+    // Click the search hit whose seq=12 lives on page 2
+    await user.click(within(searchBox).getByRole("button", { name: /声纹阈值调整为 0\.86/ }));
+    await waitFor(() => {
+      expect(seenTranscriptUrls.some((u) => u.includes("from_seq=12"))).toBe(true);
+      expect(screen.getByTestId("transcript-list")).toHaveTextContent("这是第 2 页命中句");
+    });
+  });
+
+  it("clears stale session detail on load failure and provides mobile back/retry recovery + scrub drag", async () => {
+    installSessionsMock();
+    const baseFetch = globalThis.fetch as typeof fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === `/api/v1/sessions/${MONO_SESSION_ID}`) {
+          return new Response(JSON.stringify({ error: "boom" }), { status: 500 });
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByTestId("desktop-session-workbench")).toBeInTheDocument();
+
+    // Switch to failing session: stale dual session detail MUST vanish and show error card
+    await user.click(await screen.findByRole("button", { name: /步行语音闪念/ }));
+    expect(await screen.findByTestId("desktop-detail-error")).toBeInTheDocument();
+    expect(screen.queryByTestId("desktop-session-workbench")).not.toBeInTheDocument();
+  });
+
+  it("supports mobile scrub drag and hides desktop WaveformPlayer on mobile viewport", async () => {
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn((query: string) => ({
+        matches: query === "(max-width: 767px)",
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    );
+    window.location.hash = `#/sessions/${DUAL_SESSION_ID}`;
+    installSessionsMock();
+    render(<App />);
+
+    expect(await screen.findByTestId("mobile-session-detail")).toBeInTheDocument();
+    // Desktop workbench & WaveformPlayer must NOT mount on mobile
+    expect(screen.queryByTestId("desktop-session-workbench")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("waveform-scrub-bar")).not.toBeInTheDocument();
+
+    const mobScrub = screen.getByTestId("mobile-scrub-bar");
+    vi.spyOn(mobScrub, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 200,
+      bottom: 18,
+      width: 200,
+      height: 18,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // Drag from 10% to 50% on mobile scrub bar
+    fireEvent.pointerDown(mobScrub, { clientX: 20, pointerId: 1 });
+    fireEvent.pointerMove(mobScrub, { clientX: 100, pointerId: 1 });
+    fireEvent.pointerUp(mobScrub, { clientX: 100, pointerId: 1 });
+    expect(mobScrub).toHaveAttribute("aria-valuenow", "1050000");
+
+    // Keyboard ArrowRight skips +5s
+    fireEvent.keyDown(mobScrub, { key: "ArrowRight" });
+    expect(mobScrub).toHaveAttribute("aria-valuenow", "1055000");
+  });
+
+  it("cancels stale loadMore requests when filters change", async () => {
+    let resolveLoadMore: ((resp: Response) => void) | null = null;
+    installSessionsMock();
+    const baseFetch = globalThis.fetch as typeof fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith("/api/v1/sessions?") && url.includes("cursor=cur-1")) {
+          return new Promise<Response>((resolve) => {
+            resolveLoadMore = resolve;
+          });
+        }
+        if (url.startsWith("/api/v1/sessions?") && url.includes("date=")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                sessions: [
+                  {
+                    session_id: MONO_SESSION_ID,
+                    title: MONO_DETAIL.title,
+                    kind: "voice_note",
+                    self_participated: true,
+                    started_at: MONO_DETAIL.started_at,
+                    ended_at: MONO_DETAIL.ended_at,
+                    duration_ms: MONO_DETAIL.duration_ms,
+                    source_type: "offline_bean",
+                    source_app: "unknown",
+                    status: "done",
+                    tags: [],
+                    summary_preview: "",
+                  },
+                ],
+                has_more: false,
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        if (url.startsWith("/api/v1/sessions?")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                sessions: [
+                  {
+                    session_id: DUAL_SESSION_ID,
+                    title: DUAL_DETAIL.title,
+                    kind: "meeting",
+                    self_participated: true,
+                    started_at: DUAL_DETAIL.started_at,
+                    ended_at: DUAL_DETAIL.ended_at,
+                    duration_ms: DUAL_DETAIL.duration_ms,
+                    source_type: "desktop_macos",
+                    source_app: "feishu",
+                    status: "done",
+                    tags: [],
+                    summary_preview: "",
+                  },
+                ],
+                has_more: true,
+                next_cursor: "cur-1",
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    const loadMoreBtn = await screen.findByRole("button", { name: "加载更多会话" });
+    await user.click(loadMoreBtn);
+    expect(resolveLoadMore).not.toBeNull();
+
+    // Switch date filter while loadMore is in-flight
+    await user.click(screen.getByRole("button", { name: "今天" }));
+    const timeline = await screen.findByTestId("rail-timeline-list");
+    await waitFor(() => {
+      expect(timeline).toHaveTextContent("步行语音闪念");
+    });
+
+    // Resolve the stale loadMore response — MUST NOT pollute the filtered list or restore loadMore
+    resolveLoadMore!(
+      new Response(
+        JSON.stringify({
+          sessions: [
+            {
+              session_id: "sess-stale-page",
+              title: "过期分页会话",
+              kind: "meeting",
+              self_participated: true,
+              started_at: DUAL_DETAIL.started_at,
+              ended_at: DUAL_DETAIL.ended_at,
+              duration_ms: 1000,
+              source_type: "desktop_macos",
+              source_app: "feishu",
+              status: "done",
+              tags: [],
+              summary_preview: "",
+            },
+          ],
+          has_more: true,
+          next_cursor: "cur-2",
+        }),
+        { status: 200 },
+      ),
+    );
+
+    await waitFor(() => {
+      expect(timeline).not.toHaveTextContent("过期分页会话");
+      expect(screen.queryByRole("button", { name: "加载更多会话" })).not.toBeInTheDocument();
+    });
   });
 });

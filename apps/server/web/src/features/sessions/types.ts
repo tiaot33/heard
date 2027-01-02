@@ -147,6 +147,17 @@ export interface FoldCounts {
 
 export type TrackViewMode = "dual" | "left" | "right";
 
+export interface AudioTimelineEntry {
+  asset: SessionAudioAssetFull;
+  assetId: string;
+  ordinal: number;
+  offsetMs: number;
+  durationMs: number;
+  sourceOffsetMs: number;
+  sourceEndMs: number;
+  usesServerSlice: boolean;
+}
+
 export interface WaveformKeyPoint {
   index: number;
   num: string;
@@ -154,8 +165,8 @@ export interface WaveformKeyPoint {
   fullLabel: string;
   lead: string;
   body: string;
-  ms: number;
-  ratio: number;
+  ms: number | null;
+  ratio: number | null;
   seq: number | null;
 }
 

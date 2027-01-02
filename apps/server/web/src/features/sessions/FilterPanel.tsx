@@ -38,6 +38,7 @@ const APP_OPTIONS = [
 export interface FilterPanelProps {
   open: boolean;
   isMobile: boolean;
+  searchMode: boolean;
   filters: SessionFilters;
   foldCounts: FoldCounts;
   speakers: readonly SpeakerDirectoryItem[];
@@ -49,6 +50,7 @@ export interface FilterPanelProps {
 }
 
 function FilterBody({
+  searchMode,
   filters,
   foldCounts,
   speakers,
@@ -145,15 +147,16 @@ function FilterBody({
             htmlFor="sess-filter-speaker"
             className="mb-1 block text-[11.5px] font-semibold text-[var(--color-text-muted)]"
           >
-            参与说话人
+            参与说话人{!searchMode ? "（仅搜索）" : ""}
           </label>
           <select
             id="sess-filter-speaker"
+            disabled={!searchMode}
             value={filters.speaker}
             onChange={(e) => onChangeFilters({ speaker: e.target.value })}
-            className="sess-field-select"
+            className="sess-field-select disabled:cursor-not-allowed disabled:bg-[var(--color-rail)] disabled:opacity-60"
           >
-            <option value="">全部说话人</option>
+            <option value="">{searchMode ? "全部说话人" : "输入搜索词后可用"}</option>
             {speakers.map((sp) => {
               const name = sp.display_name || sp.speaker_id;
               return (
@@ -177,15 +180,16 @@ function FilterBody({
             htmlFor="sess-filter-tag"
             className="mb-1 block text-[11.5px] font-semibold text-[var(--color-text-muted)]"
           >
-            标签
+            标签{searchMode ? "（仅列表）" : ""}
           </label>
           <select
             id="sess-filter-tag"
+            disabled={searchMode}
             value={filters.tag}
             onChange={(e) => onChangeFilters({ tag: e.target.value })}
-            className="sess-field-select"
+            className="sess-field-select disabled:cursor-not-allowed disabled:bg-[var(--color-rail)] disabled:opacity-60"
           >
-            <option value="">全部标签</option>
+            <option value="">{searchMode ? "清空搜索后可用" : "全部标签"}</option>
             {mergedTags.map((tg) => (
               <option key={tg} value={tg}>
                 #{tg}
@@ -274,23 +278,27 @@ function FilterBody({
         </div>
 
         <div className="flex items-center justify-between text-[12.5px] text-[var(--color-text-secondary)]">
-          <span>
+          <span className={searchMode ? "opacity-55" : undefined}>
             显示我未参与{" "}
             <span className="tabular-nums text-[var(--color-text-muted)]">
               ({foldCounts.not_participated})
             </span>
+            {searchMode ? (
+              <span className="ml-1 text-[11px] text-[var(--color-text-muted)]">仅列表</span>
+            ) : null}
           </span>
           <button
             type="button"
             role="switch"
+            disabled={searchMode}
             aria-label="显示我未参与"
-            aria-checked={filters.include_not_participated}
+            aria-checked={!searchMode && filters.include_not_participated}
             onClick={() =>
               onChangeFilters({
                 include_not_participated: !filters.include_not_participated,
               })
             }
-            className="sess-toggle-switch"
+            className="sess-toggle-switch disabled:cursor-not-allowed disabled:opacity-45"
           />
         </div>
       </div>
@@ -301,6 +309,7 @@ function FilterBody({
 export function FilterPanel({
   open,
   isMobile,
+  searchMode,
   filters,
   foldCounts,
   speakers,
@@ -361,6 +370,7 @@ export function FilterPanel({
         }
       >
         <FilterBody
+          searchMode={searchMode}
           filters={filters}
           foldCounts={foldCounts}
           speakers={speakers}
@@ -393,6 +403,7 @@ export function FilterPanel({
       </div>
 
       <FilterBody
+        searchMode={searchMode}
         filters={filters}
         foldCounts={foldCounts}
         speakers={speakers}

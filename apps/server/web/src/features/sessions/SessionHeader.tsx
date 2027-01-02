@@ -27,6 +27,7 @@ export interface SessionHeaderProps {
   detail: SessionDetailFull;
   onEdit: () => void;
   onOpenDrafts: () => void;
+  onRefresh: () => void;
   onRerunCorrect: () => void;
   onRerunSummarize: () => void;
   onRestoreRaw: () => void;
@@ -36,6 +37,7 @@ export interface SessionHeaderProps {
 export function buildOverflowMenuItems(
   detail: SessionDetailFull,
   handlers: {
+    onRefresh?: () => void;
     onRerunCorrect: () => void;
     onRerunSummarize: () => void;
     onRestoreRaw: () => void;
@@ -64,6 +66,16 @@ export function buildOverflowMenuItems(
           .catch(() => notify.error("复制会话 ID 失败"));
       },
     },
+    ...(handlers.onRefresh
+      ? [
+          {
+            id: "refresh-detail",
+            label: "刷新详情与逐字稿",
+            icon: <RefreshCw size={14} />,
+            onSelect: handlers.onRefresh,
+          },
+        ]
+      : []),
     {
       id: "rerun-correct",
       label: "重跑音频精校",
@@ -104,6 +116,7 @@ export function SessionHeader({
   detail,
   onEdit,
   onOpenDrafts,
+  onRefresh,
   onRerunCorrect,
   onRerunSummarize,
   onRestoreRaw,
@@ -126,6 +139,7 @@ export function SessionHeader({
           : "neutral";
 
   const menuItems = buildOverflowMenuItems(detail, {
+    onRefresh,
     onRerunCorrect,
     onRerunSummarize,
     onRestoreRaw,

@@ -10,6 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui";
 import { resolveAssetId } from "./api";
 import type {
+  AudioTimelineEntry,
   SessionAudioAssetFull,
   SessionDetailFull,
   TrackViewMode,
@@ -26,6 +27,7 @@ import {
   buildFallbackWaveformPeaks,
   decodeAudioWaveformPeaks,
   renderStudioWaveformCanvas,
+  shouldDecodeAudioAsset,
   type DecodedWaveformPeaks,
 } from "./waveform";
 
@@ -34,6 +36,7 @@ export interface WaveformPlayerProps {
   entries: readonly TranscriptEntryFull[];
   dualTrack: boolean;
   audioUrl: string;
+  timeline: readonly AudioTimelineEntry[];
   selectedAsset: SessionAudioAssetFull | null;
   onSelectAsset: (assetId: string) => void;
   playing: boolean;
@@ -59,6 +62,7 @@ export function WaveformPlayer({
   entries,
   dualTrack,
   audioUrl,
+  timeline,
   selectedAsset,
   onSelectAsset,
   playing,
@@ -98,10 +102,18 @@ export function WaveformPlayer({
     [detail.session_id, safeDurationMs, dualTrack, entries],
   );
 
-  // Decode real PCM peaks from `/api/v1/sessions/:id/audio` with AbortController cancellation.
+  // Decode real PCM peaks from `/api/v1/sessions/:id/audio` only for single-asset
+  // recordings within the Float32 PCM memory budget (multi-asset recordings span
+  // multiple files so the full-session envelope stays aligned across all chunks).
+  const canDecodeRealPeaks =
+    audioPlayable &&
+    Boolean(audioUrl) &&
+    timeline.length <= 1 &&
+    shouldDecodeAudioAsset(selectedAsset, dualTrack);
+
   useEffect(() => {
     setDecodedPeaks(null);
-    if (!audioPlayable || !audioUrl) {
+    if (!canDecodeRealPeaks || !audioUrl) {
       setDecoding(false);
       return;
     }
@@ -125,7 +137,12 @@ export function WaveformPlayer({
     return () => {
       controller.abort();
     };
-  }, [audioUrl, audioPlayable]);
+  }, [audioUrl, canDecodeRealPeaks]);
+
+  const anchoredKeyPoints = useMemo(
+    () => keyPoints.filter((kp) => kp.ms !== null && kp.ratio !== null),
+    [keyPoints],
+  );
 
   // If the decoded buffer itself confirms mono vs stereo, honor dualTrack metadata
   // (mono sessions never display the dual-track switcher).
@@ -321,21 +338,20 @@ export function WaveformPlayer({
               </div>
             ) : null}
 
-            {detail.audio_assets.length > 1 ? (
+            {timeline.length > 1 ? (
               <select
                 aria-label="切换音频分段"
+                data-testid="waveform-asset-select"
                 value={resolveAssetId(selectedAsset)}
                 onChange={(e) => onSelectAsset(e.target.value)}
-                className="sess-field-select h-[26px] w-auto max-w-[140px] text-xs"
+                className="sess-field-select h-[26px] w-auto max-w-[168px] text-xs"
               >
-                {detail.audio_assets.map((asset, idx) => {
-                  const id = resolveAssetId(asset);
-                  return (
-                    <option key={id || idx} value={id}>
-                      分段 #{idx + 1} ({formatMMSS(asset.duration_ms)})
-                    </option>
-                  );
-                })}
+                {timeline.map((item) => (
+                  <option key={item.assetId || item.ordinal} value={item.assetId}>
+                    分段 #{item.ordinal} ({formatMMSS(item.offsetMs)}–
+                    {formatMMSS(item.offsetMs + item.durationMs)})
+                  </option>
+                ))}
               </select>
             ) : null}
 
@@ -365,12 +381,12 @@ export function WaveformPlayer({
         </div>
 
         {/* Key-Point Marker Rail (20px height directly above waveform) */}
-        {keyPoints.length > 0 ? (
+        {anchoredKeyPoints.length > 0 ? (
           <div className="sess-kp-rail-row" aria-label="关键点标记轨">
             <span className="sess-kp-rail-label">关键点</span>
             <div className="sess-kp-track">
-              {keyPoints.map((kp) => {
-                const leftPct = Math.max(1, Math.min(88, kp.ratio * 100));
+              {anchoredKeyPoints.map((kp) => {
+                const leftPct = Math.max(1, Math.min(88, (kp.ratio ?? 0) * 100));
                 const isActive = kp.index === activeKeyPointIndex;
                 return (
                   <button
@@ -385,7 +401,7 @@ export function WaveformPlayer({
                     <span className="sess-kp-flag-num tabular-nums">{kp.num}</span>
                     <span>{kp.shortLabel}</span>
                     <span className="sess-kp-tooltip tabular-nums">
-                      {formatMMSS(kp.ms)} · {kp.num} {kp.fullLabel}
+                      {formatMMSS(kp.ms ?? 0)} · {kp.num} {kp.fullLabel}
                     </span>
                   </button>
                 );

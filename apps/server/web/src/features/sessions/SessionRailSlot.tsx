@@ -49,6 +49,7 @@ export interface SessionRailSlotProps {
 
 export function buildActiveFilterChips(
   filters: SessionFilters,
+  searchMode = Boolean(filters.q.trim()),
 ): Array<{ key: keyof SessionFilters; label: string }> {
   const chips: Array<{ key: keyof SessionFilters; label: string }> = [];
   if (filters.kind) chips.push({ key: "kind", label: labelKind(filters.kind) });
@@ -58,12 +59,16 @@ export function buildActiveFilterChips(
   if (filters.source_app) {
     chips.push({ key: "source_app", label: labelSourceApp(filters.source_app) || filters.source_app });
   }
-  if (filters.speaker) chips.push({ key: "speaker", label: `说话人: ${filters.speaker}` });
-  if (filters.tag) chips.push({ key: "tag", label: `#${filters.tag}` });
+  if (searchMode && filters.speaker) {
+    chips.push({ key: "speaker", label: `说话人: ${filters.speaker}` });
+  }
+  if (!searchMode && filters.tag) {
+    chips.push({ key: "tag", label: `#${filters.tag}` });
+  }
   if (filters.date) chips.push({ key: "date", label: filters.date });
   if (filters.include_noise) chips.push({ key: "include_noise", label: "含杂音" });
   if (filters.include_duplicates) chips.push({ key: "include_duplicates", label: "含副本" });
-  if (filters.include_not_participated) {
+  if (!searchMode && filters.include_not_participated) {
     chips.push({ key: "include_not_participated", label: "含未参与" });
   }
   return chips;
@@ -97,8 +102,14 @@ export function SessionRailSlot({
 }: SessionRailSlotProps) {
   const today = getTodayDateKey();
   const yesterday = getYesterdayDateKey();
-  const activeCount = countActiveFilters(filters);
-  const chips = buildActiveFilterChips(filters);
+  const activeCount = countActiveFilters(filters, searchMode);
+  const chips = buildActiveFilterChips(filters, searchMode);
+  const deferredNote =
+    !searchMode && filters.speaker
+      ? `说话人「${filters.speaker}」需配合搜索词生效`
+      : searchMode && (filters.tag || filters.include_not_participated)
+        ? "标签与「我未参与」筛选仅在浏览列表时生效"
+        : "";
 
   const grouped: Array<{ label: string; items: SessionSummary[] }> = [];
   for (const s of sessions) {
@@ -184,6 +195,16 @@ export function SessionRailSlot({
           >
             清空
           </button>
+        </div>
+      ) : null}
+
+      {/* Deferred mode-specific filter hint (honest API contract alignment) */}
+      {deferredNote ? (
+        <div
+          className="mb-2 rounded-[var(--radius-sm)] border border-[var(--color-separator)] bg-white/75 px-2 py-1 text-[11px] text-[var(--color-text-muted)]"
+          data-testid="rail-deferred-filter-hint"
+        >
+          {deferredNote}
         </div>
       ) : null}
 

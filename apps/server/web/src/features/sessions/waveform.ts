@@ -1,5 +1,10 @@
 import { getStoredToken } from "@/lib/api";
-import type { TrackViewMode, TranscriptEntryFull, WaveformKeyPoint } from "./types";
+import type {
+  SessionAudioAssetFull,
+  TrackViewMode,
+  TranscriptEntryFull,
+  WaveformKeyPoint,
+} from "./types";
 
 export interface DecodedWaveformPeaks {
   left: Float32Array;
@@ -8,10 +13,61 @@ export interface DecodedWaveformPeaks {
   source: "decoded" | "fallback";
 }
 
-// Cap in-browser full-file PCM decode at 64 MiB so very long lossless recordings
-// fall back smoothly to transcript-guided envelopes without stalling memory.
-const MAX_DECODE_BYTES = 64 * 1024 * 1024;
+// Cap both compressed download and expanded Float32 PCM decode memory so long
+// Ogg Opus / MP3 recordings (which expand 10x–30x into Float32 PCM) smoothly
+// fall back to transcript-guided envelopes without spiking browser RAM.
+export const MAX_DECODE_BYTES = 32 * 1024 * 1024;
+export const MAX_DECODED_PCM_BYTES = 64 * 1024 * 1024;
+const UNKNOWN_DURATION_MAX_RAW_BYTES = 8 * 1024 * 1024;
 const DEFAULT_PEAK_BINS = 320;
+
+export function estimateDecodedPcmBytes(params: {
+  durationMs?: number;
+  sampleRateHz?: number;
+  channels?: number;
+  codec?: string;
+  byteSize?: number;
+}): number {
+  const durationMs = Number(params.durationMs) || 0;
+  const channels = Math.max(1, Number(params.channels) || 1);
+  const sampleRate =
+    Number(params.sampleRateHz) > 0 ? Math.max(8000, Number(params.sampleRateHz)) : 48_000;
+  if (durationMs > 0) {
+    return Math.ceil((durationMs / 1000) * sampleRate * channels * 4);
+  }
+  const codec = (params.codec || "").toLowerCase();
+  const isCompressed =
+    codec !== "wav" && codec !== "pcm" && codec !== "";
+  const byteSize = Number(params.byteSize) || 0;
+  // Unknown-duration compressed audio can expand >20x; treat conservatively.
+  if (isCompressed || byteSize > UNKNOWN_DURATION_MAX_RAW_BYTES || byteSize === 0) {
+    return Number.POSITIVE_INFINITY;
+  }
+  // Uncompressed 16-bit PCM WAV expands 2x to Float32.
+  return byteSize * 2;
+}
+
+export function shouldDecodeAudioAsset(
+  asset: SessionAudioAssetFull | null | undefined,
+  dualTrack: boolean,
+): boolean {
+  if (!asset || asset.audio_pruned) return false;
+  if ((asset.byte_size || 0) > MAX_DECODE_BYTES) return false;
+  const channels =
+    asset.channel_layout === "dual_me_remote" ||
+    asset.channel_layout === "stereo_mixed" ||
+    dualTrack
+      ? 2
+      : 1;
+  const estimated = estimateDecodedPcmBytes({
+    durationMs: asset.duration_ms,
+    sampleRateHz: asset.sample_rate_hz,
+    channels,
+    codec: asset.codec,
+    byteSize: asset.byte_size,
+  });
+  return estimated <= MAX_DECODED_PCM_BYTES;
+}
 
 function smoothPeaks(raw: Float32Array): Float32Array {
   const out = new Float32Array(raw.length);
@@ -294,11 +350,12 @@ export function renderStudioWaveformCanvas(
     ctx.fillRect(0, Math.floor(H / 2), W, 1);
   }
 
-  // Subtle vertical dashed guides for timeline key points
+  // Subtle vertical dashed guides for anchored timeline key points
   for (let k = 0; k < opts.keyPoints.length; k += 1) {
     const kp = opts.keyPoints[k];
+    if (kp.ratio === null) continue;
     const kx = Math.round(kp.ratio * W) + 0.5;
-    const isActive = k === opts.activeKeyPointIndex;
+    const isActive = kp.index === opts.activeKeyPointIndex;
     ctx.save();
     ctx.beginPath();
     ctx.setLineDash([2, 3]);

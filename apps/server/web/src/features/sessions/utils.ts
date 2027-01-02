@@ -1,4 +1,5 @@
 import type {
+  AudioTimelineEntry,
   RawTranscriptSource,
   RefinementSummary,
   SessionDetailFull,
@@ -255,17 +256,20 @@ export function filtersToQueryParams(
   };
 }
 
-export function countActiveFilters(filters: SessionFilters): number {
+export function countActiveFilters(
+  filters: SessionFilters,
+  searchMode = Boolean(filters.q.trim()),
+): number {
   let count = 0;
   if (filters.kind) count += 1;
   if (filters.source_type) count += 1;
   if (filters.source_app) count += 1;
-  if (filters.speaker) count += 1;
-  if (filters.tag) count += 1;
+  if (searchMode && filters.speaker) count += 1;
+  if (!searchMode && filters.tag) count += 1;
   if (filters.date) count += 1;
   if (filters.include_noise) count += 1;
   if (filters.include_duplicates) count += 1;
-  if (filters.include_not_participated) count += 1;
+  if (!searchMode && filters.include_not_participated) count += 1;
   return count;
 }
 
@@ -601,8 +605,8 @@ function splitConclusionLeadAndBody(text: string): {
  * Derives interactive waveform key points from `session.key_conclusions`.
  * Priority:
  * 1. Explicit timestamp inside conclusion text (e.g. `02:18 ...`)
- * 2. Best character-bigram overlap against loaded transcript utterances
- * 3. Smooth proportional fallback along session duration when backend provides no timestamps
+ * 2. Strong character-bigram overlap (`>= 2`) against transcript utterances
+ * 3. Otherwise leave `ms`/`ratio` as `null` rather than fabricating a false anchor.
  */
 export function deriveKeyPoints(
   detail: SessionDetailFull | null | undefined,
@@ -652,36 +656,134 @@ export function deriveKeyPoints(
         matchedMs = Math.max(0, Math.min(durationMs, bestEntry.start_ms));
         matchedSeq = bestEntry.seq;
         usedSeqs.add(bestEntry.seq);
-      } else {
-        const fallbackIdx = Math.min(
-          entries.length - 1,
-          Math.floor(((idx + 0.5) / conclusions.length) * entries.length),
-        );
-        const fallbackEntry = entries[fallbackIdx];
-        if (fallbackEntry) {
-          matchedMs = Math.max(0, Math.min(durationMs, fallbackEntry.start_ms));
-          matchedSeq = fallbackEntry.seq;
-        }
       }
-    }
-
-    if (matchedMs === null) {
-      const ratio = (idx + 1) / (conclusions.length + 1);
-      matchedMs = Math.round(ratio * durationMs);
     }
 
     return {
       index: idx,
       num: String(idx + 1).padStart(2, "0"),
       shortLabel,
-      fullLabel: conclusion.length > 26 ? `${Array.from(conclusion).slice(0, 26).join("")}…` : conclusion,
+      fullLabel:
+        conclusion.length > 26
+          ? `${Array.from(conclusion).slice(0, 26).join("")}…`
+          : conclusion,
       lead,
       body,
       ms: matchedMs,
-      ratio: Math.max(0, Math.min(1, matchedMs / durationMs)),
+      ratio:
+        matchedMs !== null ? Math.max(0, Math.min(1, matchedMs / durationMs)) : null,
       seq: matchedSeq,
     };
   });
+}
+
+/**
+ * Builds a deterministic session-level timeline across one or more primary audio_assets,
+ * matching the Go backend & legacy Web timeline calculation.
+ */
+export function buildAudioAssetTimeline(
+  detail: SessionDetailFull | null | undefined,
+): AudioTimelineEntry[] {
+  const rawAssets = (detail?.audio_assets ?? []).filter((a) => !a.audio_pruned);
+  if (rawAssets.length === 0) return [];
+
+  const sessionStartMs = detail?.started_at ? Date.parse(detail.started_at) : Number.NaN;
+  const hasSessionStart = Number.isFinite(sessionStartMs);
+  let cumulativeMs = 0;
+
+  return rawAssets.map((asset, idx) => {
+    const assetId = (asset.asset_id || asset.id || "").trim();
+    const durationMs =
+      Number.isFinite(asset.duration_ms) && asset.duration_ms > 0 ? asset.duration_ms : 0;
+    const assetStartMs = asset.started_at ? Date.parse(asset.started_at) : Number.NaN;
+    const offsetMs =
+      hasSessionStart && Number.isFinite(assetStartMs)
+        ? Math.max(0, assetStartMs - sessionStartMs)
+        : cumulativeMs;
+    cumulativeMs = offsetMs + durationMs;
+
+    const sourceOffsetMs =
+      Number.isFinite(asset.source_offset_ms) && (asset.source_offset_ms ?? 0) > 0
+        ? Number(asset.source_offset_ms)
+        : 0;
+    const sourceEndMs =
+      Number.isFinite(asset.source_end_ms) && (asset.source_end_ms ?? 0) > 0
+        ? Number(asset.source_end_ms)
+        : 0;
+
+    return {
+      asset,
+      assetId,
+      ordinal: idx + 1,
+      offsetMs,
+      durationMs,
+      sourceOffsetMs,
+      sourceEndMs,
+      usesServerSlice: sourceEndMs > sourceOffsetMs,
+    };
+  });
+}
+
+export function resolveSessionTotalDurationMs(
+  detail: SessionDetailFull | null | undefined,
+  timeline: readonly AudioTimelineEntry[],
+  singleAssetMeasuredMs = 0,
+): number {
+  const detailDur = Math.max(0, Number(detail?.duration_ms) || 0);
+  if (timeline.length <= 1) {
+    return Math.max(detailDur, singleAssetMeasuredMs, timeline[0]?.durationMs || 0);
+  }
+  let timelineEnd = 0;
+  for (const item of timeline) {
+    timelineEnd = Math.max(timelineEnd, item.offsetMs + item.durationMs);
+  }
+  return Math.max(detailDur, timelineEnd);
+}
+
+export function findAudioAssetForSessionMs(
+  timeline: readonly AudioTimelineEntry[],
+  sessionMs: number,
+): AudioTimelineEntry | null {
+  if (timeline.length === 0) return null;
+  const target = Math.max(0, Number(sessionMs) || 0);
+  for (let i = 0; i < timeline.length; i += 1) {
+    const item = timeline[i];
+    const end =
+      item.durationMs > 0
+        ? item.offsetMs + item.durationMs
+        : i + 1 < timeline.length
+          ? timeline[i + 1].offsetMs
+          : Number.POSITIVE_INFINITY;
+    if (target >= item.offsetMs && target < end) {
+      return item;
+    }
+  }
+  if (target < timeline[0].offsetMs) return timeline[0];
+  return timeline[timeline.length - 1];
+}
+
+export function sessionMsToAssetLocalSec(
+  entry: AudioTimelineEntry,
+  sessionMs: number,
+): number {
+  const relMs = Math.max(0, (Number(sessionMs) || 0) - entry.offsetMs);
+  const clampedRelMs = entry.durationMs > 0 ? Math.min(entry.durationMs, relMs) : relMs;
+  if (entry.usesServerSlice) {
+    return clampedRelMs / 1000;
+  }
+  return (entry.sourceOffsetMs + clampedRelMs) / 1000;
+}
+
+export function assetLocalSecToSessionMs(
+  entry: AudioTimelineEntry,
+  localSec: number,
+): number {
+  const localMs = Math.max(0, Math.round((Number(localSec) || 0) * 1000));
+  if (entry.usesServerSlice) {
+    return entry.offsetMs + localMs;
+  }
+  const relMs = Math.max(0, localMs - entry.sourceOffsetMs);
+  return entry.offsetMs + relMs;
 }
 
 export function buildUniformRulerLabels(durationMs: number, steps = 5): string[] {
