@@ -237,8 +237,8 @@
   transition: border-color var(--dur-fast) var(--ease-out);
 }
 
-.settings-radio-card[data-selected="true"] .settings-radio-dot,
-.settings-trigger-opt[data-selected="true"] .settings-radio-dot {
+.settings-radio-card[data-selected="true"] > .settings-radio-head .settings-radio-dot,
+.settings-trigger-opt[data-selected="true"] > .settings-radio-dot {
   border-color: var(--color-accent);
 }
 
@@ -254,8 +254,8 @@
     transform var(--dur-fast) var(--ease-out);
 }
 
-.settings-radio-card[data-selected="true"] .settings-radio-dot-inner,
-.settings-trigger-opt[data-selected="true"] .settings-radio-dot-inner {
+.settings-radio-card[data-selected="true"] > .settings-radio-head .settings-radio-dot-inner,
+.settings-trigger-opt[data-selected="true"] > .settings-radio-dot > .settings-radio-dot-inner {
   opacity: 1;
   transform: scale(1);
 }

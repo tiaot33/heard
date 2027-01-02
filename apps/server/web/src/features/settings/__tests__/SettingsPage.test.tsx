@@ -561,4 +561,39 @@ describe("SettingsPage (Option B)", () => {
       expect(screen.getByTestId("settings-form-fieldset")).not.toBeDisabled();
     });
   });
+
+  it("scopes selected radio dot styles so nested audio trigger options do not inherit parent card selection", async () => {
+    const snap = makeSnapshot({
+      correction: {
+        ...makeSnapshot().correction,
+        enabled: true,
+        audio_grounded: true,
+        audio_mode: "auto",
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(snap), { status: 200 })),
+    );
+
+    const user = userEvent.setup();
+    renderSettings();
+
+    const outerRadio = await screen.findByTestId("corr-radio-audio_grounded");
+    const autoOpt = screen.getByTestId("audio-mode-auto");
+    const manualOpt = screen.getByTestId("audio-mode-manual");
+
+    const outerInner = outerRadio.querySelector(".settings-radio-dot-inner") as HTMLElement;
+    const autoInner = autoOpt.querySelector(".settings-radio-dot-inner") as HTMLElement;
+    const manualInner = manualOpt.querySelector(".settings-radio-dot-inner") as HTMLElement;
+
+    expect(getComputedStyle(outerInner).opacity).toBe("1");
+    expect(getComputedStyle(autoInner).opacity).toBe("1");
+    expect(getComputedStyle(manualInner).opacity).toBe("0");
+
+    await user.click(manualOpt);
+    expect(getComputedStyle(outerInner).opacity).toBe("1");
+    expect(getComputedStyle(autoInner).opacity).toBe("0");
+    expect(getComputedStyle(manualInner).opacity).toBe("1");
+  });
 });
