@@ -183,17 +183,40 @@ describe("Stats helpers (granularity, drilldown routes, trend buckets)", () => {
     );
   });
 
-  it("buckets sessions into 7 daily slots for 7d window", () => {
+  it("buckets only done sessions and attributes cross-left-boundary sessions to the first bucket (P2-5, P2-6)", () => {
+    const mixedSessions: SessionSummary[] = [
+      ...SAMPLE_SESSIONS,
+      {
+        ...SAMPLE_SESSIONS[0],
+        session_id: "s-failed",
+        status: "failed",
+        started_at: "2027-01-02T11:30:00+08:00",
+        duration_ms: 1_800_000,
+      },
+      {
+        ...SAMPLE_SESSIONS[0],
+        session_id: "s-cross-boundary",
+        status: "done",
+        started_at: "2026-12-26T23:30:00+08:00",
+        ended_at: "2026-12-27T00:30:00+08:00",
+        duration_ms: 3_600_000,
+      },
+    ];
     const buckets = buildTrendBuckets(
       "7d",
-      "2026-12-26T00:00:00+08:00",
+      "2026-12-27T00:00:00+08:00",
       "2027-01-02T20:00:00+08:00",
-      SAMPLE_SESSIONS,
+      mixedSessions,
     );
     expect(buckets).toHaveLength(7);
     const jan2 = buckets.find((b) => b.dateKey === "2027-01-02");
+    // Only s1 (60m) counted; s-failed (30m) ignored
     expect(jan2?.mins).toBe(60);
     expect(jan2?.sessions).toBe(1);
+    // Cross-left-boundary session attributed to first bucket (12-27) with 30m clamped overlap
+    expect(buckets[0].dateKey).toBe("2026-12-27");
+    expect(buckets[0].mins).toBe(30);
+    expect(buckets[0].sessions).toBe(1);
   });
 });
 
@@ -240,6 +263,8 @@ describe("StatsPage (Option B trend chart, URL persistence, full drilldowns, & g
     expect(await screen.findByText("腾讯会议")).toBeInTheDocument();
     expect(screen.getByText("未标注应用")).toBeInTheDocument();
     expect(screen.queryByText("unknown")).not.toBeInTheDocument();
+    // P2-8: placeholder unknown app row is read-only, never a dead-end drilldown button
+    expect(screen.queryByRole("button", { name: /未标注应用/ })).not.toBeInTheDocument();
 
     // Switch to 来源类型 tab -> must show localized Chinese labels, never desktop_macos/offline_bean
     await user.click(screen.getByRole("tab", { name: "来源类型" }));
@@ -303,5 +328,131 @@ describe("StatsPage (Option B trend chart, URL persistence, full drilldowns, & g
       expect(screen.getByTestId("route-hash")).toHaveTextContent("#/stats?granularity=30d");
     });
     expect(await screen.findByText("腾讯会议")).toBeInTheDocument();
+  });
+
+  it("paginates sessions with cursor and shows explicit trend error without hiding KPIs when trend fetch fails (P2-4, P2-11)", async () => {
+    window.location.hash = "#/stats?granularity=7d";
+    let sessionCall = 0;
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/api/v1/stats")) {
+        return new Response(JSON.stringify(SAMPLE_STATS), { status: 200 });
+      }
+      if (url.startsWith("/api/v1/sessions")) {
+        sessionCall += 1;
+        if (sessionCall === 1) {
+          return new Response(
+            JSON.stringify({
+              sessions: [SAMPLE_SESSIONS[0]],
+              has_more: true,
+              next_cursor: "cur_2",
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            sessions: [
+              {
+                ...SAMPLE_SESSIONS[0],
+                session_id: "s2",
+                started_at: "2027-01-01T10:00:00+08:00",
+                ended_at: "2027-01-01T10:45:00+08:00",
+                duration_ms: 2_700_000,
+              },
+            ],
+            has_more: false,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const shellValue: ShellContextValue = {
+      capabilities: {
+        version: "0.1.7",
+        max_upload_bytes: 500_000_000,
+        timezone: "UTC",
+        asr_configured: true,
+        asr_backend: "seed_asr",
+        local_infer_active: false,
+        local_infer_online: false,
+        llm_configured: true,
+        correction_enabled: true,
+        embedding_configured: false,
+        voiceprint_enabled: true,
+      },
+      refreshCapabilities: vi.fn(async () => {}),
+      pendingDraftsCount: 3,
+      refreshPendingDraftsCount: vi.fn(async () => {}),
+      railTab: "digests",
+      setRailTab: vi.fn(),
+      railCollapsed: false,
+      setRailCollapsed: vi.fn(),
+      toggleRail: vi.fn(),
+      railSearch: "",
+      setRailSearch: vi.fn(),
+      railFilterOpen: false,
+      setRailFilterOpen: vi.fn(),
+      uploadOpen: false,
+      openUploadDrawer: vi.fn(),
+      closeUploadDrawer: vi.fn(),
+      disconnect: vi.fn(async () => {}),
+    };
+
+    const { unmount } = render(
+      <RouterProvider>
+        <ShellProvider value={shellValue}>
+          <RailSlotProvider>
+            <StatsPage />
+            <Toaster />
+          </RailSlotProvider>
+        </ShellProvider>
+      </RouterProvider>,
+    );
+
+    expect(await screen.findByText("60m")).toBeInTheDocument();
+    expect(await screen.findByText("45m")).toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledWith(
+      expect.stringContaining("include_not_participated=true"),
+      expect.anything(),
+    );
+    expect(fetchSpy).toHaveBeenCalledWith(
+      expect.stringContaining("cursor=cur_2"),
+      expect.anything(),
+    );
+    unmount();
+
+    // Now simulate sessions failure -> trend error card shown while KPI stays visible
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith("/api/v1/stats")) {
+          return new Response(JSON.stringify(SAMPLE_STATS), { status: 200 });
+        }
+        if (url.startsWith("/api/v1/sessions")) {
+          return new Response(JSON.stringify({ error: "db busy" }), { status: 500 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    render(
+      <RouterProvider>
+        <ShellProvider value={shellValue}>
+          <RailSlotProvider>
+            <StatsPage />
+            <Toaster />
+          </RailSlotProvider>
+        </ShellProvider>
+      </RouterProvider>,
+    );
+
+    expect(await screen.findByTestId("stats-trend-error")).toHaveTextContent("趋势明细加载失败");
+    expect(screen.getByRole("button", { name: "重试趋势" })).toBeInTheDocument();
+    expect(screen.getByText("28 场")).toBeInTheDocument();
   });
 });

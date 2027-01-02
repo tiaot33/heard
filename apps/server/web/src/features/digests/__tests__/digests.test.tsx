@@ -15,7 +15,9 @@ import type { Capabilities, DigestResponse } from "@/lib/types";
 import { DigestsPage } from "../DigestsPage";
 import {
   buildDigestMarkdown,
+  buildFollowupKey,
   formatMastheadTitle,
+  formatSessionClock,
   formatTimezoneReadable,
   normalizeDigestResponse,
 } from "../format";
@@ -194,25 +196,57 @@ describe("Digests helpers (timezone & Markdown export)", () => {
     expect(formatTimezoneReadable("+08:00")).toBe("固定时区 (UTC+8)");
   });
 
-  it("formats masthead titles and builds structured Markdown with links and checkboxes", () => {
+  it("formats masthead titles, uses digest timezone for clocks, and builds absolute Markdown links with content-key checkboxes", () => {
     expect(formatMastheadTitle("daily", "2027-01-02")).toBe(
       "2027 · 01月02日 星期六 · 个人记忆日报",
     );
     expect(formatMastheadTitle("weekly", "2026-12-28", "2026-W53")).toBe(
       "2026 第 53 周 · 个人记忆周刊",
     );
+    // P2-10: timezone-accurate formatting (UTC vs +08:00)
+    expect(formatSessionClock("2027-01-02T10:00:00+08:00", "UTC")).toBe("02:00");
+    expect(formatSessionClock("2027-01-02T10:00:00+08:00", "Asia/Shanghai")).toBe("10:00");
 
-    const normalized = normalizeDigestResponse(SAMPLE_DIGEST, "daily", "2027-01-02");
-    const md = buildDigestMarkdown(normalized, { "2027-01-02:0": true });
+    const normalized = normalizeDigestResponse(
+      { ...SAMPLE_DIGEST, timezone: "Asia/Shanghai" },
+      "daily",
+      "2027-01-02",
+    );
+    const followupKey = buildFollowupKey("2027-01-02", normalized.digest!.follow_ups[0]);
+    const md = buildDigestMarkdown(
+      normalized,
+      { [followupKey]: true },
+      "http://127.0.0.1:4327/",
+    );
     expect(md).toContain("# 每日记忆简报 · 2027-01-02");
     expect(md).not.toMatch(/\bLocal\b/);
     expect(md).toContain("## 本周期总览");
     expect(md).toContain("## 主线结论");
-    expect(md).toContain("#/sessions/sess_01");
+    // P2-9: full absolute deep link usable from Obsidian/Feishu
+    expect(md).toContain("http://127.0.0.1:4327/#/sessions/sess_01");
     expect(md).toContain("- [x] 补齐 LLM 未配置与预算熔断引导态单测。");
     expect(md).toContain("## 语音闪念");
     expect(md).toContain("| 我（本人） | 3 场 |");
     expect(md).toContain("| 林致远 | 2 场 |");
+
+    // P2-3: prepending a new follow-up does NOT transfer [x] to index 0
+    const reordered = normalizeDigestResponse(
+      {
+        ...SAMPLE_DIGEST,
+        digest: {
+          ...SAMPLE_DIGEST.digest!,
+          follow_ups: [
+            { text: "新增的第一条待办", session_ids: ["sess_02"] },
+            ...SAMPLE_DIGEST.digest!.follow_ups!,
+          ],
+        },
+      },
+      "daily",
+      "2027-01-02",
+    );
+    const mdReordered = buildDigestMarkdown(reordered, { [followupKey]: true }, "http://127.0.0.1:4327/");
+    expect(mdReordered).toContain("- [ ] 新增的第一条待办");
+    expect(mdReordered).toContain("- [x] 补齐 LLM 未配置与预算熔断引导态单测。");
   });
 });
 
@@ -323,5 +357,115 @@ describe("DigestsPage (Option D broadsheet, Markdown copy, & non-dead-end guidan
     await waitFor(() => {
       expect(screen.getByTestId("route-hash")).toHaveTextContent("#/usage");
     });
+  });
+
+  it("does not block LLM digest generation when only daily_cloud_asr_limit is tripped (P2-2)", async () => {
+    renderDigestsHarness({
+      capabilities: makeCapabilities({
+        llm_configured: true,
+        budget: {
+          daily_cost_limit_usd: 10.0,
+          daily_cloud_asr_minutes: 30,
+          today_paid_cost_usd: 0.5,
+          today_cloud_asr_ms: 2_000_000,
+          today_cloud_asr_minutes: 33.3,
+          cost_ratio: 0.05,
+          asr_ratio: 1.11,
+          tripped: true,
+          trip_reason: "daily_cloud_asr_limit",
+          message: "今日云端转写时长已达软上限。",
+          override_active: false,
+          local_date: "2027-01-02",
+          resumes_at: "2027-01-03T00:00:00+08:00",
+        },
+      }),
+    });
+
+    expect(await screen.findByText("2027 · 01月02日 星期六 · 个人记忆日报")).toBeInTheDocument();
+    expect(screen.queryByTestId("digest-budget-guidance")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重生成" })).not.toBeDisabled();
+  });
+
+  it("discards stale in-flight generate POST response when user switches date (P2-1)", async () => {
+    const user = userEvent.setup();
+    let resolveGenerate!: (resp: Response) => void;
+    const generatePromise = new Promise<Response>((resolve) => {
+      resolveGenerate = resolve;
+    });
+
+    window.location.hash = "#/digests?period=daily&date=2027-01-02";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/v1/digests/generate" && init?.method === "POST") {
+          return generatePromise;
+        }
+        if (url.includes("date=2027-01-01")) {
+          return new Response(
+            JSON.stringify({
+              ...SAMPLE_DIGEST,
+              period_key: "2027-01-01",
+              date: "2027-01-01",
+              digest: { ...SAMPLE_DIGEST.digest!, overview: "一月一日专属总览" },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify(SAMPLE_DIGEST), { status: 200 });
+      }),
+    );
+
+    const shellValue: ShellContextValue = {
+      capabilities: makeCapabilities(),
+      refreshCapabilities: vi.fn(async () => {}),
+      pendingDraftsCount: 0,
+      refreshPendingDraftsCount: vi.fn(async () => {}),
+      railTab: "digests",
+      setRailTab: vi.fn(),
+      railCollapsed: false,
+      setRailCollapsed: vi.fn(),
+      toggleRail: vi.fn(),
+      railSearch: "",
+      setRailSearch: vi.fn(),
+      railFilterOpen: false,
+      setRailFilterOpen: vi.fn(),
+      uploadOpen: false,
+      openUploadDrawer: vi.fn(),
+      closeUploadDrawer: vi.fn(),
+      disconnect: vi.fn(async () => {}),
+    };
+
+    render(
+      <RouterProvider>
+        <ShellProvider value={shellValue}>
+          <RailSlotProvider>
+            <DigestsPage />
+            <Toaster />
+          </RailSlotProvider>
+        </ShellProvider>
+      </RouterProvider>,
+    );
+
+    expect(await screen.findByText(SAMPLE_DIGEST.digest!.overview!)).toBeInTheDocument();
+    // Trigger POST generate on 2027-01-02, then immediately switch to previous day 2027-01-01
+    await user.click(screen.getByRole("button", { name: "重生成" }));
+    await user.click(screen.getByRole("button", { name: "上一天" }));
+
+    expect(await screen.findByText("一月一日专属总览")).toBeInTheDocument();
+
+    // Now the stale POST from 2027-01-02 resolves — must NOT overwrite 2027-01-01!
+    resolveGenerate(
+      new Response(
+        JSON.stringify({
+          ...SAMPLE_DIGEST,
+          digest: { ...SAMPLE_DIGEST.digest!, overview: "过期二日生成结果" },
+        }),
+        { status: 200 },
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.getByText("一月一日专属总览")).toBeInTheDocument();
+    expect(screen.queryByText("过期二日生成结果")).not.toBeInTheDocument();
   });
 });

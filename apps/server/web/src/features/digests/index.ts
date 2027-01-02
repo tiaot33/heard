@@ -5,6 +5,7 @@ export {
   KIND_LABELS,
   SOURCE_TYPE_LABELS,
   buildDigestMarkdown,
+  buildFollowupKey,
   formatDateTimeReadable,
   formatDuration,
   formatDurationCompact,
@@ -16,5 +17,6 @@ export {
   formatSourceTypeLabel,
   formatTimezoneReadable,
   formatTimezoneShort,
+  resolveAppBaseUrl,
   resolveBrowserTimezone,
 } from "./format";

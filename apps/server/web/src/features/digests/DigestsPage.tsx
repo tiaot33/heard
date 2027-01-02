@@ -12,7 +12,7 @@ import {
   RefreshCw,
   SlidersHorizontal,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRegisterRailSlot, useShell } from "@/app/shell-context";
 import {
   Badge,
@@ -36,8 +36,10 @@ import { DigestsRailSlot } from "./DigestsRailSlot";
 import "./digests.css";
 import {
   type DigestPeriod,
+  type NormalizedDigestItem,
   type NormalizedDigestResponse,
   buildDigestMarkdown,
+  buildFollowupKey,
   copyTextToClipboard,
   downloadMarkdownFile,
   formatDateTimeReadable,
@@ -98,6 +100,11 @@ export function DigestsPage() {
   const [checkedFollowups, setCheckedFollowups] = useState<Record<string, boolean>>({});
   const [previewOpen, setPreviewOpen] = useState(false);
 
+  // Monotonic request generation & active AbortController shared by GET load, manual retry,
+  // and POST generate so switching period/date always discards stale in-flight responses.
+  const reqSeqRef = useRef(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
+
   const railSlot = useMemo(
     () => (
       <DigestsRailSlot
@@ -110,34 +117,39 @@ export function DigestsPage() {
   );
   useRegisterRailSlot("digests", railSlot);
 
-  const loadCurrentDigest = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoading(true);
-      setLoadError("");
-      try {
-        const raw = await fetchDigestByPeriodDate(period, dateISO, signal);
-        if (signal?.aborted) return;
-        const normalized = normalizeDigestResponse(raw, period, dateISO);
-        setDigestData(normalized);
-        setCheckedFollowups(loadTodoState(normalized.period_key));
-      } catch (err) {
-        if (signal?.aborted) return;
-        setDigestData(null);
-        setLoadError(err instanceof Error ? err.message : "加载记忆简报失败，请稍后重试。");
-      } finally {
-        if (!signal?.aborted) {
-          setLoading(false);
-        }
+  const loadCurrentDigest = useCallback(async () => {
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+    const seq = ++reqSeqRef.current;
+
+    setLoading(true);
+    setGenerating(false);
+    setLoadError("");
+    try {
+      const raw = await fetchDigestByPeriodDate(period, dateISO, controller.signal);
+      if (controller.signal.aborted || reqSeqRef.current !== seq) return;
+      const normalized = normalizeDigestResponse(raw, period, dateISO);
+      setDigestData(normalized);
+      setCheckedFollowups(loadTodoState(normalized.period_key));
+    } catch (err) {
+      if (controller.signal.aborted || reqSeqRef.current !== seq) return;
+      setDigestData(null);
+      setLoadError(err instanceof Error ? err.message : "加载记忆简报失败，请稍后重试。");
+    } finally {
+      if (!controller.signal.aborted && reqSeqRef.current === seq) {
+        setLoading(false);
       }
-    },
-    [period, dateISO],
-  );
+    }
+  }, [period, dateISO]);
 
   useEffect(() => {
-    const controller = new AbortController();
     setRuntimeBlock(null);
-    void loadCurrentDigest(controller.signal);
-    return () => controller.abort();
+    void loadCurrentDigest();
+    return () => {
+      reqSeqRef.current += 1;
+      activeAbortRef.current?.abort();
+    };
   }, [loadCurrentDigest]);
 
   const effectiveResp = useMemo(
@@ -148,8 +160,13 @@ export function DigestsPage() {
   const llmUnconfigured =
     runtimeBlock === "llm_unconfigured" ||
     (capabilities !== null && capabilities.llm_configured === false);
+  // Go backend only blocks digest generation on daily cost limit, not on ASR-only minute cap.
   const budgetTripped =
-    runtimeBlock === "budget_exceeded" || Boolean(capabilities?.budget?.tripped);
+    runtimeBlock === "budget_exceeded" ||
+    Boolean(
+      capabilities?.budget?.tripped &&
+        capabilities.budget.trip_reason !== "daily_cloud_asr_limit",
+    );
   const blockedKind: DigestBlockKind = budgetTripped
     ? "budget_exceeded"
     : llmUnconfigured
@@ -158,7 +175,8 @@ export function DigestsPage() {
 
   const digestContent = effectiveResp.digest;
   const hasContent = Boolean(digestContent);
-  const tzReadable = formatTimezoneReadable(effectiveResp.timezone || capabilities?.timezone);
+  const effectiveTimezone = effectiveResp.timezone || capabilities?.timezone;
+  const tzReadable = formatTimezoneReadable(effectiveTimezone);
   const mastheadTitle = formatMastheadTitle(
     effectiveResp.period_type,
     effectiveResp.date,
@@ -194,14 +212,23 @@ export function DigestsPage() {
 
   async function handleGenerate(force: boolean) {
     if (generating) return;
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+    const seq = ++reqSeqRef.current;
+
     setGenerating(true);
     setLoadError("");
     try {
-      const raw = await requestGenerateDigest({
-        period,
-        date: dateISO,
-        force,
-      });
+      const raw = await requestGenerateDigest(
+        {
+          period,
+          date: dateISO,
+          force,
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted || reqSeqRef.current !== seq) return;
       const normalized = normalizeDigestResponse(raw, period, dateISO);
       setDigestData(normalized);
       setCheckedFollowups(loadTodoState(normalized.period_key));
@@ -216,6 +243,7 @@ export function DigestsPage() {
         notify.warning(normalized.empty_reason);
       }
     } catch (err) {
+      if (controller.signal.aborted || reqSeqRef.current !== seq) return;
       const block = classifyDigestError(err);
       if (block) {
         setRuntimeBlock(block);
@@ -223,7 +251,9 @@ export function DigestsPage() {
       }
       notify.error(err instanceof Error ? err.message : "生成记忆简报失败");
     } finally {
-      setGenerating(false);
+      if (!controller.signal.aborted && reqSeqRef.current === seq) {
+        setGenerating(false);
+      }
     }
   }
 
@@ -256,8 +286,8 @@ export function DigestsPage() {
     });
   }
 
-  function handleToggleFollowup(idx: number) {
-    const key = `${effectiveResp.period_key}:${idx}`;
+  function handleToggleFollowup(item: NormalizedDigestItem) {
+    const key = buildFollowupKey(effectiveResp.period_key, item);
     setCheckedFollowups((prev) => {
       const next = { ...prev, [key]: !prev[key] };
       saveTodoState(effectiveResp.period_key, next);
@@ -280,8 +310,8 @@ export function DigestsPage() {
     void setQueryParams({ period, date: todayISO });
   }
 
-  const doneFollowups = (digestContent?.follow_ups ?? []).filter((_, idx) =>
-    Boolean(checkedFollowups[`${effectiveResp.period_key}:${idx}`]),
+  const doneFollowups = (digestContent?.follow_ups ?? []).filter((item) =>
+    Boolean(checkedFollowups[buildFollowupKey(effectiveResp.period_key, item)]),
   ).length;
 
   const budgetInfo = capabilities?.budget;
@@ -325,7 +355,7 @@ export function DigestsPage() {
             ) : effectiveResp.cached ? (
               <Badge tone="ok">
                 {effectiveResp.generated_at
-                  ? `已缓存 · ${formatGeneratedTime(effectiveResp.generated_at)}`
+                  ? `已缓存 · ${formatGeneratedTime(effectiveResp.generated_at, effectiveTimezone)}`
                   : "已缓存"}
               </Badge>
             ) : (
@@ -552,8 +582,11 @@ export function DigestsPage() {
               </div>
               {budgetInfo.resumes_at ? (
                 <span>
-                  预计恢复：<strong>{formatDateTimeReadable(budgetInfo.resumes_at)}</strong> ·{" "}
-                  {tzReadable}
+                  预计恢复：
+                  <strong>
+                    {formatDateTimeReadable(budgetInfo.resumes_at, effectiveTimezone)}
+                  </strong>{" "}
+                  · {tzReadable}
                 </span>
               ) : null}
             </div>
@@ -680,7 +713,13 @@ export function DigestsPage() {
                   variant="secondary"
                   size="sm"
                   onClick={() =>
-                    void navigate({ route: "sessions", query: { date: effectiveResp.date } })
+                    void navigate({
+                      route: "sessions",
+                      query:
+                        effectiveResp.period_type === "weekly"
+                          ? { from: effectiveResp.from || undefined, to: effectiveResp.to || undefined }
+                          : { date: effectiveResp.date },
+                    })
                   }
                 >
                   <span>先去浏览这 {effectiveResp.eligible_session_count} 场原始会话</span>
@@ -847,19 +886,19 @@ export function DigestsPage() {
 
                 {digestContent.follow_ups.length > 0 ? (
                   digestContent.follow_ups.map((item, idx) => {
-                    const key = `${effectiveResp.period_key}:${idx}`;
+                    const key = buildFollowupKey(effectiveResp.period_key, item);
                     const checked = Boolean(checkedFollowups[key]);
                     const firstSid = item.session_ids[0];
                     const firstSess = firstSid ? sessionMap.get(firstSid) : undefined;
                     return (
-                      <div key={key} className="dg-todo-row">
+                      <div key={`${key}-${idx}`} className="dg-todo-row">
                         <button
                           type="button"
                           role="checkbox"
                           aria-checked={checked}
                           aria-label={`标记承诺完成：${item.text.slice(0, 20)}`}
                           className="dg-check-btn"
-                          onClick={() => handleToggleFollowup(idx)}
+                          onClick={() => handleToggleFollowup(item)}
                         >
                           {checked ? <Check size={11} /> : null}
                         </button>

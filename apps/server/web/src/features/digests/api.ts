@@ -12,11 +12,14 @@ export async function fetchDigestByPeriodDate(
   return apiRequest<DigestResponse>(`/api/v1/digests?${qs.toString()}`, { signal });
 }
 
-export async function requestGenerateDigest(input: {
-  period: DigestPeriod;
-  date: string;
-  force?: boolean;
-}): Promise<DigestResponse> {
+export async function requestGenerateDigest(
+  input: {
+    period: DigestPeriod;
+    date: string;
+    force?: boolean;
+  },
+  signal?: AbortSignal,
+): Promise<DigestResponse> {
   return apiRequest<DigestResponse>("/api/v1/digests/generate", {
     method: "POST",
     body: {
@@ -24,6 +27,7 @@ export async function requestGenerateDigest(input: {
       date: input.date,
       force: Boolean(input.force),
     },
+    signal,
   });
 }
 

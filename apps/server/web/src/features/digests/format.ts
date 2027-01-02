@@ -289,35 +289,119 @@ export function formatDigestRangeLabel(periodType: DigestPeriod, dateStr: string
   return "00:00 ~ 23:59";
 }
 
-export function formatSessionClock(raw: string): string {
+function parseFixedOffsetMinutes(raw: string): number | null {
+  const m = raw.match(/^([+-])(\d{2}):(\d{2})$/);
+  if (!m) return null;
+  const sign = m[1] === "-" ? -1 : 1;
+  const hh = Number.parseInt(m[2], 10);
+  const mm = Number.parseInt(m[3], 10);
+  return sign * (hh * 60 + mm);
+}
+
+function formatDatePartsInTimeZone(
+  d: Date,
+  rawTimeZone?: string,
+): { y: string; mo: string; day: string; hh: string; mm: string } {
+  const trimmed = (rawTimeZone ?? "").trim();
+  const isLocal = !trimmed || trimmed.toLowerCase() === "local";
+  if (!isLocal) {
+    const fixedMin = parseFixedOffsetMinutes(trimmed);
+    if (fixedMin !== null) {
+      const shifted = new Date(d.getTime() + fixedMin * 60_000);
+      return {
+        y: String(shifted.getUTCFullYear()),
+        mo: String(shifted.getUTCMonth() + 1).padStart(2, "0"),
+        day: String(shifted.getUTCDate()).padStart(2, "0"),
+        hh: String(shifted.getUTCHours()).padStart(2, "0"),
+        mm: String(shifted.getUTCMinutes()).padStart(2, "0"),
+      };
+    }
+    try {
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: trimmed,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      }).formatToParts(d);
+      const pick = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+      const y = pick("year");
+      const mo = pick("month");
+      const day = pick("day");
+      const hh = pick("hour") === "24" ? "00" : pick("hour");
+      const mm = pick("minute");
+      if (y && mo && day && hh && mm) {
+        return { y, mo, day, hh, mm };
+      }
+    } catch {
+      // Invalid IANA timezone; fall through to local wall clock.
+    }
+  }
+  return {
+    y: String(d.getFullYear()),
+    mo: String(d.getMonth() + 1).padStart(2, "0"),
+    day: String(d.getDate()).padStart(2, "0"),
+    hh: String(d.getHours()).padStart(2, "0"),
+    mm: String(d.getMinutes()).padStart(2, "0"),
+  };
+}
+
+export function formatSessionClock(raw: string, timeZone?: string): string {
   if (!raw) return "";
   if (/^\d{2}:\d{2}$/.test(raw.trim())) return raw.trim();
   const d = new Date(raw);
   if (Number.isNaN(d.getTime())) return raw.slice(0, 16);
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
+  const { hh, mm } = formatDatePartsInTimeZone(d, timeZone);
   return `${hh}:${mm}`;
 }
 
-export function formatGeneratedTime(raw?: string): string {
+export function formatGeneratedTime(raw?: string, timeZone?: string): string {
   if (!raw) return "";
   const d = new Date(raw);
   if (Number.isNaN(d.getTime())) return raw;
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
+  const { hh, mm } = formatDatePartsInTimeZone(d, timeZone);
   return `${hh}:${mm}`;
 }
 
-export function formatDateTimeReadable(raw?: string): string {
+export function formatDateTimeReadable(raw?: string, timeZone?: string): string {
   if (!raw) return "";
   const d = new Date(raw);
   if (Number.isNaN(d.getTime())) return raw;
-  const y = d.getFullYear();
-  const mo = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
+  const { y, mo, day, hh, mm } = formatDatePartsInTimeZone(d, timeZone);
   return `${y}-${mo}-${day} ${hh}:${mm}`;
+}
+
+/**
+ * Compute a deterministic content-based persistence key for a follow-up item
+ * so regenerating a digest with reordered/inserted items does not transfer
+ * completion checkboxes to unrelated commitments.
+ */
+export function buildFollowupKey(
+  periodKey: string,
+  item: Pick<NormalizedDigestItem, "text" | "session_ids">,
+): string {
+  const normText = item.text.trim().replace(/\s+/g, " ");
+  const normSids = Array.from(new Set(item.session_ids.map((s) => s.trim()).filter(Boolean)))
+    .sort()
+    .join(",");
+  const payload = `${normText}\u001f${normSids}`;
+  // 32-bit FNV-1a hash — compact, deterministic, collision-safe for per-digest follow-up lists.
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < payload.length; i += 1) {
+    hash ^= payload.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${periodKey}:${(hash >>> 0).toString(36)}`;
+}
+
+export function resolveAppBaseUrl(): string {
+  if (typeof window === "undefined") return "";
+  const origin = window.location?.origin ?? "";
+  if (!/^https?:\/\//i.test(origin)) return "";
+  const pathname = window.location?.pathname || "/";
+  return `${origin}${pathname}`;
 }
 
 export function formatShortTitle(title: string, maxLen = 14): string {
@@ -396,7 +480,7 @@ export function normalizeDigestResponse(
             : formatShortTitle(title),
         kind: typeof obj.kind === "string" ? obj.kind : "meeting",
         started_at: startedAt,
-        clock_label: formatSessionClock(startedAt),
+        clock_label: formatSessionClock(startedAt, raw?.timezone),
         duration_ms: dur,
         source_app: typeof obj.source_app === "string" ? obj.source_app : undefined,
       });
@@ -504,6 +588,7 @@ export function normalizeDigestResponse(
 export function buildDigestMarkdown(
   resp: NormalizedDigestResponse,
   checkedFollowups: Record<string, boolean> = {},
+  baseUrl?: string,
 ): string {
   const kindTitle = resp.period_type === "weekly" ? "每周记忆周报" : "每日记忆简报";
   if (!resp.digest) {
@@ -511,6 +596,9 @@ export function buildDigestMarkdown(
   }
   const d = resp.digest;
   const sessMap = new Map(d.sessions.map((s) => [s.session_id, s]));
+  const linkBase = baseUrl !== undefined ? baseUrl : resolveAppBaseUrl();
+  const buildSessionUrl = (sessionId: string) =>
+    `${linkBase}#/sessions/${encodeURIComponent(sessionId)}`;
 
   const formatRefs = (ids: string[]): string => {
     if (!ids.length) return "";
@@ -518,7 +606,7 @@ export function buildDigestMarkdown(
       const s = sessMap.get(id);
       if (!s) return id;
       const prefix = s.clock_label ? `${s.clock_label} ` : "";
-      return `[${prefix}${s.title}](#/sessions/${encodeURIComponent(s.session_id)})`;
+      return `[${prefix}${s.title}](${buildSessionUrl(s.session_id)})`;
     });
     return `  \n  来源：${parts.join(" · ")}`;
   };
@@ -535,7 +623,7 @@ export function buildDigestMarkdown(
     `- **覆盖会话**：${sessionCount} 场有效会话${resp.total_duration_ms > 0 ? ` · 总计 ${formatDuration(resp.total_duration_ms)}` : ""}`,
   ];
   if (resp.generated_at) {
-    lines.push(`- **生成时间**：${formatDateTimeReadable(resp.generated_at)}`);
+    lines.push(`- **生成时间**：${formatDateTimeReadable(resp.generated_at, resp.timezone)}`);
   }
 
   lines.push("", "## 本周期总览", "", d.overview || "（无总览）");
@@ -550,8 +638,9 @@ export function buildDigestMarkdown(
 
   if (d.follow_ups.length > 0) {
     lines.push("", "## 待跟进承诺", "");
-    d.follow_ups.forEach((item, idx) => {
-      const checked = Boolean(checkedFollowups[`${resp.period_key}:${idx}`]);
+    d.follow_ups.forEach((item) => {
+      const key = buildFollowupKey(resp.period_key, item);
+      const checked = Boolean(checkedFollowups[key]);
       const meta = [item.owner, item.due].filter(Boolean).join(" · ");
       lines.push(
         `- [${checked ? "x" : " "}] ${item.text}${meta ? `（${meta}）` : ""}${formatRefs(item.session_ids)}`,
@@ -566,7 +655,7 @@ export function buildDigestMarkdown(
       const stamp = item.recorded_at || refSess?.clock_label || "";
       lines.push(`> ${item.text}${stamp ? ` — ${stamp}` : ""}`);
       if (refSess) {
-        lines.push(`> 来源：[${refSess.title}](#/sessions/${encodeURIComponent(refSess.session_id)})`);
+        lines.push(`> 来源：[${refSess.title}](${buildSessionUrl(refSess.session_id)})`);
       }
       lines.push("");
     });

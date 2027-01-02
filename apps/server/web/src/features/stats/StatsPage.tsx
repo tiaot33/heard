@@ -41,12 +41,15 @@ import "./stats.css";
  */
 export function StatsPage() {
   const { state, navigate, setQueryParams } = useRouter();
-  const { capabilities, pendingDraftsCount, openUploadDrawer } = useShell();
+  const { pendingDraftsCount, openUploadDrawer } = useShell();
 
   const granularity: StatsGranularity = parseGranularity(state.query.granularity);
+  const requestTimezone = useMemo(() => resolveBrowserTimezone(), []);
   const [dimTab, setDimTab] = useState<StatsDimensionTab>("source_app");
   const [stats, setStats] = useState<VoiceStatsOutput | null>(null);
   const [windowSessions, setWindowSessions] = useState<SessionSummary[]>([]);
+  const [trendError, setTrendError] = useState("");
+  const [trendTruncated, setTrendTruncated] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [refreshTick, setRefreshTick] = useState(0);
@@ -58,33 +61,58 @@ export function StatsPage() {
     async (signal?: AbortSignal) => {
       setLoading(true);
       setLoadError("");
-      const tz = resolveBrowserTimezone();
+      setTrendError("");
+      setTrendTruncated(false);
       try {
-        const statsData = await getVoiceStats(granularity, tz);
+        const statsData = await getVoiceStats(granularity, requestTimezone);
         if (signal?.aborted) return;
         setStats(statsData);
 
-        // Fetch sessions within the exact [from, to] window for trend bucketing.
-        // Intentionally capped at limit=200 (1 lightweight read-only request) to keep
-        // the dashboard fast without adding a new backend time-series endpoint.
+        // Fetch sessions within the exact [from, to] window via cursor pagination (up to 5 pages
+        // = 500 sessions max) so busy 30d windows are not silently truncated at Go's 100-item cap.
+        // Includes non-self-participated sessions to align with Go GetVoiceStats scope.
         if ((statsData.session_count ?? 0) > 0 && statsData.from && statsData.to) {
           try {
-            const qs = new URLSearchParams({
-              from: statsData.from,
-              to: statsData.to,
-              limit: "200",
-            });
-            const sessOut = await apiRequest<ListSessionsOutput>(
-              `/api/v1/sessions?${qs.toString()}`,
-              { signal },
+            const MAX_TREND_PAGES = 5;
+            const collected: SessionSummary[] = [];
+            let cursor = "";
+            let truncated = false;
+            for (let page = 0; page < MAX_TREND_PAGES; page += 1) {
+              const qs = new URLSearchParams({
+                from: statsData.from,
+                to: statsData.to,
+                limit: "100",
+                include_not_participated: "true",
+              });
+              if (cursor) qs.set("cursor", cursor);
+              const sessOut = await apiRequest<ListSessionsOutput>(
+                `/api/v1/sessions?${qs.toString()}`,
+                { signal },
+              );
+              if (signal?.aborted) return;
+              if (Array.isArray(sessOut.sessions)) {
+                collected.push(...sessOut.sessions);
+              }
+              if (!sessOut.has_more || !sessOut.next_cursor) {
+                break;
+              }
+              cursor = sessOut.next_cursor;
+              if (page === MAX_TREND_PAGES - 1) {
+                truncated = true;
+              }
+            }
+            if (!signal?.aborted) {
+              setWindowSessions(collected);
+              setTrendTruncated(truncated);
+            }
+          } catch (err) {
+            if (signal?.aborted) return;
+            setWindowSessions([]);
+            setTrendError(
+              err instanceof Error
+                ? `趋势明细加载失败：${err.message}`
+                : "趋势明细加载失败，上方聚合指标不受影响。",
             );
-            if (!signal?.aborted) {
-              setWindowSessions(Array.isArray(sessOut.sessions) ? sessOut.sessions : []);
-            }
-          } catch {
-            if (!signal?.aborted) {
-              setWindowSessions([]);
-            }
           }
         } else {
           setWindowSessions([]);
@@ -98,7 +126,7 @@ export function StatsPage() {
         }
       }
     },
-    [granularity],
+    [granularity, requestTimezone],
   );
 
   useEffect(() => {
@@ -107,7 +135,8 @@ export function StatsPage() {
     return () => controller.abort();
   }, [loadStatsData, refreshTick]);
 
-  const tzReadable = formatTimezoneReadable(capabilities?.timezone);
+  // Display the exact timezone used for GET /api/v1/stats aggregation.
+  const tzReadable = formatTimezoneReadable(requestTimezone);
   const granLabel = getGranularityLabel(granularity);
 
   const trendBuckets = useMemo(() => {
@@ -202,7 +231,9 @@ export function StatsPage() {
         <div>
           <h1 className="st-title">统计看板</h1>
           <div className="st-range tabular-nums">
-            <span>{stats ? formatStatsRange(stats.from, stats.to) : `${granLabel}滚动窗口`}</span>
+            <span>
+              {stats ? formatStatsRange(stats.from, stats.to, requestTimezone) : `${granLabel}滚动窗口`}
+            </span>
             <span aria-hidden="true">·</span>
             <span className="font-mono-code" data-testid="stats-timezone">
               {tzReadable}
@@ -374,9 +405,11 @@ export function StatsPage() {
                 <div>
                   <h2 className="st-chart-title">录音时长趋势（{granLabel}）</h2>
                   <p className="st-chart-sub tabular-nums">
-                    {trendSummary.peak
-                      ? `单桶均值 ${formatDuration(trendSummary.avgMins * 60_000)} · 峰值 ${trendSummary.peak.label}（${formatDuration(trendSummary.peak.mins * 60_000)} / ${trendSummary.peak.sessions} 场）· 点击柱条下钻`
-                      : `共 ${stats.session_count} 场有效记录 · 点击日期柱条下钻会话列表`}
+                    {trendError
+                      ? "明细趋势暂不可用，右侧聚合 KPI 仍为准确数据"
+                      : trendSummary.peak
+                        ? `单桶均值 ${formatDuration(trendSummary.avgMins * 60_000)} · 峰值 ${trendSummary.peak.label}（${formatDuration(trendSummary.peak.mins * 60_000)} / ${trendSummary.peak.sessions} 场）${trendTruncated ? ` · 仅汇总最近 ${windowSessions.length} 场` : ""} · 点击柱条下钻`
+                        : `共 ${stats.session_count} 场有效记录 · 点击日期柱条下钻会话列表`}
                   </p>
                 </div>
                 <Badge tone="neutral">
@@ -384,58 +417,68 @@ export function StatsPage() {
                 </Badge>
               </div>
 
-              <div className="st-trend-stage">
-                <div className={trendGridClass}>
-                  {trendBuckets.map((pt) => {
-                    const isPeak = trendSummary.peak?.key === pt.key;
-                    const barHeight =
-                      pt.mins > 0
-                        ? Math.max(8, Math.round((pt.mins / trendSummary.maxMins) * 114))
-                        : 4;
-                    const barY = 120 - barHeight;
-                    return (
-                      <button
-                        key={pt.key}
-                        type="button"
-                        className="st-trend-col"
-                        data-peak={isPeak ? "true" : "false"}
-                        aria-label={`${pt.label}，${pt.mins} 分钟，${pt.sessions} 场会话，点击下钻`}
-                        title={`${pt.dateKey} · ${pt.mins} 分钟 · ${pt.sessions} 场会话`}
-                        onClick={() =>
-                          void navigate(buildDrilldownTarget("date", pt.dateKey))
-                        }
-                      >
-                        <span className="st-trend-val tabular-nums">
-                          {pt.mins > 0 ? `${pt.mins}m` : "0"}
-                        </span>
-                        <svg
-                          className="st-trend-bar-svg"
-                          viewBox="0 0 40 120"
-                          preserveAspectRatio="none"
-                          aria-hidden="true"
+              {trendError ? (
+                <div className="st-trend-error-box" role="alert" data-testid="stats-trend-error">
+                  <span>{trendError}</span>
+                  <Button variant="secondary" size="xs" onClick={handleRefresh}>
+                    <RefreshCw size={12} />
+                    <span>重试趋势</span>
+                  </Button>
+                </div>
+              ) : (
+                <div className="st-trend-stage">
+                  <div className={trendGridClass}>
+                    {trendBuckets.map((pt) => {
+                      const isPeak = trendSummary.peak?.key === pt.key;
+                      const barHeight =
+                        pt.mins > 0
+                          ? Math.max(8, Math.round((pt.mins / trendSummary.maxMins) * 114))
+                          : 4;
+                      const barY = 120 - barHeight;
+                      return (
+                        <button
+                          key={pt.key}
+                          type="button"
+                          className="st-trend-col"
+                          data-peak={isPeak ? "true" : "false"}
+                          aria-label={`${pt.rangeLabel}，${pt.mins} 分钟，${pt.sessions} 场会话，点击下钻`}
+                          title={`${pt.rangeLabel} · ${pt.mins} 分钟 · ${pt.sessions} 场会话`}
+                          onClick={() =>
+                            void navigate(buildDrilldownTarget("date", pt.dateKey))
+                          }
                         >
-                          <rect
-                            x="3"
-                            y={barY}
-                            width="34"
-                            height={barHeight}
-                            rx="5"
-                            className="st-trend-rect"
-                          />
-                        </svg>
-                      </button>
-                    );
-                  })}
-                </div>
+                          <span className="st-trend-val tabular-nums">
+                            {pt.mins > 0 ? `${pt.mins}m` : "0"}
+                          </span>
+                          <svg
+                            className="st-trend-bar-svg"
+                            viewBox="0 0 40 120"
+                            preserveAspectRatio="none"
+                            aria-hidden="true"
+                          >
+                            <rect
+                              x="3"
+                              y={barY}
+                              width="34"
+                              height={barHeight}
+                              rx="5"
+                              className="st-trend-rect"
+                            />
+                          </svg>
+                        </button>
+                      );
+                    })}
+                  </div>
 
-                <div className={trendAxisClass} aria-hidden="true">
-                  {trendBuckets.map((pt) => (
-                    <span key={`${pt.key}-axis`} className="st-trend-axis-label">
-                      {pt.label}
-                    </span>
-                  ))}
+                  <div className={trendAxisClass} aria-hidden="true">
+                    {trendBuckets.map((pt) => (
+                      <span key={`${pt.key}-axis`} className="st-trend-axis-label">
+                        {pt.label}
+                      </span>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              )}
 
               {/* Quiet Dual-Track Self / Remote Ratio Bar */}
               <div className="st-dual-strip">
@@ -561,17 +604,8 @@ export function StatsPage() {
                   </div>
                   {dimensionRows.map((row) => {
                     const barW = Math.max(3, Math.min(100, Math.round(row.ratio * 100)));
-                    return (
-                      <button
-                        key={`${row.param}:${row.rawKey}`}
-                        type="button"
-                        className="st-dim-row"
-                        onClick={() =>
-                          void navigate(
-                            buildDrilldownTarget(row.param, row.rawKey, granularity),
-                          )
-                        }
-                      >
+                    const cells = (
+                      <>
                         <span className="st-dim-name">{row.label}</span>
                         <span className="st-dim-num st-dim-col-sessions tabular-nums">
                           {row.session_count} 场
@@ -606,8 +640,35 @@ export function StatsPage() {
                           </span>
                         </span>
                         <span className="st-dim-chev" aria-hidden="true">
-                          <ChevronRight size={14} />
+                          {row.drillable ? <ChevronRight size={14} /> : null}
                         </span>
+                      </>
+                    );
+
+                    if (!row.drillable) {
+                      return (
+                        <div
+                          key={`${row.param}:${row.rawKey}`}
+                          className="st-dim-row st-dim-row-static"
+                          title="未标注应用暂不支持按应用筛选"
+                        >
+                          {cells}
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <button
+                        key={`${row.param}:${row.rawKey}`}
+                        type="button"
+                        className="st-dim-row"
+                        onClick={() =>
+                          void navigate(
+                            buildDrilldownTarget(row.param, row.rawKey, granularity),
+                          )
+                        }
+                      >
+                        {cells}
                       </button>
                     );
                   })}

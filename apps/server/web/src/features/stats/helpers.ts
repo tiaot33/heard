@@ -33,6 +33,7 @@ export interface TrendBucket {
   key: string;
   label: string;
   dateKey: string;
+  rangeLabel: string;
   mins: number;
   sessions: number;
 }
@@ -44,11 +45,12 @@ export interface DimensionRow {
   session_count: number;
   duration_ms: number;
   ratio: number;
+  drillable: boolean;
 }
 
-export function formatStatsRange(fromIso?: string, toIso?: string): string {
-  const fromStr = formatDateTimeReadable(fromIso);
-  const toStr = formatDateTimeReadable(toIso);
+export function formatStatsRange(fromIso?: string, toIso?: string, timeZone?: string): string {
+  const fromStr = formatDateTimeReadable(fromIso, timeZone);
+  const toStr = formatDateTimeReadable(toIso, timeZone);
   if (fromStr && toStr) return `${fromStr} ~ ${toStr}`;
   return fromStr || toStr || "当前滚动窗口";
 }
@@ -64,19 +66,28 @@ export function buildDimensionRows(
         ? stats.by_source_type || {}
         : stats.by_kind || {};
 
-  const rows: DimensionRow[] = Object.entries(sourceMap).map(([rawKey, item]) => ({
-    rawKey,
-    label:
-      dimTab === "source_app"
-        ? formatSourceAppLabel(rawKey)
-        : dimTab === "source_type"
-          ? formatSourceTypeLabel(rawKey)
-          : formatKindLabel(rawKey),
-    param: dimTab,
-    session_count: item?.session_count ?? 0,
-    duration_ms: item?.duration_ms ?? 0,
-    ratio: item?.ratio ?? 0,
-  }));
+  const rows: DimensionRow[] = Object.entries(sourceMap).map(([rawKey, item]) => {
+    const isUnknownPlaceholder =
+      dimTab === "source_app" &&
+      (!rawKey.trim() || rawKey.trim().toLowerCase() === "unknown");
+    return {
+      rawKey,
+      label:
+        dimTab === "source_app"
+          ? formatSourceAppLabel(rawKey)
+          : dimTab === "source_type"
+            ? formatSourceTypeLabel(rawKey)
+            : formatKindLabel(rawKey),
+      param: dimTab,
+      session_count: item?.session_count ?? 0,
+      duration_ms: item?.duration_ms ?? 0,
+      ratio: item?.ratio ?? 0,
+      // Go GetVoiceStats maps empty source_app to "unknown", whereas ListSessions filters by
+      // exact equality source_app='unknown' (0 rows). Keep placeholder rows read-only until
+      // Phase 2 aligns empty-app filtering across backend and #131.
+      drillable: !isUnknownPlaceholder,
+    };
+  });
 
   rows.sort((a, b) => b.duration_ms - a.duration_ms || b.session_count - a.session_count);
   return rows;
@@ -102,10 +113,14 @@ export function buildDrilldownTarget(
 }
 
 /**
- * Bucket sessions into clean monochrome trend bars matching the rolling stats window:
+ * Bucket completed (`status === "done"`) sessions into clean monochrome trend bars matching
+ * the rolling stats window:
  * - 24h: 8 slots x 3 hours ending at `to`
  * - 7d:  7 daily calendar slots ending at `to`'s local day
  * - 30d: 10 slots x 3 days ending at `to`'s local day
+ *
+ * Sessions that start before the window left boundary but end inside the window are assigned
+ * to the first bucket with their clamped overlap duration, matching Go's overlap semantics.
  */
 export function buildTrendBuckets(
   granularity: StatsGranularity,
@@ -126,29 +141,40 @@ export function buildTrendBuckets(
         );
 
   const validSessions = sessions
-    .map((s) => ({
-      ts: new Date(s.started_at).getTime(),
-      durationMs: Math.max(0, s.duration_ms || 0),
-    }))
-    .filter((s) => Number.isFinite(s.ts));
+    .filter((s) => s.status === "done")
+    .map((s) => {
+      const startTs = new Date(s.started_at).getTime();
+      const durationMs = Math.max(0, s.duration_ms || 0);
+      const parsedEnd = s.ended_at ? new Date(s.ended_at).getTime() : Number.NaN;
+      const endTs =
+        Number.isFinite(parsedEnd) && parsedEnd >= startTs ? parsedEnd : startTs + durationMs;
+      return { startTs, endTs, durationMs };
+    })
+    .filter((s) => Number.isFinite(s.startTs));
 
   if (granularity === "24h") {
     const slotCount = 8;
-    const totalMs = Math.max(3_600_000, endDate.getTime() - startDate.getTime());
+    const windowStartMs = startDate.getTime();
+    const windowEndMs = endDate.getTime();
+    const totalMs = Math.max(3_600_000, windowEndMs - windowStartMs);
     const stepMs = totalMs / slotCount;
     const buckets: TrendBucket[] = [];
 
     for (let i = 0; i < slotCount; i += 1) {
-      const slotStart = startDate.getTime() + i * stepMs;
-      const slotEnd = i === slotCount - 1 ? endDate.getTime() + 1 : slotStart + stepMs;
+      const slotStart = windowStartMs + i * stepMs;
+      const slotEnd = i === slotCount - 1 ? windowEndMs + 1 : slotStart + stepMs;
       const midDate = new Date(slotStart + stepMs / 2);
       const hh = String(midDate.getHours()).padStart(2, "0");
       const dateKey = formatLocalDateISO(midDate);
       let durMs = 0;
       let count = 0;
       for (const s of validSessions) {
-        if (s.ts >= slotStart && s.ts < slotEnd) {
+        if (s.startTs >= slotStart && s.startTs < slotEnd) {
           durMs += s.durationMs;
+          count += 1;
+        } else if (i === 0 && s.startTs < windowStartMs && s.endTs > windowStartMs) {
+          // Cross-left-boundary session overlapping into the rolling window -> attribute to first bucket.
+          durMs += Math.max(0, Math.min(s.endTs, windowEndMs) - windowStartMs);
           count += 1;
         }
       }
@@ -156,6 +182,7 @@ export function buildTrendBuckets(
         key: `24h-${i}`,
         label: `${hh}时`,
         dateKey,
+        rangeLabel: `${dateKey} ${hh}时档`,
         mins: Math.round(durMs / 60_000),
         sessions: count,
       });
@@ -170,6 +197,8 @@ export function buildTrendBuckets(
   const totalDays = bucketCount * daysPerBucket;
   const firstDayStart = new Date(endDayStart);
   firstDayStart.setDate(endDayStart.getDate() - (totalDays - 1));
+  const windowStartMs = firstDayStart.getTime();
+  const windowEndMs = endDate.getTime();
 
   const buckets: TrendBucket[] = [];
   for (let i = 0; i < bucketCount; i += 1) {
@@ -180,14 +209,19 @@ export function buildTrendBuckets(
 
     const anchorDay = new Date(bEnd);
     anchorDay.setDate(bEnd.getDate() - 1);
+    const startKey = formatLocalDateISO(bStart);
     const dateKey = formatLocalDateISO(anchorDay);
     const label = `${String(anchorDay.getMonth() + 1).padStart(2, "0")}-${String(anchorDay.getDate()).padStart(2, "0")}`;
+    const rangeLabel = daysPerBucket > 1 ? `${startKey} ~ ${dateKey}` : dateKey;
 
     let durMs = 0;
     let count = 0;
     for (const s of validSessions) {
-      if (s.ts >= bStart.getTime() && s.ts < bEnd.getTime()) {
+      if (s.startTs >= bStart.getTime() && s.startTs < bEnd.getTime()) {
         durMs += s.durationMs;
+        count += 1;
+      } else if (i === 0 && s.startTs < windowStartMs && s.endTs > windowStartMs) {
+        durMs += Math.max(0, Math.min(s.endTs, windowEndMs) - windowStartMs);
         count += 1;
       }
     }
@@ -195,6 +229,7 @@ export function buildTrendBuckets(
       key: `${granularity}-${dateKey}`,
       label,
       dateKey,
+      rangeLabel,
       mins: Math.round(durMs / 60_000),
       sessions: count,
     });
