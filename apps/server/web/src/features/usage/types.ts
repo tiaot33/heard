@@ -236,9 +236,12 @@ export interface PipelineModelConfigSnapshot {
   };
 }
 
+export type ConfiguredModelPriceStatus = "matched" | "unpriced" | "unverified";
+
 export interface ConfiguredModelPriceCheck {
   provider: string;
   model: string;
+  status: ConfiguredModelPriceStatus;
   matched: boolean;
   suggestedRule?: ModelPricingRule;
 }
@@ -346,6 +349,10 @@ function normalizeModelTail(model: string): string {
   return idx >= 0 ? m.slice(idx + 1) : m;
 }
 
+export function modelProviderKey(provider: string, model: string): string {
+  return `${provider.trim().toLowerCase()}\0${normalizeModelTail(model)}`;
+}
+
 function matchesCustomPricingRule(
   rules: ModelPricingRule[],
   provider: string,
@@ -401,8 +408,9 @@ export function buildConfiguredModelChecks(
 
   const unpricedMap = new Map<string, UnpricedModelSummary>();
   for (const u of report.unpriced_models ?? []) {
-    const key = normalizeModelTail(u.model);
-    if (key) unpricedMap.set(key, u);
+    const prov = (u.provider ?? "").trim().toLowerCase();
+    const key = modelProviderKey(prov, u.model);
+    if (normalizeModelTail(u.model)) unpricedMap.set(key, u);
   }
 
   const map = new Map<string, ConfiguredModelPriceCheck>();
@@ -412,13 +420,16 @@ export function buildConfiguredModelChecks(
     if (item.is_local || (item.provider ?? "").toLowerCase() === "local_infer") continue;
     const model = (item.model ?? "").trim();
     if (!model) continue;
-    const key = normalizeModelTail(model);
-    const matched = item.pricing_status !== "unpriced";
+    const provider = (item.provider ?? "").trim().toLowerCase() || "openai_compat";
+    const key = modelProviderKey(provider, model);
+    const status: ConfiguredModelPriceStatus =
+      item.pricing_status === "unpriced" ? "unpriced" : "matched";
     const unpricedInfo = unpricedMap.get(key);
     map.set(key, {
-      provider: (item.provider ?? "").trim() || "openai_compat",
+      provider,
       model,
-      matched,
+      status,
+      matched: status === "matched",
       suggestedRule: unpricedInfo?.suggested_rule,
     });
   }
@@ -433,7 +444,7 @@ export function buildConfiguredModelChecks(
     const llmModel = (pipeline.llm?.model ?? "").trim();
     if (llmModel) {
       configuredCandidates.push({
-        provider: (pipeline.llm?.provider ?? "").trim() || "openai_compat",
+        provider: (pipeline.llm?.provider ?? "").trim().toLowerCase() || "openai_compat",
         model: llmModel,
       });
     }
@@ -441,7 +452,9 @@ export function buildConfiguredModelChecks(
       const corrModel = (pipeline.correction?.model_effective ?? "").trim();
       if (corrModel) {
         configuredCandidates.push({
-          provider: (pipeline.correction?.provider_effective ?? "").trim() || "openai_compat",
+          provider:
+            (pipeline.correction?.provider_effective ?? "").trim().toLowerCase() ||
+            "openai_compat",
           model: corrModel,
         });
       }
@@ -449,19 +462,24 @@ export function buildConfiguredModelChecks(
   }
 
   const rules = report.pricing?.models ?? [];
-  const catalogSynced = Boolean(report.pricing?.catalog?.synced);
 
   for (const cand of configuredCandidates) {
-    const key = normalizeModelTail(cand.model);
-    if (!key || map.has(key)) continue;
+    if (!normalizeModelTail(cand.model)) continue;
+    const key = modelProviderKey(cand.provider, cand.model);
+    if (map.has(key)) continue;
     const unpricedInfo = unpricedMap.get(key);
-    const matched = unpricedInfo
-      ? false
-      : matchesCustomPricingRule(rules, cand.provider, cand.model) || catalogSynced;
+    // Do not treat global catalog.synced as proof that an uncalled custom/private
+    // model has a price; only custom pricing rules can verify uncalled models offline.
+    const status: ConfiguredModelPriceStatus = unpricedInfo
+      ? "unpriced"
+      : matchesCustomPricingRule(rules, cand.provider, cand.model)
+        ? "matched"
+        : "unverified";
     map.set(key, {
       provider: cand.provider,
       model: cand.model,
-      matched,
+      status,
+      matched: status === "matched",
       suggestedRule: unpricedInfo?.suggested_rule,
     });
   }

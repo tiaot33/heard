@@ -620,4 +620,225 @@ describe("UsagePage (Refined Option B)", () => {
       ).toBe(true);
     });
   });
+
+  it("keeps focus while typing pricing rules, preserves cross-section unsaved edits, and rejects negative budgets (Codex P2 #5, #6 & #10)", async () => {
+    const budgetPutBodies: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url === "/api/v1/ops/usage/budget" && method === "PUT") {
+          const parsed = JSON.parse(String(init?.body));
+          budgetPutBodies.push(parsed);
+          return new Response(
+            JSON.stringify({
+              ...makeUsageReport().budget,
+              daily_cost_limit_usd: parsed.daily_cost_limit_usd,
+              daily_cloud_asr_minutes: parsed.daily_cloud_asr_minutes,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.startsWith("/api/v1/ops/usage")) {
+          return new Response(JSON.stringify(makeUsageReport()), { status: 200 });
+        }
+        if (url === "/api/v1/settings/pipeline") {
+          return new Response(JSON.stringify(DEFAULT_PIPELINE), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderUsage();
+
+    await user.click(await screen.findByTestId("open-budget-drawer-btn"));
+    await screen.findByTestId("pricing-budget-drawer");
+
+    // #5: Typing into provider/model input retains focus on the exact same DOM node
+    const modelCellInput = screen.getByLabelText("第 1 行模型") as HTMLInputElement;
+    await user.clear(modelCellInput);
+    await user.type(modelCellInput, "my-model-x");
+    expect(document.activeElement).toBe(modelCellInput);
+    expect(modelCellInput.value).toBe("my-model-x");
+
+    // Also modify FX rate (unsaved pricing edit)
+    const fxInput = screen.getByLabelText("汇率 (1 USD → CNY)") as HTMLInputElement;
+    await user.clear(fxInput);
+    await user.type(fxInput, "7.35");
+
+    // #10: Negative budget value MUST be rejected client-side (never silently clamped to 0)
+    const budgetCostInput = screen.getByLabelText("每日费用上限 (USD)") as HTMLInputElement;
+    await user.clear(budgetCostInput);
+    await user.type(budgetCostInput, "-1");
+    await user.click(screen.getByTestId("drawer-save-budget-btn"));
+    expect(await screen.findByTestId("budget-validation-error")).toBeInTheDocument();
+    expect(budgetPutBodies).toHaveLength(0);
+
+    // #6: Valid budget save succeeds and does NOT wipe the unsaved pricing FX/model edits
+    await user.clear(budgetCostInput);
+    await user.type(budgetCostInput, "5");
+    await user.click(screen.getByTestId("drawer-save-budget-btn"));
+    await waitFor(() => expect(budgetPutBodies).toHaveLength(1));
+    expect(budgetPutBodies[0]).toEqual({
+      daily_cost_limit_usd: 5,
+      daily_cloud_asr_minutes: 120,
+    });
+    expect((screen.getByLabelText("汇率 (1 USD → CNY)") as HTMLInputElement).value).toBe("7.35");
+    expect((screen.getByLabelText("第 1 行模型") as HTMLInputElement).value).toBe("my-model-x");
+  });
+
+  it("does not mark uncalled private models matched via catalogSynced and separates same model across providers (Codex P2 #7 & #8)", async () => {
+    const report = makeUsageReport({
+      by_model: [
+        {
+          provider: "gemini",
+          model: "shared-model",
+          pricing_status: "priced",
+          calls: 5,
+          ok_calls: 5,
+          error_calls: 0,
+          error_rate: 0,
+          audio_duration_ms: 0,
+          input_tokens: 1000,
+          audio_input_tokens: 0,
+          output_tokens: 500,
+          reasoning_tokens: 0,
+          cached_tokens: 0,
+          total_tokens: 1500,
+          avg_latency_ms: 500,
+          estimated_cost_usd: 0.01,
+        },
+        {
+          provider: "openai_compat",
+          model: "shared-model",
+          pricing_status: "unpriced",
+          calls: 2,
+          ok_calls: 2,
+          error_calls: 0,
+          error_rate: 0,
+          audio_duration_ms: 0,
+          input_tokens: 500,
+          audio_input_tokens: 0,
+          output_tokens: 200,
+          reasoning_tokens: 0,
+          cached_tokens: 0,
+          total_tokens: 700,
+          avg_latency_ms: 600,
+          estimated_cost_usd: 0,
+        },
+      ],
+      unpriced_models: [
+        {
+          provider: "openai_compat",
+          model: "shared-model",
+          calls: 2,
+          total_tokens: 700,
+          audio_duration_ms: 0,
+        },
+      ],
+    });
+    const customPipe: PipelineModelConfigSnapshot = {
+      asr_mode: "disabled",
+      llm: {
+        provider: "openai_compat",
+        model: "my-private-uncalled-v9",
+        api_key_configured: true,
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith("/api/v1/ops/usage")) {
+          return new Response(JSON.stringify(report), { status: 200 });
+        }
+        if (url === "/api/v1/settings/pipeline") {
+          return new Response(JSON.stringify(customPipe), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    renderUsage();
+
+    const card = await screen.findByTestId("configured-model-pricing-card");
+    // 1 matched (gemini/shared-model), 1 unpriced (openai_compat/shared-model), 1 unverified (my-private-uncalled-v9)
+    expect(within(card).getByTestId("configured-model-summary")).toHaveTextContent(
+      "1/3 · 1 待补填 · 1 待核对",
+    );
+    expect(card).toHaveTextContent("shared-model (gemini)");
+    expect(card).toHaveTextContent("shared-model (openai_compat)");
+    expect(card).toHaveTextContent("my-private-uncalled-v9");
+    expect(within(card).getByRole("button", { name: "待核对" })).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "待补填" })).toBeInTheDocument();
+  });
+
+  it("ignores stale out-of-order range responses when user switches range during refresh (Codex P2 #9)", async () => {
+    let resolveSlow7d!: (res: Response) => void;
+    let sevenDayCalls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/v1/ops/usage/pricing/sync") {
+          return new Response(
+            JSON.stringify({
+              catalog: makeUsageReport().pricing.catalog,
+              recalculated_count: 0,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url === "/api/v1/ops/usage?range=7d") {
+          sevenDayCalls += 1;
+          if (sevenDayCalls === 1) {
+            return new Response(JSON.stringify(makeUsageReport()), { status: 200 });
+          }
+          // Second 7d request (from sync) resolves slowly
+          return new Promise<Response>((resolve) => {
+            resolveSlow7d = resolve;
+          });
+        }
+        if (url === "/api/v1/ops/usage?range=today") {
+          return new Response(
+            JSON.stringify(
+              makeUsageReport({
+                range: "today",
+                cloud_kpi: { ...makeUsageReport().cloud_kpi, range_cost_usd: 0.1 },
+              }),
+            ),
+            { status: 200 },
+          );
+        }
+        if (url === "/api/v1/settings/pipeline") {
+          return new Response(JSON.stringify(DEFAULT_PIPELINE), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderUsage();
+
+    expect(await screen.findByTestId("kpi-cloud-cost")).toHaveTextContent("¥18.43");
+
+    // Start sync (triggers slow 7d reload)
+    await user.click(screen.getByTestId("aside-sync-models-btn"));
+    await waitFor(() => expect(sevenDayCalls).toBe(2));
+
+    // User switches to "今日" before slow 7d response returns
+    await user.click(screen.getByRole("tab", { name: "今日" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("kpi-cloud-cost")).toHaveTextContent("¥0.72");
+    });
+
+    // Late 7d response arrives -> MUST be ignored, keeping "今日" cost (¥0.72)
+    resolveSlow7d(new Response(JSON.stringify(makeUsageReport()), { status: 200 }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByTestId("kpi-cloud-cost")).toHaveTextContent("¥0.72");
+  });
 });

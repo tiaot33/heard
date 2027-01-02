@@ -33,6 +33,7 @@ import {
   formatFieldSource,
   hasAnyEnvLockedField,
   isFieldLocked,
+  isLegacyASRMode,
   llmProviderLabel,
   snapshotToDraft,
   type ASRMode,
@@ -343,6 +344,8 @@ export function SettingsPage() {
       : undefined;
 
   const asrReady = draft.asrMode !== "disabled";
+  const legacyAsrActive = isLegacyASRMode(draft.asrMode);
+  const snapLegacyAsr = isLegacyASRMode(snapshot.asr_mode);
   const llmReady = Boolean(
     draft.llmModel.trim() &&
       (snapshot.llm.api_key_configured || draft.llmApiKeyInput.trim()) &&
@@ -427,6 +430,11 @@ export function SettingsPage() {
           </div>
         ) : null}
 
+        <fieldset
+          disabled={saving}
+          className="m-0 min-w-0 border-0 p-0"
+          data-testid="settings-form-fieldset"
+        >
         {/* STEP 01: ASR Mode Mutually Exclusive 3-Way Radio Group */}
         <section className="settings-step-card" aria-labelledby="step1-asr-title">
           <div className="settings-step-header">
@@ -443,6 +451,26 @@ export function SettingsPage() {
             </div>
             <SourceTag source={snapshot.asr_mode_source} />
           </div>
+
+          {legacyAsrActive ? (
+            <div className="settings-notice-box" data-testid="legacy-asr-notice">
+              <AlertCircle size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+              <div>
+                当前正在运行旧版转写引擎{" "}
+                <strong className="font-mono-code">{draft.asrMode}</strong>
+                （来自现有配置）。保存其他设置不会改动当前转写引擎；如需切换或彻底停用云端转写，请显式选择下方选项。
+              </div>
+            </div>
+          ) : snapLegacyAsr ? (
+            <div className="settings-notice-box" data-testid="legacy-asr-migrating-notice">
+              <AlertCircle size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+              <div>
+                即将从旧版转写引擎{" "}
+                <strong className="font-mono-code">{snapshot.asr_mode}</strong> 切换为{" "}
+                <strong>{asrModeLabel(draft.asrMode)}</strong>，保存后生效。
+              </div>
+            </div>
+          ) : null}
 
           <div
             className="settings-radio-cards"
@@ -1254,6 +1282,7 @@ export function SettingsPage() {
             </div>
           ) : null}
         </section>
+        </fieldset>
 
         {/* Mobile Bottom Disconnect Strip (retains Phase 0 disconnect ergonomics inside settings) */}
         <div className="settings-mob-disconnect">
@@ -1307,7 +1336,9 @@ export function SettingsPage() {
                       ? snapshot.seed_asr.api_key_configured || draft.seedAsrApiKeyInput.trim()
                         ? "火山引擎 · 密钥已脱敏"
                         : "待填写火山引擎密钥"
-                      : "仅归档，待后续补转写"}
+                      : draft.asrMode === "disabled"
+                        ? "仅归档，待后续补转写"
+                        : "旧版引擎运行中，可选新模式迁移或停用"}
                 </div>
               </div>
             </div>

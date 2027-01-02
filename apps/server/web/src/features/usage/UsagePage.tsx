@@ -1,5 +1,5 @@
 import { ArrowUpRight, Check, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShell } from "@/app/shell-context";
 import { Badge, Button } from "@/components/ui";
 import { useRouter } from "@/lib/router";
@@ -71,28 +71,44 @@ export function UsagePage() {
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [highlightModel, setHighlightModel] = useState("");
+  const [highlightProvider, setHighlightProvider] = useState("");
   const [prefillRule, setPrefillRule] = useState<ModelPricingRule | null>(null);
 
+  const rangeRef = useRef<UsageRange>(range);
+  rangeRef.current = range;
+  const activeControllerRef = useRef<AbortController | null>(null);
+  const reqSeqRef = useRef(0);
+
   const loadData = useCallback(
-    async (targetRange: UsageRange, signal?: AbortSignal) => {
+    async (targetRange: UsageRange) => {
+      activeControllerRef.current?.abort();
+      const controller = new AbortController();
+      activeControllerRef.current = controller;
+      const seq = ++reqSeqRef.current;
+
       setLoading(true);
       setLoadError("");
       try {
         const [usageData, pipeData] = await Promise.all([
-          getOpsUsage(targetRange, signal),
-          getPipelineModelSnapshot(signal),
+          getOpsUsage(targetRange, controller.signal),
+          getPipelineModelSnapshot(controller.signal),
         ]);
-        if (signal?.aborted) return;
+        if (controller.signal.aborted || seq !== reqSeqRef.current) return;
         setReport(usageData);
         setPipelineSnap(pipeData);
         if (!currencyExplicit && usageData.currency) {
           setCurrency(usageData.currency === "USD" ? "USD" : "CNY");
         }
       } catch (err) {
-        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (
+          (err instanceof DOMException && err.name === "AbortError") ||
+          seq !== reqSeqRef.current
+        ) {
+          return;
+        }
         setLoadError(err instanceof Error ? err.message : "加载费用与用量数据失败");
       } finally {
-        if (!signal?.aborted) {
+        if (!controller.signal.aborted && seq === reqSeqRef.current) {
           setLoading(false);
         }
       }
@@ -101,31 +117,47 @@ export function UsagePage() {
   );
 
   useEffect(() => {
-    const controller = new AbortController();
-    void loadData(range, controller.signal);
-    return () => controller.abort();
+    void loadData(range);
+    return () => {
+      activeControllerRef.current?.abort();
+    };
   }, [range, loadData]);
 
   const handleMutated = useCallback(async () => {
-    await Promise.all([loadData(range), refreshCapabilities()]);
-  }, [loadData, range, refreshCapabilities]);
+    await Promise.all([loadData(rangeRef.current), refreshCapabilities()]);
+  }, [loadData, refreshCapabilities]);
 
   const configuredChecks = useMemo(
     () => buildConfiguredModelChecks(report, pipelineSnap),
     [report, pipelineSnap],
   );
 
+  const duplicateModelNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of configuredChecks) {
+      const key = item.model.trim().toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }, [configuredChecks]);
+
   const openFixModelDrawer = useCallback(
     (modelName: string, providerName?: string) => {
+      const normProv = (providerName ?? "").trim().toLowerCase();
+      const normMod = modelName.trim().toLowerCase();
       const unpriced = report?.unpriced_models?.find(
-        (u) => u.model.trim().toLowerCase() === modelName.trim().toLowerCase(),
+        (u) =>
+          u.model.trim().toLowerCase() === normMod &&
+          (!normProv || u.provider.trim().toLowerCase() === normProv),
       );
+      const resolvedProv = normProv || unpriced?.provider || "openai_compat";
       setHighlightModel(modelName);
+      setHighlightProvider(resolvedProv);
       setPrefillRule(
         unpriced?.suggested_rule
-          ? { ...unpriced.suggested_rule, provider: providerName || unpriced.provider }
+          ? { ...unpriced.suggested_rule, provider: resolvedProv }
           : {
-              provider: providerName || "openai_compat",
+              provider: resolvedProv,
               model: modelName,
               display_name: modelName,
               input_per_1m_usd: 0,
@@ -235,8 +267,12 @@ export function UsagePage() {
     cloudKpi.calls > 0 ? `${(cloudKpi.success_rate * 100).toFixed(1)}%` : "—";
   const localMinutes = Math.round(localKpi.audio_duration_ms / 60_000);
 
-  const matchedCount = configuredChecks.filter((c) => c.matched).length;
-  const pendingCount = configuredChecks.length - matchedCount;
+  const matchedCount = configuredChecks.filter((c) => c.status === "matched").length;
+  const unpricedCount = configuredChecks.filter((c) => c.status === "unpriced").length;
+  const unverifiedCount = configuredChecks.filter((c) => c.status === "unverified").length;
+  const pendingSummaryParts: string[] = [];
+  if (unpricedCount > 0) pendingSummaryParts.push(`${unpricedCount} 待补填`);
+  if (unverifiedCount > 0) pendingSummaryParts.push(`${unverifiedCount} 待核对`);
 
   const budgetBadgeTone = budget.tripped
     ? "danger"
@@ -325,6 +361,7 @@ export function UsagePage() {
             className="usage-mobile-drawer-btn"
             onClick={() => {
               setHighlightModel("");
+              setHighlightProvider("");
               setPrefillRule(null);
               setDrawerOpen(true);
             }}
@@ -435,6 +472,7 @@ export function UsagePage() {
                 className="usage-btn-grow"
                 onClick={() => {
                   setHighlightModel("");
+                  setHighlightProvider("");
                   setPrefillRule(null);
                   setDrawerOpen(true);
                 }}
@@ -454,35 +492,48 @@ export function UsagePage() {
               <span className="usage-source-tag tabular-nums" data-testid="configured-model-summary">
                 {configuredChecks.length === 0
                   ? "尚无云端模型"
-                  : pendingCount > 0
-                    ? `${matchedCount}/${configuredChecks.length} · ${pendingCount} 待补填`
+                  : pendingSummaryParts.length > 0
+                    ? `${matchedCount}/${configuredChecks.length} · ${pendingSummaryParts.join(" · ")}`
                     : `${matchedCount}/${configuredChecks.length} 已匹配`}
               </span>
             </div>
 
             {configuredChecks.length > 0 ? (
               <div className="usage-model-check-list">
-                {configuredChecks.map((item) => (
-                  <div key={`${item.provider}-${item.model}`} className="usage-model-check-row">
-                    <span className="usage-model-check-name" title={item.model}>
-                      {item.model}
-                    </span>
-                    {item.matched ? (
-                      <span className="usage-model-check-ok">
-                        <Check size={12} aria-hidden="true" />
-                        <span>已匹配</span>
+                {configuredChecks.map((item) => {
+                  const hasDup =
+                    (duplicateModelNames.get(item.model.trim().toLowerCase()) ?? 0) > 1;
+                  const displayName = hasDup ? `${item.model} (${item.provider})` : item.model;
+                  return (
+                    <div key={`${item.provider}-${item.model}`} className="usage-model-check-row">
+                      <span className="usage-model-check-name" title={`${item.provider} / ${item.model}`}>
+                        {displayName}
                       </span>
-                    ) : (
-                      <button
-                        type="button"
-                        className="usage-model-check-warn-btn"
-                        onClick={() => openFixModelDrawer(item.model, item.provider)}
-                      >
-                        待补填
-                      </button>
-                    )}
-                  </div>
-                ))}
+                      {item.status === "matched" ? (
+                        <span className="usage-model-check-ok">
+                          <Check size={12} aria-hidden="true" />
+                          <span>已匹配</span>
+                        </span>
+                      ) : item.status === "unpriced" ? (
+                        <button
+                          type="button"
+                          className="usage-model-check-warn-btn"
+                          onClick={() => openFixModelDrawer(item.model, item.provider)}
+                        >
+                          待补填
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="usage-model-check-warn-btn"
+                          onClick={() => openFixModelDrawer(item.model, item.provider)}
+                        >
+                          待核对
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             ) : (
               <p className="usage-panel-hint">
@@ -510,6 +561,7 @@ export function UsagePage() {
                 size="sm"
                 onClick={() => {
                   setHighlightModel("");
+                  setHighlightProvider("");
                   setPrefillRule(null);
                   setDrawerOpen(true);
                 }}
@@ -963,6 +1015,7 @@ export function UsagePage() {
           setDrawerOpen(next);
           if (!next) {
             setHighlightModel("");
+            setHighlightProvider("");
             setPrefillRule(null);
           }
         }}
@@ -970,6 +1023,7 @@ export function UsagePage() {
         currency={currency}
         configuredChecks={configuredChecks}
         highlightModel={highlightModel}
+        highlightProvider={highlightProvider}
         prefillRule={prefillRule}
         onMutated={handleMutated}
       />

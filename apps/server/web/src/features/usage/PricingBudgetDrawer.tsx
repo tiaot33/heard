@@ -1,5 +1,5 @@
 import { Plus, RefreshCw, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Button, ConfirmDialog, Drawer } from "@/components/ui";
 import { notify } from "@/lib/toast";
 import type { UsageBudgetStatus } from "@/lib/types";
@@ -25,10 +25,36 @@ export interface BudgetMetersProps {
   rate: number;
 }
 
+interface EditableRuleRow {
+  rowId: number;
+  rule: ModelPricingRule;
+}
+
+function parseNonNegNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (trimmed === "") return null;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return n;
+}
+
+function ruleMatchesTarget(
+  rule: ModelPricingRule,
+  targetModel: string,
+  targetProvider: string,
+): boolean {
+  if (!targetModel.trim()) return false;
+  if (rule.model.trim().toLowerCase() !== targetModel.trim().toLowerCase()) {
+    return false;
+  }
+  const tp = targetProvider.trim().toLowerCase();
+  const rp = (rule.provider ?? "").trim().toLowerCase();
+  return !tp || rp === tp;
+}
+
 function MeterBarSvg({ ratio }: { ratio: number }) {
   const clamped = Math.max(0, Math.min(100, Math.round(ratio * 100)));
-  const fill =
-    ratio >= 1 ? "#c81e2b" : ratio >= 0.8 ? "#925400" : "#111318";
+  const fill = ratio >= 1 ? "#c81e2b" : ratio >= 0.8 ? "#925400" : "#111318";
   return (
     <svg
       className="usage-meter-svg"
@@ -37,9 +63,7 @@ function MeterBarSvg({ ratio }: { ratio: number }) {
       aria-hidden="true"
     >
       <rect x="0" y="0" width="100" height="6" rx="3" fill="#f5f5f7" />
-      {clamped > 0 ? (
-        <rect x="0" y="0" width={clamped} height="6" rx="3" fill={fill} />
-      ) : null}
+      {clamped > 0 ? <rect x="0" y="0" width={clamped} height="6" rx="3" fill={fill} /> : null}
     </svg>
   );
 }
@@ -92,6 +116,7 @@ export interface PricingBudgetDrawerProps {
   currency: UsageCurrency;
   configuredChecks: ConfiguredModelPriceCheck[];
   highlightModel: string;
+  highlightProvider?: string;
   prefillRule?: ModelPricingRule | null;
   onMutated: () => Promise<void>;
 }
@@ -103,25 +128,40 @@ export function PricingBudgetDrawer({
   currency,
   configuredChecks,
   highlightModel,
+  highlightProvider = "",
   prefillRule,
   onMutated,
 }: PricingBudgetDrawerProps) {
   const [isMobile, setIsMobile] = useState(
     () => typeof window !== "undefined" && window.innerWidth < 768,
   );
+  const nextRowIdRef = useRef(1);
+  const wasOpenRef = useRef(false);
+
+  const toEditableRows = useCallback((models: ModelPricingRule[]): EditableRuleRow[] => {
+    return models.map((rule) => ({
+      rowId: nextRowIdRef.current++,
+      rule: { ...rule },
+    }));
+  }, []);
+
   const [costLimitInput, setCostLimitInput] = useState(
     String(report.budget.daily_cost_limit_usd ?? 0),
   );
   const [asrLimitInput, setAsrLimitInput] = useState(
     String(report.budget.daily_cloud_asr_minutes ?? 0),
   );
-  const [fxRateInput, setFxRateInput] = useState(
-    String(report.pricing.usd_to_cny || 7.2),
-  );
+  const [budgetDirty, setBudgetDirty] = useState(false);
+  const [budgetValidationError, setBudgetValidationError] = useState("");
+
+  const [fxRateInput, setFxRateInput] = useState(String(report.pricing.usd_to_cny || 7.2));
   const [defaultCurrency, setDefaultCurrency] = useState<UsageCurrency>(
     report.pricing.display_currency === "USD" ? "USD" : "CNY",
   );
-  const [rules, setRules] = useState<ModelPricingRule[]>(report.pricing.models ?? []);
+  const [ruleRows, setRuleRows] = useState<EditableRuleRow[]>(() =>
+    toEditableRows(report.pricing.models ?? []),
+  );
+  const [pricingDirty, setPricingDirty] = useState(false);
   const [recalcOnSave, setRecalcOnSave] = useState(true);
 
   const [savingBudget, setSavingBudget] = useState(false);
@@ -140,43 +180,65 @@ export function PricingBudgetDrawer({
     return () => mq.removeEventListener("change", handleChange);
   }, []);
 
-  // Re-sync local editor state whenever the drawer opens or server data refreshes.
+  // Re-sync sections independently: fresh open resets both sections, while background
+  // report refreshes (e.g. after saving budget or syncing pricing) never wipe unsaved
+  // edits in the other section.
   useEffect(() => {
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
     if (!open) return;
-    setCostLimitInput(String(report.budget.daily_cost_limit_usd ?? 0));
-    setAsrLimitInput(String(report.budget.daily_cloud_asr_minutes ?? 0));
-    setFxRateInput(String(report.pricing.usd_to_cny || 7.2));
-    setDefaultCurrency(report.pricing.display_currency === "USD" ? "USD" : "CNY");
 
-    const baseRules = (report.pricing.models ?? []).map((r) => ({ ...r }));
-    if (highlightModel) {
-      const exists = baseRules.some(
-        (r) => r.model.trim().toLowerCase() === highlightModel.trim().toLowerCase(),
-      );
-      if (!exists) {
-        baseRules.unshift(
-          prefillRule
-            ? { ...prefillRule }
-            : {
-                provider: "openai_compat",
-                model: highlightModel,
-                display_name: highlightModel,
-                input_per_1m_usd: 0,
-                cached_input_per_1m_usd: 0,
-                audio_input_per_1m_usd: 0,
-                output_per_1m_usd: 0,
-                audio_per_hour_usd: 0,
-              },
-        );
-      }
+    if (justOpened || !budgetDirty) {
+      setCostLimitInput(String(report.budget.daily_cost_limit_usd ?? 0));
+      setAsrLimitInput(String(report.budget.daily_cloud_asr_minutes ?? 0));
+      setBudgetValidationError("");
+      if (justOpened) setBudgetDirty(false);
     }
-    setRules(baseRules);
-  }, [open, report, highlightModel, prefillRule]);
+
+    if (justOpened || !pricingDirty) {
+      setFxRateInput(String(report.pricing.usd_to_cny || 7.2));
+      setDefaultCurrency(report.pricing.display_currency === "USD" ? "USD" : "CNY");
+
+      const baseModels = (report.pricing.models ?? []).map((r) => ({ ...r }));
+      if (highlightModel) {
+        const exists = baseModels.some((r) =>
+          ruleMatchesTarget(r, highlightModel, highlightProvider),
+        );
+        if (!exists) {
+          baseModels.unshift(
+            prefillRule
+              ? { ...prefillRule }
+              : {
+                  provider: highlightProvider || "openai_compat",
+                  model: highlightModel,
+                  display_name: highlightModel,
+                  input_per_1m_usd: 0,
+                  cached_input_per_1m_usd: 0,
+                  audio_input_per_1m_usd: 0,
+                  output_per_1m_usd: 0,
+                  audio_per_hour_usd: 0,
+                },
+          );
+        }
+      }
+      setRuleRows(toEditableRows(baseModels));
+      if (justOpened) setPricingDirty(false);
+    }
+  }, [
+    open,
+    report,
+    highlightModel,
+    highlightProvider,
+    prefillRule,
+    budgetDirty,
+    pricingDirty,
+    toEditableRows,
+  ]);
 
   const budget = report.budget;
   const rate = report.usd_to_cny || 7.2;
-  const parsedCostLimit = Math.max(0, Number(costLimitInput) || 0);
-  const parsedAsrLimit = Math.max(0, Number(asrLimitInput) || 0);
+  const parsedCostLimit = parseNonNegNumber(costLimitInput);
+  const parsedAsrLimit = parseNonNegNumber(asrLimitInput);
 
   const matchedConfigured = configuredChecks.filter((c) => c.matched).length;
   const totalConfigured = configuredChecks.length;
@@ -197,13 +259,24 @@ export function PricingBudgetDrawer({
         : "未设限额";
 
   const handleSaveBudget = async (clearOverride = false) => {
+    const validCost = parseNonNegNumber(costLimitInput);
+    const validAsr = parseNonNegNumber(asrLimitInput);
+    if (validCost === null || validAsr === null) {
+      const msg = "预算上限必须为大于等于 0 的有效数字（输入 0 表示不限）";
+      setBudgetValidationError(msg);
+      notify.error(msg);
+      return;
+    }
+
+    setBudgetValidationError("");
     setSavingBudget(true);
     try {
       const st = await updateUsageBudget({
-        daily_cost_limit_usd: parsedCostLimit,
-        daily_cloud_asr_minutes: parsedAsrLimit,
+        daily_cost_limit_usd: validCost,
+        daily_cloud_asr_minutes: validAsr,
         ...(clearOverride ? { clear_override: true } : {}),
       });
+      setBudgetDirty(false);
       notify.success(
         clearOverride
           ? "已恢复今日预算限制"
@@ -263,40 +336,49 @@ export function PricingBudgetDrawer({
   };
 
   const handleUpdateRule = (
-    idx: number,
+    rowId: number,
     field: keyof ModelPricingRule,
     rawVal: string,
   ) => {
-    setRules((prev) =>
-      prev.map((row, i) => {
-        if (i !== idx) return row;
+    setPricingDirty(true);
+    setRuleRows((prev) =>
+      prev.map((entry) => {
+        if (entry.rowId !== rowId) return entry;
         if (field === "provider" || field === "model" || field === "display_name") {
-          return { ...row, [field]: rawVal };
+          return { ...entry, rule: { ...entry.rule, [field]: rawVal } };
         }
         const num = Number(rawVal);
-        return { ...row, [field]: Number.isFinite(num) && num >= 0 ? num : 0 };
+        return {
+          ...entry,
+          rule: { ...entry.rule, [field]: Number.isFinite(num) && num >= 0 ? num : 0 },
+        };
       }),
     );
   };
 
   const handleAddRule = () => {
-    setRules((prev) => [
+    setPricingDirty(true);
+    setRuleRows((prev) => [
       ...prev,
       {
-        provider: "openai_compat",
-        model: "",
-        display_name: "",
-        input_per_1m_usd: 0,
-        cached_input_per_1m_usd: 0,
-        audio_input_per_1m_usd: 0,
-        output_per_1m_usd: 0,
-        audio_per_hour_usd: 0,
+        rowId: nextRowIdRef.current++,
+        rule: {
+          provider: "openai_compat",
+          model: "",
+          display_name: "",
+          input_per_1m_usd: 0,
+          cached_input_per_1m_usd: 0,
+          audio_input_per_1m_usd: 0,
+          output_per_1m_usd: 0,
+          audio_per_hour_usd: 0,
+        },
       },
     ]);
   };
 
-  const handleDeleteRule = (idx: number) => {
-    setRules((prev) => prev.filter((_, i) => i !== idx));
+  const handleDeleteRule = (rowId: number) => {
+    setPricingDirty(true);
+    setRuleRows((prev) => prev.filter((entry) => entry.rowId !== rowId));
   };
 
   const handleSavePricing = async () => {
@@ -305,7 +387,8 @@ export function PricingBudgetDrawer({
       notify.error("汇率必须为 0 到 1000 之间的有效数字");
       return;
     }
-    const cleaned = rules
+    const cleaned = ruleRows
+      .map((entry) => entry.rule)
       .filter((r) => (r.provider ?? "").trim() !== "" || r.model.trim() !== "")
       .map((r) => {
         const prov = (r.provider ?? "").trim().toLowerCase();
@@ -331,6 +414,7 @@ export function PricingBudgetDrawer({
         models: cleaned,
         recalculate_unpriced: recalcOnSave,
       });
+      setPricingDirty(false);
       notify.success(
         saved.recalculated_count && saved.recalculated_count > 0
           ? `自定义单价已保存，并补算 ${saved.recalculated_count} 条未计费记录`
@@ -405,12 +489,20 @@ export function PricingBudgetDrawer({
                   step="0.5"
                   min="0"
                   value={costLimitInput}
-                  onChange={(e) => setCostLimitInput(e.target.value)}
+                  onChange={(e) => {
+                    setCostLimitInput(e.target.value);
+                    setBudgetDirty(true);
+                    setBudgetValidationError("");
+                  }}
                 />
                 <span className="usage-panel-hint tabular-nums">
-                  {parsedCostLimit > 0
-                    ? `约合 ¥${(parsedCostLimit * rate).toFixed(2)} / 日（0 为不限）`
-                    : "设为 0 表示不限制每日费用"}
+                  {parsedCostLimit === null ? (
+                    <span className="usage-text-err">请输入大于等于 0 的有效数字</span>
+                  ) : parsedCostLimit > 0 ? (
+                    `约合 ¥${(parsedCostLimit * rate).toFixed(2)} / 日（0 为不限）`
+                  ) : (
+                    "设为 0 表示不限制每日费用"
+                  )}
                 </span>
               </div>
 
@@ -425,15 +517,33 @@ export function PricingBudgetDrawer({
                   step="10"
                   min="0"
                   value={asrLimitInput}
-                  onChange={(e) => setAsrLimitInput(e.target.value)}
+                  onChange={(e) => {
+                    setAsrLimitInput(e.target.value);
+                    setBudgetDirty(true);
+                    setBudgetValidationError("");
+                  }}
                 />
                 <span className="usage-panel-hint tabular-nums">
-                  {parsedAsrLimit > 0
-                    ? `约合 ${(parsedAsrLimit / 60).toFixed(1)} 小时 / 日`
-                    : "设为 0 表示不限制云端转写时长"}
+                  {parsedAsrLimit === null ? (
+                    <span className="usage-text-err">请输入大于等于 0 的有效数字</span>
+                  ) : parsedAsrLimit > 0 ? (
+                    `约合 ${(parsedAsrLimit / 60).toFixed(1)} 小时 / 日`
+                  ) : (
+                    "设为 0 表示不限制云端转写时长"
+                  )}
                 </span>
               </div>
             </div>
+
+            {budgetValidationError ? (
+              <p
+                className="usage-panel-hint usage-text-err"
+                role="alert"
+                data-testid="budget-validation-error"
+              >
+                {budgetValidationError}
+              </p>
+            ) : null}
 
             <div className="usage-drawer-actions">
               <Button
@@ -480,7 +590,10 @@ export function PricingBudgetDrawer({
               </span>
             </div>
             <p className="usage-panel-hint">
-              上次核对：{formatShortTimestamp(report.pricing.catalog.last_checked_at || report.pricing.catalog.synced_at)}
+              上次核对：
+              {formatShortTimestamp(
+                report.pricing.catalog.last_checked_at || report.pricing.catalog.synced_at,
+              )}
               。从 models.dev 拉取并核对当前已配置及已调用云端模型的单价。
             </p>
             <div className="usage-drawer-actions">
@@ -519,7 +632,10 @@ export function PricingBudgetDrawer({
                   step="0.05"
                   min="0.1"
                   value={fxRateInput}
-                  onChange={(e) => setFxRateInput(e.target.value)}
+                  onChange={(e) => {
+                    setFxRateInput(e.target.value);
+                    setPricingDirty(true);
+                  }}
                 />
               </div>
 
@@ -531,9 +647,10 @@ export function PricingBudgetDrawer({
                   id="drawer-def-cur"
                   className="usage-drawer-select"
                   value={defaultCurrency}
-                  onChange={(e) =>
-                    setDefaultCurrency(e.target.value === "USD" ? "USD" : "CNY")
-                  }
+                  onChange={(e) => {
+                    setDefaultCurrency(e.target.value === "USD" ? "USD" : "CNY");
+                    setPricingDirty(true);
+                  }}
                 >
                   <option value="CNY">人民币 (CNY ¥)</option>
                   <option value="USD">美元 (USD $)</option>
@@ -554,19 +671,17 @@ export function PricingBudgetDrawer({
                   </tr>
                 </thead>
                 <tbody>
-                  {rules.map((r, idx) => {
-                    const hl =
-                      Boolean(highlightModel) &&
-                      r.model.trim().toLowerCase() === highlightModel.trim().toLowerCase();
+                  {ruleRows.map(({ rowId, rule: r }, idx) => {
+                    const hl = ruleMatchesTarget(r, highlightModel, highlightProvider);
                     return (
-                      <tr key={`${r.provider ?? ""}-${r.model}-${idx}`} data-highlighted={hl ? "true" : "false"}>
+                      <tr key={rowId} data-highlighted={hl ? "true" : "false"}>
                         <td>
                           <input
                             type="text"
                             aria-label={`第 ${idx + 1} 行提供商`}
                             className="usage-pricing-input usage-pricing-input-wide font-mono-code"
                             value={r.provider ?? ""}
-                            onChange={(e) => handleUpdateRule(idx, "provider", e.target.value)}
+                            onChange={(e) => handleUpdateRule(rowId, "provider", e.target.value)}
                           />
                         </td>
                         <td>
@@ -575,7 +690,7 @@ export function PricingBudgetDrawer({
                             aria-label={`第 ${idx + 1} 行模型`}
                             className="usage-pricing-input usage-pricing-input-wide font-mono-code"
                             value={r.model}
-                            onChange={(e) => handleUpdateRule(idx, "model", e.target.value)}
+                            onChange={(e) => handleUpdateRule(rowId, "model", e.target.value)}
                           />
                         </td>
                         <td>
@@ -587,7 +702,7 @@ export function PricingBudgetDrawer({
                             className="usage-pricing-input font-mono-code"
                             value={r.input_per_1m_usd}
                             onChange={(e) =>
-                              handleUpdateRule(idx, "input_per_1m_usd", e.target.value)
+                              handleUpdateRule(rowId, "input_per_1m_usd", e.target.value)
                             }
                           />
                         </td>
@@ -600,7 +715,7 @@ export function PricingBudgetDrawer({
                             className="usage-pricing-input font-mono-code"
                             value={r.output_per_1m_usd}
                             onChange={(e) =>
-                              handleUpdateRule(idx, "output_per_1m_usd", e.target.value)
+                              handleUpdateRule(rowId, "output_per_1m_usd", e.target.value)
                             }
                           />
                         </td>
@@ -613,7 +728,7 @@ export function PricingBudgetDrawer({
                             className="usage-pricing-input font-mono-code"
                             value={r.audio_per_hour_usd}
                             onChange={(e) =>
-                              handleUpdateRule(idx, "audio_per_hour_usd", e.target.value)
+                              handleUpdateRule(rowId, "audio_per_hour_usd", e.target.value)
                             }
                           />
                         </td>
@@ -622,7 +737,7 @@ export function PricingBudgetDrawer({
                             variant="ghost"
                             size="sm"
                             aria-label="删除单价规则"
-                            onClick={() => handleDeleteRule(idx)}
+                            onClick={() => handleDeleteRule(rowId)}
                           >
                             <Trash2 size={12} aria-hidden="true" />
                           </Button>
@@ -662,7 +777,8 @@ export function PricingBudgetDrawer({
               <h3 className="usage-drawer-sec-title">历史账单重算</h3>
             </div>
             <p className="usage-panel-hint">
-              「仅补算未计费记录」只更新当前费用为 0 的云端历史；「重算全部历史」会用最新单价覆盖全部历史计费快照。
+              「仅补算未计费记录」只更新当前费用为 0
+              的云端历史；「重算全部历史」会用最新单价覆盖全部历史计费快照。
             </p>
             <div className="usage-drawer-actions">
               <Button

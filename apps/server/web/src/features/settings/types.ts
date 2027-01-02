@@ -1,7 +1,8 @@
 import type { LocalInferNodeStatus } from "@/lib/types";
 
 export type FieldSource = "env_locked" | "db" | "yaml" | "default" | string;
-export type ASRMode = "seed_asr" | "local_infer" | "disabled";
+export type KnownASRMode = "seed_asr" | "local_infer" | "disabled";
+export type ASRMode = KnownASRMode | (string & {});
 export type CloudLLMProvider = "openai_compat" | "gemini";
 export type CorrectionMode = "off" | "text_sparse" | "audio_grounded";
 export type CorrectionAudioMode = "auto" | "manual";
@@ -209,9 +210,13 @@ export function formatFieldSource(source?: FieldSource, fallback = "默认"): st
 
 export function normalizeASRMode(raw?: string): ASRMode {
   const val = (raw ?? "").trim().toLowerCase();
-  if (val === "seed_asr") return "seed_asr";
-  if (val === "local_infer") return "local_infer";
-  return "disabled";
+  if (!val) return "disabled";
+  return val;
+}
+
+export function isLegacyASRMode(mode?: string): boolean {
+  const val = (mode ?? "").trim().toLowerCase();
+  return val !== "" && val !== "seed_asr" && val !== "local_infer" && val !== "disabled";
 }
 
 export function normalizeCloudProvider(raw?: string): CloudLLMProvider {
@@ -236,7 +241,8 @@ export function correctionModeToFlags(mode: CorrectionMode): {
 export function asrModeLabel(mode: ASRMode): string {
   if (mode === "seed_asr") return "云端 Seed-ASR 2.0";
   if (mode === "local_infer") return "本地推理 local-infer";
-  return "暂不启用转写（仅归档）";
+  if (mode === "disabled") return "暂不启用转写（仅归档）";
+  return `旧版引擎（${mode}）`;
 }
 
 export function llmProviderLabel(provider: string): string {
@@ -498,13 +504,19 @@ export function computeSettingsDiffs(
     });
   }
 
-  const baseCorrFlags = correctionModeToFlags(base.correctionMode);
   const nextCorrFlags = correctionModeToFlags(draft.correctionMode);
+  const snapCorrEnabled = Boolean(snapshot.correction.enabled);
+  const snapCorrAudio = Boolean(snapshot.correction.audio_grounded);
   const corrModeChanged =
     (!isFieldLocked(snapshot.correction.enabled_source) &&
-      baseCorrFlags.enabled !== nextCorrFlags.enabled) ||
+      snapCorrEnabled !== nextCorrFlags.enabled) ||
     (!isFieldLocked(snapshot.correction.audio_grounded_source) &&
-      baseCorrFlags.audioGrounded !== nextCorrFlags.audioGrounded);
+      snapCorrAudio !== nextCorrFlags.audioGrounded &&
+      // Only treat audio_grounded difference as an active diff when the user is
+      // leaving off or changing the effective mode; if snapshot was already
+      // disabled (enabled=false, audio_grounded=true) and UI stays "off", do not
+      // mark clean form dirty on initial load.
+      (nextCorrFlags.enabled || snapCorrEnabled));
 
   if (corrModeChanged) {
     diffs.push({
@@ -619,18 +631,35 @@ export function buildPipelineUpdatePayload(
   if (Object.keys(llmOut).length > 0) payload.llm = llmOut;
 
   const corrOut: CorrectionSettingsUpdate = {};
-  const baseFlags = correctionModeToFlags(base.correctionMode);
   const nextFlags = correctionModeToFlags(draft.correctionMode);
-  if (shouldSend(snapshot.correction.enabled_source, nextFlags.enabled, baseFlags.enabled)) {
+  const snapCorrEnabled = Boolean(snapshot.correction.enabled);
+  const snapCorrAudio = Boolean(snapshot.correction.audio_grounded);
+  if (shouldSend(snapshot.correction.enabled_source, nextFlags.enabled, snapCorrEnabled)) {
     corrOut.enabled = nextFlags.enabled;
+  } else if (
+    !forTest &&
+    !isFieldLocked(snapshot.correction.enabled_source) &&
+    !nextFlags.enabled &&
+    !snapCorrEnabled &&
+    snapshot.correction.enabled_source === "default" &&
+    (payload.llm !== undefined ||
+      draft.correctionBaseUrl.trim() !== "" ||
+      draft.correctionApiKeyInput.trim() !== "" ||
+      draft.correctionModel.trim() !== "")
+  ) {
+    // Backend implicitly activates correction once LLM or correction overrides
+    // become configured unless correction.enabled=false is sent explicitly.
+    corrOut.enabled = false;
   }
   if (
     shouldSend(
       snapshot.correction.audio_grounded_source,
       nextFlags.audioGrounded,
-      baseFlags.audioGrounded,
+      snapCorrAudio,
     )
   ) {
+    // Always clear stale audio_grounded=true when saving off or text_sparse so
+    // backend cross-field validation never rejects or silently keeps audio mode.
     corrOut.audio_grounded = nextFlags.audioGrounded;
   }
   if (

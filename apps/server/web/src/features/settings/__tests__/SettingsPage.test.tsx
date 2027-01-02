@@ -387,4 +387,178 @@ describe("SettingsPage (Option B)", () => {
     }
     expect(screen.getByText(/••••7766/)).toBeInTheDocument();
   });
+
+  it("preserves legacy ASR mode on unrelated edits and sends explicit asr_mode=disabled when user disables it (Codex P1 #1)", async () => {
+    let currentSnap = makeSnapshot({
+      asr_mode: "deepgram",
+      asr_mode_source: "yaml",
+    });
+    const putPayloads: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === "/api/v1/settings/pipeline" && init?.method === "PUT") {
+          const parsed = JSON.parse(String(init.body));
+          putPayloads.push(parsed);
+          if (parsed.asr_mode) {
+            currentSnap = { ...currentSnap, asr_mode: parsed.asr_mode, asr_mode_source: "db" };
+          }
+          if (parsed.llm?.model) {
+            currentSnap = {
+              ...currentSnap,
+              llm: { ...currentSnap.llm, model: parsed.llm.model },
+            };
+          }
+          return new Response(JSON.stringify(currentSnap), { status: 200 });
+        }
+        return new Response(JSON.stringify(currentSnap), { status: 200 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderSettings();
+
+    // Legacy notice shown; none of the 3 new radios is falsely checked
+    expect(await screen.findByTestId("legacy-asr-notice")).toHaveTextContent("deepgram");
+    expect(screen.getByTestId("asr-radio-disabled")).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByTestId("asr-radio-seed_asr")).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByTestId("asr-radio-local_infer")).toHaveAttribute("aria-checked", "false");
+
+    // Edit unrelated LLM model -> save must NOT overwrite asr_mode
+    const modelInput = screen.getByLabelText("模型名称");
+    await user.clear(modelInput);
+    await user.type(modelInput, "gemini-2.5-pro");
+    await user.click(screen.getByTestId("settings-save-btn"));
+    await waitFor(() => expect(putPayloads).toHaveLength(1));
+    expect(putPayloads[0]).toEqual({ llm: { model: "gemini-2.5-pro" } });
+
+    // Explicitly click disabled -> produces diff and sends asr_mode: "disabled"
+    await user.click(screen.getByTestId("asr-radio-disabled"));
+    expect(screen.getByTestId("settings-diff-list")).toHaveTextContent("暂不启用转写（仅归档）");
+    await user.click(screen.getByTestId("settings-save-btn"));
+    await waitFor(() => expect(putPayloads).toHaveLength(2));
+    expect(putPayloads[1]).toEqual({ asr_mode: "disabled" });
+  });
+
+  it("clears stale audio_grounded=true when switching legacy off config to text_sparse (Codex P1 #2)", async () => {
+    const legacySnap = makeSnapshot({
+      correction: {
+        ...makeSnapshot().correction,
+        enabled: false,
+        enabled_source: "yaml",
+        audio_grounded: true,
+        audio_grounded_source: "yaml",
+      },
+    });
+    const putPayloads: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === "/api/v1/settings/pipeline" && init?.method === "PUT") {
+          const parsed = JSON.parse(String(init.body));
+          putPayloads.push(parsed);
+          return new Response(
+            JSON.stringify({
+              ...legacySnap,
+              correction: { ...legacySnap.correction, enabled: true, audio_grounded: false },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify(legacySnap), { status: 200 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderSettings();
+
+    expect(await screen.findByTestId("corr-radio-off")).toHaveAttribute("aria-checked", "true");
+    // Form starts clean despite legacy enabled=false + audio_grounded=true
+    expect(screen.getByTestId("settings-save-btn")).toBeDisabled();
+
+    await user.click(screen.getByTestId("corr-radio-text_sparse"));
+    await user.click(screen.getByTestId("settings-save-btn"));
+    await waitFor(() => expect(putPayloads).toHaveLength(1));
+    expect(putPayloads[0]).toEqual({
+      correction: {
+        enabled: true,
+        audio_grounded: false,
+      },
+    });
+  });
+
+  it("explicitly sends correction.enabled=false on first LLM setup and freezes form while saving (Codex P2 #3 & #4)", async () => {
+    const freshSnap = makeSnapshot({
+      llm: {
+        provider: "gemini",
+        provider_source: "default",
+        base_url: "",
+        base_url_source: "default",
+        api_key_configured: false,
+        api_key_masked: "",
+        api_key_source: "default",
+        model: "",
+        model_source: "default",
+        reasoning_effort: "",
+        reasoning_effort_source: "default",
+      },
+      correction: {
+        ...makeSnapshot().correction,
+        enabled: false,
+        enabled_source: "default",
+        audio_grounded: false,
+        audio_grounded_source: "default",
+      },
+    });
+
+    const putPayloads: unknown[] = [];
+    let resolvePut!: (res: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === "/api/v1/settings/pipeline" && init?.method === "PUT") {
+          putPayloads.push(JSON.parse(String(init.body)));
+          return new Promise<Response>((resolve) => {
+            resolvePut = resolve;
+          });
+        }
+        return new Response(JSON.stringify(freshSnap), { status: 200 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderSettings();
+
+    expect(await screen.findByTestId("corr-radio-off")).toHaveAttribute("aria-checked", "true");
+    await user.type(screen.getByLabelText("模型名称"), "gemini-2.5-flash");
+    await user.type(screen.getByTestId("input-llm-api-key"), "sk-first-setup-123456");
+    await user.click(screen.getByTestId("settings-save-btn"));
+
+    // While PUT is in flight, form fieldset is frozen (disabled) so edits cannot be lost
+    expect(screen.getByTestId("settings-form-fieldset")).toBeDisabled();
+    expect(putPayloads).toHaveLength(1);
+    expect(putPayloads[0]).toEqual({
+      llm: {
+        api_key: "sk-first-setup-123456",
+        model: "gemini-2.5-flash",
+      },
+      correction: {
+        enabled: false,
+      },
+    });
+
+    resolvePut(
+      new Response(
+        JSON.stringify({
+          ...freshSnap,
+          llm: { ...freshSnap.llm, model: "gemini-2.5-flash", api_key_configured: true, api_key_masked: "••••3456" },
+          correction: { ...freshSnap.correction, enabled: false, enabled_source: "db" },
+        }),
+        { status: 200 },
+      ),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("settings-form-fieldset")).not.toBeDisabled();
+    });
+  });
 });
