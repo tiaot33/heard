@@ -1,0 +1,790 @@
+/* Issue #130 — Usage & Cost Dashboard (Approved Refined Option B:
+   Top 2-Column Aligned Overview + Bottom 100% Full-Width Compact Tables) */
+
+.usage-b-wrap {
+  max-width: 1140px;
+  margin: 0 auto;
+  min-width: 0;
+}
+
+.usage-page-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  margin-bottom: 16px;
+}
+
+.usage-page-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--color-text);
+  line-height: 1.3;
+}
+
+.usage-page-desc {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--color-text-secondary);
+}
+
+.usage-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Segmented Controls */
+.usage-seg-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: var(--color-rail);
+  border: 1px solid var(--color-separator);
+}
+
+.usage-seg-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.usage-seg-btn:hover:not([data-active="true"]):not(:disabled) {
+  color: var(--color-text);
+}
+
+.usage-seg-btn[data-active="true"] {
+  background: #ffffff;
+  border-color: rgba(17, 19, 24, 0.09);
+  color: var(--color-text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(17, 19, 24, 0.08);
+}
+
+.usage-mobile-drawer-btn {
+  display: none;
+}
+
+.usage-error-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-md);
+  background: var(--color-danger-bg);
+  border: 1px solid var(--color-danger-border);
+  color: var(--color-danger);
+  font-size: 13px;
+}
+
+/* Top Section: Asymmetric 2-Column Aligned Grid */
+.usage-top-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 332px;
+  gap: 14px;
+  align-items: stretch;
+  margin-bottom: 14px;
+}
+
+.usage-top-left {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* 4 Restrained KPI Cards */
+.usage-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.usage-kpi-card {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-canvas);
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.usage-kpi-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.usage-kpi-val {
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: var(--color-text);
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-kpi-unit {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--color-text-secondary);
+  margin-left: 2px;
+}
+
+.usage-kpi-sub {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Shared Section Card (Chart + Full-Width Tables) */
+.usage-section-card {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-canvas);
+  margin-bottom: 14px;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.usage-top-left .usage-section-card {
+  margin-bottom: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.usage-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--color-separator);
+}
+
+.usage-section-head-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.usage-section-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.usage-section-sub {
+  font-size: 12px;
+  color: var(--color-text-muted);
+  margin-left: 8px;
+  font-weight: 400;
+}
+
+/* SVG Trend Chart */
+.usage-chart-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 12px 16px 12px;
+}
+
+.usage-chart-inspect {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-height: 22px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-chart-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 11.5px;
+  color: var(--color-text-secondary);
+}
+
+.usage-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.usage-legend-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.usage-legend-swatch[data-kind="cloud"] {
+  background: #272b34;
+}
+
+.usage-legend-swatch[data-kind="local"] {
+  background: #d4d7df;
+}
+
+.usage-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.usage-bar-hit {
+  cursor: pointer;
+}
+
+.usage-empty-state {
+  padding: 28px 16px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--color-text-muted);
+}
+
+/* Right Aside: Budget Soft-Limit + Configured Model Prices (Aligned Bottom) */
+.usage-b-aside {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.usage-panel-card {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-canvas);
+  padding: 14px 16px;
+}
+
+.usage-panel-card-grow {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.usage-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.usage-panel-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.usage-source-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+.usage-panel-hint {
+  margin: 8px 0 0;
+  font-size: 11.5px;
+  color: var(--color-text-muted);
+  line-height: 1.45;
+}
+
+.usage-panel-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.usage-panel-actions-bottom {
+  display: flex;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 10px;
+}
+
+.usage-btn-grow {
+  flex: 1;
+}
+
+/* Budget Meters (CSP-Safe SVG Track) */
+.usage-meters-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.usage-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.usage-meter-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.usage-meter-label {
+  color: var(--color-text-secondary);
+}
+
+.usage-meter-val {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--color-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-meter-svg {
+  width: 100%;
+  height: 6px;
+  display: block;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+/* Configured Models Price Check List */
+.usage-model-check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 8px;
+}
+
+.usage-model-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.35;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--color-surface-wash);
+  border: 1px solid var(--color-separator);
+}
+
+.usage-model-check-name {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.usage-model-check-ok {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--color-ok);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.usage-model-check-warn-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--color-warn);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+/* Bottom Section: 100% Full-Width Compact Data Tables */
+.usage-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.usage-data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.usage-data-table th {
+  text-align: left;
+  padding: 8px 12px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--color-text-muted);
+  background: var(--color-surface-wash);
+  border-bottom: 1px solid var(--color-separator);
+  white-space: nowrap;
+}
+
+.usage-data-table th.num,
+.usage-data-table td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-data-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--color-separator);
+  color: var(--color-text);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.usage-data-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.usage-data-table tbody tr:hover {
+  background: var(--color-surface-wash);
+}
+
+.usage-cell-main {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text);
+}
+
+.usage-cell-sub {
+  display: block;
+  margin-top: 1px;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-cost-stack {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+}
+
+.usage-cost-val {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text);
+}
+
+.usage-cost-bar-svg {
+  width: 68px;
+  height: 3px;
+  display: block;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.usage-inline-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text);
+  text-decoration: underline;
+  text-decoration-color: var(--color-border-strong);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.usage-inline-link:hover {
+  text-decoration-color: var(--color-text);
+}
+
+.usage-inline-link-warn {
+  color: var(--color-warn);
+  text-decoration-color: var(--color-warn-border);
+}
+
+.usage-text-muted {
+  color: var(--color-text-muted);
+}
+
+.usage-text-secondary {
+  color: var(--color-text-secondary);
+}
+
+.usage-text-warn {
+  color: var(--color-warn);
+  font-weight: 500;
+}
+
+.usage-text-err {
+  color: var(--color-danger);
+  font-weight: 500;
+}
+
+.usage-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.usage-dot[data-tone="ok"] {
+  background: var(--color-ok);
+}
+
+.usage-dot[data-tone="danger"] {
+  background: var(--color-danger);
+}
+
+/* Pricing & Budget Drawer Sections */
+.usage-drawer-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.usage-drawer-section {
+  border: 1px solid var(--color-separator);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  background: var(--color-canvas);
+}
+
+.usage-drawer-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.usage-drawer-sec-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.usage-drawer-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.usage-drawer-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.usage-drawer-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text);
+}
+
+.usage-drawer-input,
+.usage-drawer-select {
+  width: 100%;
+  height: 34px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background: var(--color-canvas);
+  font-size: 12.5px;
+  color: var(--color-text);
+  outline: none;
+}
+
+.usage-drawer-input:focus,
+.usage-drawer-select:focus {
+  border-color: var(--color-accent);
+}
+
+.usage-drawer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.usage-drawer-actions-end {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.usage-pricing-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+  margin-top: 10px;
+}
+
+.usage-pricing-table th {
+  text-align: left;
+  padding: 5px 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--color-text-muted);
+  border-bottom: 1px solid var(--color-separator);
+  white-space: nowrap;
+}
+
+.usage-pricing-table td {
+  padding: 5px 3px;
+  border-bottom: 1px solid var(--color-separator);
+}
+
+.usage-pricing-table tr[data-highlighted="true"] {
+  background: var(--color-warn-bg);
+}
+
+.usage-pricing-input {
+  width: 100%;
+  min-width: 58px;
+  height: 28px;
+  padding: 0 5px;
+  border: 1px solid var(--color-border);
+  border-radius: 5px;
+  font-size: 11.5px;
+  background: var(--color-canvas);
+}
+
+.usage-pricing-input-wide {
+  min-width: 96px;
+}
+
+.usage-checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+
+/* Narrow desktop / tablet breakpoint */
+@media (max-width: 1079px) {
+  .usage-top-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .usage-mobile-drawer-btn {
+    display: inline-flex;
+  }
+}
+
+/* Mobile 390x844 polish — strict 0px horizontal page overflow */
+@media (max-width: 767px) {
+  .usage-page-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+
+  .usage-page-title {
+    font-size: 18px;
+  }
+
+  .usage-controls {
+    width: 100%;
+    gap: 6px;
+  }
+
+  .usage-seg-btn {
+    height: 28px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+
+  .usage-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 9px;
+  }
+
+  .usage-kpi-card {
+    padding: 11px 12px;
+  }
+
+  .usage-kpi-val {
+    font-size: 19px;
+  }
+
+  .usage-section-head {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .usage-chart-body {
+    padding: 11px 10px 10px;
+  }
+
+  .usage-data-table {
+    min-width: 560px;
+  }
+
+  .usage-data-table th,
+  .usage-data-table td {
+    padding: 8px 10px;
+  }
+
+  .usage-drawer-field-grid {
+    grid-template-columns: 1fr;
+  }
+}
